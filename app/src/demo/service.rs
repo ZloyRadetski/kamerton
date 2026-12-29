@@ -253,7 +253,7 @@ impl Service for DemoService {
         } else {
             info.subtitle = String::new();
         }
-        Ok(CollectionPage { info, tracks, next: None, shelves })
+        Ok(CollectionPage { info, tracks, next: None, shelves, editable: id.kind == Kind::Playlist })
     }
 
     async fn library(&self, section: LibrarySection, _next: Option<&str>) -> Result<LibraryPage> {
@@ -290,8 +290,16 @@ impl Service for DemoService {
         Ok(())
     }
 
-    async fn add_to_playlist(&self, _playlist: &MediaId, _track: &MediaId) -> Result<()> {
+    async fn add_to_playlist(&self, _playlist: &MediaId, _track: &MediaId) -> Result<bool> {
+        Ok(true)
+    }
+
+    async fn remove_from_playlist(&self, _playlist: &MediaId, _track: &MediaId) -> Result<()> {
         Ok(())
+    }
+
+    async fn playlists_with(&self, _track: &MediaId) -> Result<Vec<MediaId>> {
+        Ok(content::playlists(self.info.id).into_iter().skip(1).step_by(2).map(|c| c.id).collect())
     }
 
     async fn lyrics(&self, track: &Track) -> Result<Option<Lyrics>> {

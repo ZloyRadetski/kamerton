@@ -73,7 +73,7 @@ impl Controller {
             (true, true) => (height - 32.0).min(width - 404.0),
             (true, false) if self.lyrics_expanded => return None,
             (true, false) => (width - 24.0).min(height * 0.6),
-            (false, _) if width >= SIDE_FROM => (height - 416.0).min(372.0),
+            (false, _) if width >= SIDE_FROM => (height - 456.0).min(372.0),
             (false, _) => return None,
         };
         (side >= SMALLEST).then_some(side)

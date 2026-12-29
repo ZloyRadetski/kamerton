@@ -109,6 +109,11 @@ component MenuItems inherits VerticalLayout {
         icon: Icons.plus;
         clicked => { Menu.choose-playlist(); }
     }
+    if !Menu.is-card && !Menu.picking && Menu.can-remove: Item {
+        title: Strings.action-remove-from-playlist;
+        icon: Icons.close;
+        clicked => { Menu.remove(); }
+    }
     if !Menu.is-card && !Menu.picking && Menu.can-download: Item {
         title: Strings.action-download;
         icon: Icons.download;
@@ -211,7 +216,9 @@ component MenuItems inherits VerticalLayout {
             horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             for playlist in Menu.playlists: Item {
                 title: playlist.title;
-                icon: Icons.plus;
+                icon: playlist.added ? Icons.check : Icons.plus;
+                icon-color: playlist.added ? Theme.accent : #ffffff;
+                label: playlist.added ? playlist.title + ", " + Strings.menu-already-added : playlist.title;
                 clicked => { Menu.add-to(playlist.key); }
             }
         }

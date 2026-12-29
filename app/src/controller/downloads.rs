@@ -1,7 +1,7 @@
 //! Загрузки: действия пользователя, автоматические списки и то, что из этого видно.
 
 use super::{
-    Action, Auth, Controller, Load, MenuState, MenuTarget, Msg, Page, Source, Ticket, is_liked_playlist, listens, model::DownloadsModel,
+    Action, Auth, Controller, LIKED_RAW, LIKED_YOUTUBE, Load, MenuState, MenuTarget, Msg, Page, Source, Ticket, is_liked_playlist, listens, model::DownloadsModel,
     more_tracks, open_collection,
 };
 use crate::{text, ui::LoadState};
@@ -103,6 +103,10 @@ impl Controller {
         let ids: Vec<&'static str> = self.auth.keys().copied().collect();
         for id in ids {
             let Some(store) = self.session.downloads(id).cloned() else { continue };
+            if id == "ytmusic" {
+                let owner = |raw: &str| Owner::List(MediaId::new(id, Kind::Playlist, raw).to_string());
+                store.rename_owner(&owner(LIKED_YOUTUBE), &owner(LIKED_RAW));
+            }
             let (mut changed, sink) = (store.subscribe(), self.sink.clone());
             self.covers.lock().unwrap_or_else(|e| e.into_inner()).add_store(store);
             self.runtime.spawn(async move {
@@ -438,6 +442,19 @@ impl Controller {
         }
         self.refresh_downloads();
         self.toast_queued();
+    }
+
+    /// Плейлист изменили: скачанное должно ему соответствовать.
+    pub(super) fn sync_kept(&mut self, card: &Collection) {
+        if !self.is_kept(&card.id) || self.store().is_none() {
+            return;
+        }
+        let Some(service) = self.service() else { return };
+        let (sink, card) = (self.sink.clone(), card.clone());
+        self.runtime.spawn(async move {
+            let result = background(collect(service, card.clone())).await;
+            sink(Msg::ListRefreshed(card.id.service.clone(), card, result));
+        });
     }
 
     pub(super) fn act_downloads(&mut self, action: Action) {

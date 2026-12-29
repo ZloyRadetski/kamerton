@@ -41,6 +41,8 @@ pub struct CardSpec {
     pub cover: i32,
     pub round: bool,
     pub pinned: bool,
+    /// Трек из меню уже в этом плейлисте.
+    pub added: bool,
 }
 
 /// Строка списка на странице.
@@ -209,6 +211,12 @@ pub struct SettingsModel {
     pub tint: bool,
     pub autoplay: bool,
     pub words: bool,
+    pub has_fades: bool,
+    /// Сервис играет сам: объясняем, почему настроек плавности нет.
+    pub no_fades: bool,
+    pub smooth: bool,
+    pub crossfade: i32,
+    pub crossfade_text: String,
     pub has_clips: bool,
     pub clips: bool,
     pub motion: bool,
@@ -259,6 +267,8 @@ pub struct MenuModel {
     pub x: f32,
     pub y: f32,
     pub can_playlist: bool,
+    /// Меню открыто в своём плейлисте.
+    pub can_remove: bool,
     pub can_like: bool,
     pub liked: bool,
     pub can_radio: bool,

@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 const SEARCH_LIMIT: &str = "10";
 const ARTIST_ALBUMS_LIMIT: &str = "10";
 const PAGE_LIMIT: &str = "50";
+/// Сколько треков плейлиста просматриваем в поисках повтора: дальше дороже, чем сам повтор.
+const LOOK_THROUGH: usize = 1000;
 
 // Все поля необязательные: пропавшее поле не должно ронять страницу.
 
@@ -680,7 +682,7 @@ impl Api {
         let name = album.name.clone();
         let info = album_card(album).ok_or_else(|| Error::ServiceChanged("альбом без идентификатора".into()))?;
         let tracks = each(paging.items).filter_map(|t| track(t, Some((id, &name, &info.artwork)))).collect();
-        Ok(CollectionPage { info, tracks, next: paging.next, shelves: Vec::new() })
+        Ok(CollectionPage { info, tracks, next: paging.next, shelves: Vec::new(), editable: false })
     }
 
     async fn playlist(&self, id: &MediaId) -> Result<CollectionPage> {
@@ -691,12 +693,17 @@ impl Api {
             .take()
             .filter(|p| !p.items.is_empty())
             .or_else(|| playlist.tracks.take().filter(|p| !p.items.is_empty()));
+        // Spotify раскрывает треки только своих и общих плейлистов, их и можно менять.
+        let mut editable = true;
         let paging = match embedded {
             Some(p) => p,
             None => match self.get(&format!("/playlists/{}/items", id.raw), &[("limit", PAGE_LIMIT)]).await {
                 Ok(v) => parse(v)?,
                 // Чужие и редакционные плейлисты Spotify не раскрывает: остаётся карточка со ссылкой.
-                Err(Error::Unavailable(_)) => Paging::default(),
+                Err(Error::Unavailable(_)) => {
+                    editable = false;
+                    Paging::default()
+                }
                 Err(e) => return Err(e),
             },
         };
@@ -704,7 +711,7 @@ impl Api {
         info.track_count = total.or(paging.total);
         let next = rest_of_playlist(&paging, 0);
         let tracks = paging.items.into_iter().filter_map(playlist_track).collect();
-        Ok(CollectionPage { info, tracks, next, shelves: Vec::new() })
+        Ok(CollectionPage { info, tracks, next, shelves: Vec::new(), editable })
     }
 
     async fn artist(&self, id: &MediaId) -> Result<CollectionPage> {
@@ -737,7 +744,7 @@ impl Api {
         if !albums.is_empty() {
             shelves.push(Shelf::collections("@shelf-albums-singles", albums));
         }
-        Ok(CollectionPage { info, tracks, next: None, shelves })
+        Ok(CollectionPage { info, tracks, next: None, shelves, editable: false })
     }
 
     pub async fn open_more(&self, id: &MediaId, next: &str) -> Result<Page<Track>> {
@@ -821,10 +828,30 @@ impl Api {
         Ok(())
     }
 
-    pub async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+    /// Spotify молча добавил бы трек второй раз, поэтому сначала смотрим, нет ли его там.
+    pub async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<bool> {
         check(playlist, Some(Kind::Playlist))?;
+        check(track, Some(Kind::Track))?;
+        let first = self.playlist(playlist).await?;
+        let (mut tracks, mut next, mut seen) = (first.tracks, first.next, 0);
+        loop {
+            if tracks.iter().any(|t| t.id == *track) {
+                return Ok(false);
+            }
+            seen += tracks.len();
+            let Some(token) = next.filter(|_| seen < LOOK_THROUGH) else { break };
+            let page = self.open_more(playlist, &token).await?;
+            (tracks, next) = (page.items, page.next);
+        }
         let body = json!({ "uris": [uri(track)?] });
         self.request(Method::POST, &format!("/playlists/{}/items", playlist.raw), &[], Some(&body)).await?;
+        Ok(true)
+    }
+
+    pub async fn remove_from_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+        check(playlist, Some(Kind::Playlist))?;
+        let body = json!({ "items": [{ "uri": uri(track)? }] });
+        self.request(Method::DELETE, &format!("/playlists/{}/items", playlist.raw), &[], Some(&body)).await?;
         Ok(())
     }
 

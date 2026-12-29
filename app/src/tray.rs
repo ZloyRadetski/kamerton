@@ -345,7 +345,6 @@ struct Shared {
     menu: RwLock<MenuNode>,
     revision: AtomicU32,
     shown_revision: AtomicU32,
-    last_nonzero_vol: AtomicU32,
     pixmap_idle: Vec<Pixmap>,
     pixmap_playing: Vec<Pixmap>,
 }
@@ -353,22 +352,17 @@ struct Shared {
 impl Shared {
     fn new(initial: TraySnapshot) -> Self {
         let menu = build_menu(&initial);
-        let vol = u32::from(initial.volume_pct.max(50));
         Self {
             snapshot: RwLock::new(initial),
             menu: RwLock::new(menu),
             revision: AtomicU32::new(1),
             shown_revision: AtomicU32::new(0),
-            last_nonzero_vol: AtomicU32::new(vol),
             pixmap_idle: decode_icon_pixmaps(false),
             pixmap_playing: decode_icon_pixmaps(true),
         }
     }
 
     fn update(&self, next: TraySnapshot) -> (u32, bool) {
-        if next.volume_pct > 0 {
-            self.last_nonzero_vol.store(u32::from(next.volume_pct), Ordering::Relaxed);
-        }
         let icon_changed = {
             let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             let changed = snap.playing != next.playing;
@@ -537,15 +531,7 @@ impl TrayMenu {
             321 => self.session.send(Command::SetRepeat(Repeat::All)),
             322 => self.session.send(Command::SetRepeat(Repeat::One)),
             33 => bind::dispatch(Action::ToggleAutoplay),
-            35 => {
-                let vol = self.shared.snapshot.read().unwrap_or_else(|e| e.into_inner()).volume_pct;
-                let next = if vol == 0 {
-                    self.shared.last_nonzero_vol.load(Ordering::Relaxed).clamp(10, 100) as f32 / 100.0
-                } else {
-                    0.0
-                };
-                bind::dispatch(Action::Volume(next));
-            }
+            35 => bind::dispatch(Action::ToggleMute),
             361 => bind::dispatch(Action::Volume(0.25)),
             362 => bind::dispatch(Action::Volume(0.50)),
             363 => bind::dispatch(Action::Volume(0.75)),

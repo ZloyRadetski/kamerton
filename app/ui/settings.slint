@@ -336,6 +336,48 @@ export component SettingsView inherits ScrollView {
                         on: Settings.autoplay;
                         clicked => { Settings.toggle-autoplay(); }
                     }
+                    if Settings.has-fades: Option {
+                        title: Strings.settings-smooth-title;
+                        info: Strings.settings-smooth-info;
+                        on: Settings.smooth;
+                        clicked => { Settings.toggle-smooth(); }
+                    }
+                    if Settings.has-fades: VerticalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            spacing: 14px;
+                            Line {
+                                title: Strings.settings-crossfade-title;
+                                info: Strings.settings-crossfade-info;
+                            }
+                            Label {
+                                horizontal-stretch: 0;
+                                text: Settings.crossfade-text;
+                                color: Settings.crossfade > 0 ? Theme.accent : Theme.dim;
+                                vertical-alignment: center;
+                            }
+                        }
+                        Slider {
+                            height: 36px;
+                            label: Strings.settings-crossfade-title;
+                            value: Settings.crossfade / 12;
+                            step: 1 / 12;
+                            live: true;
+                            changed(v) => { Settings.set-crossfade(round(v * 12)); }
+                        }
+                    }
+                    if Settings.no-fades: HorizontalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        Line {
+                            title: Strings.settings-fades-title;
+                            info: Strings.settings-fades-info;
+                        }
+                    }
                     if Settings.has-clips: Option {
                         title: Strings.settings-clips-title;
                         info: Strings.settings-clips-info;

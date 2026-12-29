@@ -235,6 +235,7 @@ pub(crate) fn collection_page(id: &MediaId, json: &Value) -> Result<CollectionPa
         tracks: Vec::new(),
         next: None,
         shelves: Vec::new(),
+        editable: id.kind == Kind::Playlist && find(json, "musicEditablePlaylistDetailHeaderRenderer").is_some(),
     };
 
     let mut track_list_seen = false;
@@ -315,6 +316,49 @@ fn list_block(json: &Value) -> Option<(&[Value], Option<String>)> {
     .find_map(|key| find(json, key))?;
     let rows = array(block.get("items").or_else(|| block.get("contents"))?);
     Some((rows, continuation(rows, block)))
+}
+
+/// Место трека в плейлисте: метка строки и видео, под которым она записана.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Place {
+    pub row: String,
+    pub video: String,
+}
+
+/// Строки плейлиста с этим треком. Метка есть только у настоящих строк, у рекомендаций под списком её нет.
+pub(crate) fn places(json: &Value, video: &str) -> Vec<Place> {
+    let Some((rows, _)) = list_block(json) else { return Vec::new() };
+    rows.iter()
+        .filter_map(|row| {
+            let row = row.get("musicResponsiveListItemRenderer")?;
+            let mut edits = Vec::new();
+            find_all(&row["menu"], "playlistEditEndpoint", &mut edits);
+            let removal = edits.iter().flat_map(|e| array(&e["actions"])).find(|a| a["action"] == "ACTION_REMOVE_VIDEO");
+            let place = removal
+                .and_then(|a| Some((a["setVideoId"].as_str()?, a["removedVideoId"].as_str()?)))
+                .or_else(|| {
+                    let data = &row["playlistItemData"];
+                    Some((data["playlistSetVideoId"].as_str()?, data["videoId"].as_str()?))
+                })?;
+            let shown = match items::list_item(row) {
+                Some(Item::Track(track)) => track.id.raw == video,
+                _ => false,
+            };
+            (shown || place.1 == video).then(|| Place { row: place.0.to_owned(), video: place.1.to_owned() })
+        })
+        .collect()
+}
+
+/// Плейлисты из окна «Добавить в плейлист», в которых трек уже есть.
+pub(crate) fn playlists_with(json: &Value) -> Vec<MediaId> {
+    let mut options = Vec::new();
+    find_all(json, "playlistAddToOptionRenderer", &mut options);
+    options
+        .into_iter()
+        .filter(|o| o["containsSelectedVideos"] == "ALL" || o["selected"] == true)
+        .filter_map(|o| o["playlistId"].as_str().or_else(|| find(o, "playlistEditEndpoint")?["playlistId"].as_str()))
+        .map(|raw| mid(Kind::Playlist, raw))
+        .collect()
 }
 
 /// Просмотры треков плейлиста из ответа веб-клиента `www.youtube.com` (`lockupViewModel` / `playlistVideoRenderer`)

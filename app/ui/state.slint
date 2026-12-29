@@ -226,6 +226,7 @@ export global Player {
     callback toggle-shuffle();
     callback cycle-repeat();
     callback set-volume(float);
+    callback toggle-mute();
     callback line-clicked(int);
 }
 
@@ -294,6 +295,12 @@ export global Settings {
     in property <bool> tint: true;
     in property <bool> autoplay: true;
     in property <bool> words: true;
+    in property <bool> has-fades;
+    in property <bool> no-fades;
+    in property <bool> smooth: true;
+    // Секунды: 0–12.
+    in property <int> crossfade;
+    in property <string> crossfade-text;
     in property <bool> has-clips;
     in property <bool> clips: true;
     in property <bool> motion: true;
@@ -312,6 +319,8 @@ export global Settings {
     callback connect(string);
     callback logout(string);
     callback toggle-tint();
+    callback toggle-smooth();
+    callback set-crossfade(int);
     callback toggle-autoplay();
     callback toggle-words();
     callback toggle-clips();
@@ -693,6 +702,8 @@ export global Menu {
     in property <length> anchor-x;
     in property <length> anchor-y;
     in property <bool> can-playlist;
+    // Открыто в своём плейлисте: трек можно убрать.
+    in property <bool> can-remove;
     in property <bool> can-like;
     in property <bool> liked;
     in property <bool> can-radio;
@@ -726,6 +737,7 @@ export global Menu {
     callback choose-playlist();
     callback filter-playlists(string);
     callback add-to(int);
+    callback remove();
     callback open-artist();
     callback open-album();
     callback play-card();

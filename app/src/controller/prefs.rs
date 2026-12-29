@@ -1,9 +1,13 @@
 //! Мелкие настройки интерфейса: переключатели, недавние запросы, где остановились.
 
+use super::{LIKED_RAW, is_liked_playlist, is_liked_youtube};
 use kamerton_core::Collection;
 use crate::i18n::Language;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -93,6 +97,9 @@ pub fn default_lyrics_providers() -> Vec<LyricsProviderPref> {
     LyricsProvider::ALL.into_iter().map(|id| LyricsProviderPref { id, enabled: true }).collect()
 }
 
+/// Самое долгое наложение треков, в секундах.
+pub const CROSSFADE_MAX: u32 = 12;
+
 fn default_true() -> bool {
     true
 }
@@ -176,6 +183,10 @@ impl TrackColumnsPref {
 pub struct Prefs {
     pub tint: bool,
     pub words: bool,
+    /// Плавная пауза, продолжение и смена трека.
+    pub smooth: bool,
+    /// Наложение конца трека на начало следующего, в секундах.
+    pub crossfade: u32,
     /// Клип вместо обложки.
     pub clips: bool,
     /// Анимированные обложки альбомов.
@@ -216,6 +227,8 @@ impl Default for Prefs {
         Self {
             tint: true,
             words: true,
+            smooth: true,
+            crossfade: 0,
             clips: true,
             motion: true,
             netease: true,
@@ -246,6 +259,8 @@ impl Prefs {
 
     pub fn normalize(&mut self) {
         self.track_columns.normalize();
+        self.crossfade = self.crossfade.min(CROSSFADE_MAX);
+        self.merge_liked();
         if self.lyrics_providers.is_empty() {
             self.lyrics_providers = default_lyrics_providers();
             if let Some(netease) = self.lyrics_providers.iter_mut().find(|p| p.id == LyricsProvider::Netease) {
@@ -266,6 +281,26 @@ impl Prefs {
             if !seen.contains(&id) {
                 self.lyrics_providers.push(LyricsProviderPref { id, enabled: true });
             }
+        }
+    }
+
+    /// «Понравившаяся музыка» YouTube — тот же список, что «Любимые треки»: закреплённое и скачанное
+    /// переезжает на оставшуюся карточку.
+    fn merge_liked(&mut self) {
+        for list in self.kept.values_mut().chain([&mut self.pins]) {
+            for card in list.iter_mut().filter(|c| is_liked_youtube(&c.id)) {
+                card.id.raw = LIKED_RAW.into();
+            }
+            let mut seen = HashSet::new();
+            list.retain(|c| !is_liked_playlist(&c.id) || seen.insert(c.id.clone()));
+        }
+    }
+
+    /// Название «Любимых треков» зависит от языка, поэтому в сохранённых карточках его обновляем.
+    pub fn rename_liked(&mut self, title: &str, subtitle: &str) {
+        for card in self.kept.values_mut().flatten().chain(&mut self.pins).filter(|c| is_liked_playlist(&c.id)) {
+            card.title = title.into();
+            card.subtitle = subtitle.into();
         }
     }
 
@@ -343,6 +378,38 @@ mod tests {
                 (LyricsProvider::Netease, true),
             ]
         );
+    }
+
+    #[test]
+    fn youtube_liked_playlist_becomes_ours() {
+        let card = |service: &str, raw: &str| Collection {
+            id: kamerton_core::MediaId::new(service, kamerton_core::Kind::Playlist, raw),
+            title: raw.into(),
+            subtitle: String::new(),
+            track_count: None,
+            artwork: Default::default(),
+            url: None,
+        };
+        let mut prefs = Prefs {
+            pins: vec![card("ytmusic", "LM"), card("ytmusic", "PL1"), card("ytmusic", LIKED_RAW), card("spotify", LIKED_RAW), card("spotify", "LM")],
+            kept: HashMap::from([("ytmusic".into(), vec![card("ytmusic", "PL1"), card("ytmusic", "LM")])]),
+            lyrics_providers: Vec::new(),
+            ..Prefs::default()
+        };
+        prefs.normalize();
+        prefs.rename_liked("Любимые треки", "Плейлист");
+        let ids = |list: &[Collection]| list.iter().map(|c| (c.id.to_string(), c.title.clone())).collect::<Vec<_>>();
+        let liked = "Любимые треки".to_owned();
+        assert_eq!(
+            ids(&prefs.pins),
+            [
+                (format!("ytmusic:playlist:{LIKED_RAW}"), liked.clone()),
+                ("ytmusic:playlist:PL1".into(), "PL1".into()),
+                (format!("spotify:playlist:{LIKED_RAW}"), liked.clone()),
+                ("spotify:playlist:LM".into(), "LM".into()),
+            ]
+        );
+        assert_eq!(ids(&prefs.kept["ytmusic"]), [("ytmusic:playlist:PL1".into(), "PL1".into()), (format!("ytmusic:playlist:{LIKED_RAW}"), liked)]);
     }
 
     #[test]

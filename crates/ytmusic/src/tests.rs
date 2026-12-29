@@ -329,7 +329,8 @@ async fn sign_in_restore_and_sign_out() {
             (200, account_menu())
         } else {
             let value = if *flag.lock().unwrap() { "0" } else { "1" };
-            (200, logged_in(grid(vec![tile("Моё", "VLPL1", "MUSIC_PAGE_TYPE_PLAYLIST")]), value))
+            let tiles = [("Понравившаяся музыка", "VLLM"), ("Моё", "VLPL1")].map(|(title, id)| tile(title, id, "MUSIC_PAGE_TYPE_PLAYLIST"));
+            (200, logged_in(grid(tiles.to_vec()), value))
         }
     })
     .await;
@@ -353,7 +354,7 @@ async fn sign_in_restore_and_sign_out() {
         assert!(headers.contains("authorization: sapisidhash ") && headers.contains("secret-info"));
     }
     let LibraryPage::Collections(page) = service.library(LibrarySection::Playlists, None).await.unwrap() else { panic!() };
-    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items.iter().map(|c| c.id.raw.as_str()).collect::<Vec<_>>(), ["PL1"], "лайки показывает само приложение");
 
     let again = YtMusic::with_base(secrets.clone(), None, &base).unwrap();
     assert_eq!(again.restore().await.unwrap(), state);
@@ -399,8 +400,7 @@ async fn likes_and_playlists_send_the_right_requests() {
 
     assert!(service.is_liked(&track).await.unwrap());
     service.set_liked(&track, false).await.unwrap();
-    service.add_to_playlist(&id(Kind::Playlist, "PL1"), &track).await.unwrap();
-    assert!(matches!(service.add_to_playlist(&id(Kind::Playlist, "PL2"), &track).await, Err(Error::Unavailable(_))));
+    assert!(service.add_to_playlist(&id(Kind::Playlist, "PL1"), &track).await.unwrap());
     assert_eq!(service.set_liked(&id(Kind::Album, "MPREb"), true).await, Err(Error::Unsupported));
 
     let log = log.lock().unwrap();
@@ -408,6 +408,75 @@ async fn likes_and_playlists_send_the_right_requests() {
     assert_eq!(unlike.body["target"]["videoId"], "v1");
     let add = log.iter().find(|r| r.path.contains("edit_playlist")).unwrap();
     assert_eq!(add.body["actions"][0], json!({"action": "ACTION_ADD_VIDEO", "addedVideoId": "v1"}));
+}
+
+/// Строка плейлиста: видео, метка строки и действие в меню, если плейлист свой.
+fn playlist_row(video: &str, row: &str) -> Value {
+    json!({"musicResponsiveListItemRenderer": {
+        "playlistItemData": {"videoId": video, "playlistSetVideoId": row},
+        "flexColumns": [{"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{"text": video}]}}}],
+        "menu": {"menuRenderer": {"items": [{"menuServiceItemRenderer": {"serviceEndpoint": {"playlistEditEndpoint":
+            {"actions": [{"action": "ACTION_REMOVE_VIDEO", "setVideoId": row, "removedVideoId": video}]}}}}]}}
+    }})
+}
+
+/// Две страницы: v1 лежит на обеих, а v9 — только среди рекомендаций под списком.
+fn own_playlist(continuation: bool) -> Value {
+    if continuation {
+        let mut suggested = playlist_row("v9", "");
+        suggested["musicResponsiveListItemRenderer"]["menu"] = json!({});
+        suggested["musicResponsiveListItemRenderer"]["playlistItemData"] = json!({"videoId": "v9"});
+        return json!({"onResponseReceivedActions": [{"appendContinuationItemsAction":
+            {"continuationItems": [playlist_row("v3", "S3"), playlist_row("v1", "S4"), suggested]}}]});
+    }
+    json!({
+        "header": {"musicEditablePlaylistDetailHeaderRenderer": {"header": {"musicResponsiveHeaderRenderer": {"title": {"runs": [{"text": "Моё"}]}}}}},
+        "contents": {"twoColumnBrowseResultsRenderer": {"secondaryContents": {"sectionListRenderer": {"contents": [
+            {"musicPlaylistShelfRenderer": {
+                "contents": [playlist_row("v1", "S1"), playlist_row("v2", "S2")],
+                "continuations": [{"nextContinuationData": {"continuation": "NEXT"}}]
+            }}
+        ]}}}}
+    })
+}
+
+#[tokio::test]
+async fn tracks_already_in_playlist_are_found_and_removed() {
+    let (base, log) = server(|request, _| {
+        let removes = request.body["actions"][0]["action"] == "ACTION_REMOVE_VIDEO";
+        let body = if request.path.contains("account_menu") {
+            return (200, account_menu());
+        } else if request.path.contains("edit_playlist") {
+            json!({"status": if removes { "STATUS_SUCCEEDED" } else { "STATUS_FAILED" }})
+        } else if request.path.contains("get_add_to_playlist") {
+            let option = |id: &str, has: &str| json!({"playlistAddToOptionRenderer": {"playlistId": id, "containsSelectedVideos": has}});
+            json!({"contents": [{"addToPlaylistRenderer": {"playlists": [option("PL1", "ALL"), option("PL2", "NONE")]}}]})
+        } else {
+            own_playlist(request.body.get("continuation").is_some())
+        };
+        (200, body.to_string())
+    })
+    .await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    submit(&service, COOKIE).await.unwrap();
+    let (list, track) = (id(Kind::Playlist, "PL1"), |raw| id(Kind::Track, raw));
+
+    assert!(service.open(&list).await.unwrap().editable);
+    // v3 — на второй странице, v9 — только в рекомендациях, это не «уже есть».
+    assert_eq!(service.add_to_playlist(&list, &track("v1")).await, Ok(false));
+    assert_eq!(service.add_to_playlist(&list, &track("v3")).await, Ok(false));
+    assert!(matches!(service.add_to_playlist(&list, &track("v9")).await, Err(Error::Unavailable(_))));
+    assert_eq!(service.playlists_with(&track("v1")).await.unwrap(), [list.clone()]);
+
+    log.lock().unwrap().clear();
+    service.remove_from_playlist(&list, &track("v1")).await.unwrap();
+    service.remove_from_playlist(&list, &track("v9")).await.unwrap();
+    let log = log.lock().unwrap();
+    let edits: Vec<_> = log.iter().filter(|r| r.path.contains("edit_playlist")).collect();
+    assert_eq!(edits.len(), 1, "убирать нечего — и просить не о чем");
+    let remove = |row: &str| json!({"action": "ACTION_REMOVE_VIDEO", "setVideoId": row, "removedVideoId": "v1"});
+    assert_eq!(edits[0].body["playlistId"], "PL1");
+    assert_eq!(edits[0].body["actions"], json!([remove("S1"), remove("S4")]));
 }
 
 fn player(base: &str, client: &str) -> String {

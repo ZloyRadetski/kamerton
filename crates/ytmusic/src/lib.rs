@@ -34,7 +34,7 @@ const INFO: ServiceInfo = ServiceInfo {
     id: "ytmusic",
     name: "YouTube Music",
     login_hint: "Вход через окно браузера",
-    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true, download: true, clips: true },
+    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true, download: true, clips: true, transitions: true },
 };
 
 // Фильтры поиска веб-плеера (значения как в ytmusicapi, MIT).
@@ -278,6 +278,21 @@ impl YtMusic {
         Ok(AuthState::SignedIn { account, premium })
     }
 
+    /// Найти трек в плейлисте. `first` — хватит и одного, иначе листаем до конца.
+    async fn places(&self, playlist: &MediaId, video: &str, first: bool) -> Result<Vec<parse::Place>> {
+        let mut json = self.web("browse", json!({ "browseId": format!("VL{}", playlist.raw) })).await?;
+        let mut next = parse::collection_page(playlist, &json)?.next;
+        let mut found = parse::places(&json, video);
+        // В плейлисте не больше пяти тысяч треков, по сотне на страницу.
+        for _ in 0..100 {
+            let Some(token) = next.take().filter(|_| !first || found.is_empty()) else { break };
+            json = self.web("browse", json!({ "continuation": list_token(&token)? })).await?;
+            next = parse::more_tracks(&json)?.next;
+            found.extend(parse::places(&json, video));
+        }
+        Ok(found)
+    }
+
     async fn browse_library(&self, section: LibrarySection, next: Option<&str>) -> Result<LibraryPage> {
         self.signed_in()?;
         if section == LibrarySection::Tracks {
@@ -339,7 +354,12 @@ impl YtMusic {
                 page.items.retain(|c| c.id.kind == Kind::Artist);
                 LibraryPage::Collections(page)
             }
-            _ => LibraryPage::Collections(parse::library_collections(&json)?),
+            _ => {
+                // Лайки приложение показывает своей карточкой «Любимые треки», второй такой же список лишний.
+                let mut page = parse::library_collections(&json)?;
+                page.items.retain(|c| c.id.raw != LIKED);
+                LibraryPage::Collections(page)
+            }
         })
     }
 }
@@ -649,12 +669,12 @@ impl Service for YtMusic {
         self.web(endpoint, json!({ "target": target })).await.map(drop)
     }
 
-    async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+    async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<bool> {
         own(playlist, &[Kind::Playlist])?;
         own(track, &[Kind::Track])?;
         self.signed_in()?;
         if playlist.raw == LIKED {
-            return self.set_liked(track, true).await;
+            return self.set_liked(track, true).await.map(|()| true);
         }
         let body = json!({
             "playlistId": playlist.raw,
@@ -662,10 +682,44 @@ impl Service for YtMusic {
         });
         let json = self.web("browse/edit_playlist", body).await?;
         if json["status"] == "STATUS_SUCCEEDED" {
+            return Ok(true);
+        }
+        // Причину отказа YouTube не называет, поэтому смотрим сами.
+        if !self.places(playlist, &track.raw, true).await?.is_empty() {
+            return Ok(false);
+        }
+        Err(Error::Unavailable("не получилось добавить: возможно, плейлист чужой".into()))
+    }
+
+    async fn remove_from_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+        own(playlist, &[Kind::Playlist])?;
+        own(track, &[Kind::Track])?;
+        self.signed_in()?;
+        if playlist.raw == LIKED {
+            return self.set_liked(track, false).await;
+        }
+        let places = self.places(playlist, &track.raw, false).await?;
+        // Трека там уже нет: его убрали с другого устройства.
+        if places.is_empty() {
+            return Ok(());
+        }
+        let actions: Vec<Value> = places
+            .iter()
+            .map(|p| json!({ "action": "ACTION_REMOVE_VIDEO", "setVideoId": p.row, "removedVideoId": p.video }))
+            .collect();
+        let json = self.web("browse/edit_playlist", json!({ "playlistId": playlist.raw, "actions": actions })).await?;
+        if json["status"] == "STATUS_SUCCEEDED" {
             Ok(())
         } else {
-            Err(Error::Unavailable("не получилось добавить: возможно, плейлист чужой или трек в нём уже есть".into()))
+            Err(Error::Unavailable("не получилось убрать: возможно, плейлист чужой".into()))
         }
+    }
+
+    async fn playlists_with(&self, track: &MediaId) -> Result<Vec<MediaId>> {
+        own(track, &[Kind::Track])?;
+        self.signed_in()?;
+        let json = self.web("playlist/get_add_to_playlist", json!({ "videoIds": [track.raw] })).await?;
+        Ok(parse::playlists_with(&json))
     }
 
     async fn lyrics(&self, track: &Track) -> Result<Option<Lyrics>> {

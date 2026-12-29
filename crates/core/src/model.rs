@@ -187,6 +187,9 @@ pub struct CollectionPage {
     /// Метка следующей порции треков, если она есть.
     pub next: Option<String>,
     pub shelves: Vec<Shelf>,
+    /// Свой плейлист: из него можно убирать треки.
+    #[serde(default)]
+    pub editable: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

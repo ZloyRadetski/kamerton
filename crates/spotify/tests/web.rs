@@ -292,7 +292,10 @@ async fn search_likes_and_playlist_changes() {
             "playlists": {"items": [null, {"id": "p1", "name": "Mix", "tracks": {"total": 3}}]}})),
         ("GET", "/v1/me/library/contains") => ok(json!([true, false])),
         ("PUT" | "DELETE", "/v1/me/library") => ok(""),
-        ("POST", "/v1/playlists/p1/items") => reply(201, json!({"snapshot_id": "s"})),
+        ("GET", "/v1/playlists/p1") => ok(json!({"id": "p1", "name": "Mix"})),
+        ("GET", "/v1/playlists/p1/items") if r.param("offset").is_some() => ok(json!({"items": [{"item": track("t3")}], "total": 2})),
+        ("GET", "/v1/playlists/p1/items") => ok(json!({"items": [{"item": track("t2")}], "total": 2})),
+        ("POST" | "DELETE", "/v1/playlists/p1/items") => reply(201, json!({"snapshot_id": "s"})),
         _ => reply(404, "{}"),
     })
     .await;
@@ -306,14 +309,23 @@ async fn search_likes_and_playlist_changes() {
     assert_eq!(service.are_liked(&[t.clone(), t2]).await.unwrap(), vec![true, false]);
     service.set_liked(&t, true).await.unwrap();
     service.set_liked(&t, false).await.unwrap();
-    service.add_to_playlist(&id(Kind::Playlist, "p1"), &t).await.unwrap();
+    let playlist = id(Kind::Playlist, "p1");
+    assert!(service.open(&playlist).await.unwrap().editable);
+    assert!(service.add_to_playlist(&playlist, &t).await.unwrap());
+    // Трек со второй страницы уже там: второй раз не добавляем.
+    assert!(!service.add_to_playlist(&playlist, &id(Kind::Track, "t3")).await.unwrap());
+    service.remove_from_playlist(&playlist, &t).await.unwrap();
     let requests = mock.requests();
     assert_eq!(requests[1].param("uris").as_deref(), Some("spotify:track:t1,spotify:track:t2"));
     assert_eq!(requests[2].method, "PUT");
     assert_eq!(requests[2].param("uris").as_deref(), Some("spotify:track:t1"));
     assert_eq!(requests[2].headers.get("content-length").map(String::as_str), Some("0"));
     assert_eq!(requests[3].method, "DELETE");
-    assert_eq!(serde_json::from_str::<Value>(&requests[4].body).unwrap(), json!({"uris": ["spotify:track:t1"]}));
+    let changes: Vec<_> = requests.iter().filter(|r| r.path() == "/v1/playlists/p1/items" && r.method != "GET").collect();
+    assert_eq!(changes.iter().map(|r| r.method.as_str()).collect::<Vec<_>>(), ["POST", "DELETE"]);
+    let body = |n: usize| serde_json::from_str::<Value>(&changes[n].body).unwrap();
+    assert_eq!(body(0), json!({"uris": ["spotify:track:t1"]}));
+    assert_eq!(body(1), json!({"items": [{"uri": "spotify:track:t1"}]}));
 }
 
 #[tokio::test]

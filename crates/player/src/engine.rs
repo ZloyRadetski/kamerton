@@ -5,10 +5,10 @@ use crate::{
     decode::Pipe,
     http::{self, Origin, Tuning},
     output::{CpalOutput, Format, Output},
-    render::{CANCELLED, Cmd, Controls, Deck, Lease, PENDING, Renderer, STARTED},
+    render::{CANCELLED, Change, Cmd, Controls, Deck, Lease, PENDING, Renderer, STARTED},
 };
 use async_trait::async_trait;
-use kamerton_core::{AudioStream, Engine, EngineEvent, Error, MediaId, Result, StreamResolver, Track, downloads::Store};
+use kamerton_core::{AudioStream, Engine, EngineEvent, Error, MediaId, Result, StreamResolver, Track, Transitions, downloads::Store};
 use rtrb::{Consumer, Producer};
 use std::{
     any::Any,
@@ -28,6 +28,11 @@ use tokio::{
 const TICK: Duration = Duration::from_millis(20);
 const IDLE_TICK: Duration = Duration::from_millis(200);
 const STATUS_EVERY: Duration = Duration::from_secs(1);
+/// Плавные пауза и смена трека вручную.
+const PAUSE_MS: u32 = 300;
+const CHANGE_MS: u32 = 150;
+/// Треки короче не накладываем: у них наложение съело бы заметную часть.
+const SHORTEST_TO_OVERLAP_MS: u64 = 30_000;
 const REOPEN_TRIES: u32 = 5;
 const REOPEN_PAUSE: Duration = Duration::from_millis(400);
 
@@ -44,6 +49,7 @@ struct Shared {
     events: broadcast::Sender<EngineEvent>,
     /// `f32` в битах, как задал пользователь.
     volume: AtomicU32,
+    transitions: Mutex<Transitions>,
     core: Mutex<Option<Core>>,
     /// Скачанные треки: играем их с диска.
     downloads: Option<Arc<Store>>,
@@ -111,6 +117,9 @@ struct Core {
     playing: bool,
     current: Option<Current>,
     next: Option<Next>,
+    /// Прошлый трек, пока он затихает под новый.
+    outgoing: Option<Pipe>,
+    crossfade_ms: u64,
     addresses: http::Addresses,
     /// Для какого следующего трека адрес уже спросили.
     asked: Option<MediaId>,
@@ -156,6 +165,13 @@ impl Core {
 
     fn set_volume(&self, volume: f32) {
         self.controls.gain.store(volume_gain(volume).to_bits(), Release);
+    }
+
+    fn set_transitions(&mut self, wanted: Transitions) {
+        let (pause, change) = if wanted.smooth { (PAUSE_MS, CHANGE_MS) } else { (0, 0) };
+        self.controls.pause_ms.store(pause, Relaxed);
+        self.controls.change_ms.store(change, Relaxed);
+        self.crossfade_ms = u64::from(wanted.crossfade_ms);
     }
 
     fn origin(&self, track: &Track, stream: Option<AudioStream>) -> Origin {
@@ -209,26 +225,58 @@ impl Core {
         let old = self.current.replace(Current { track, pipe, position_ms: 0, stream: None, drained_at: None });
         if let Some(old) = old {
             let from = old.track.id.clone();
-            self.drop_pipe(old.pipe);
+            // При наложении прошлый ещё звучит: его декодер нужен до конца.
+            let faded = std::mem::replace(&mut self.outgoing, old.pipe);
+            self.drop_pipe(faded);
+            self.release_outgoing();
             self.emit(EngineEvent::Advanced { from, to });
         }
         self.dirty = true;
     }
 
+    fn release_outgoing(&mut self) {
+        if self.outgoing.as_ref().is_some_and(|p| p.shared.drained.load(Acquire)) {
+            let pipe = self.outgoing.take();
+            self.drop_pipe(pipe);
+        }
+    }
+
+    /// Сказать рендереру, с какого места начинать следующий поверх текущего.
+    fn plan_overlap(&self) {
+        let Some(pipe) = self.current.as_ref().and_then(|c| c.pipe.as_ref()) else { return };
+        let known = |pipe: &Pipe| pipe.info.lock().unwrap_or_else(|e| e.into_inner()).duration_ms.or(pipe.track.duration_ms);
+        let long = |ms: Option<u64>| ms.filter(|ms| *ms >= SHORTEST_TO_OVERLAP_MS);
+        let duration = long(known(pipe)).filter(|_| {
+            self.next.as_ref().and_then(|n| n.pipe.as_ref()).is_some_and(|next| {
+                // Альбом часто сведён встык, а повтор трека с самим собой не смешиваем.
+                let together = next.track.album_id.is_some() && next.track.album_id == pipe.track.album_id;
+                !together && next.track.id != pipe.track.id && long(known(next)).is_some()
+            })
+        });
+        let frames = |ms: u64| ms * u64::from(self.format.rate) / 1000;
+        let shared = &pipe.shared;
+        if let Some(duration) = duration {
+            shared.ends_at.store(frames(duration.saturating_sub(pipe.start_ms)), Relaxed);
+        }
+        shared.overlap.store(duration.map_or(0, |_| frames(self.crossfade_ms)), Relaxed);
+    }
+
     /// Заменить текущий трек новым потоком с нужного места.
-    fn start(&mut self, track: Track, position_ms: u64, stream: Option<AudioStream>) -> Result<()> {
+    fn start(&mut self, track: Track, position_ms: u64, stream: Option<AudioStream>, change: Change) -> Result<()> {
         let old = self.current.take();
         self.drop_pipe(old.and_then(|c| c.pipe));
+        let faded = self.outgoing.take();
+        self.drop_pipe(faded);
         match self.spawn(&track, position_ms, stream) {
             Ok((pipe, deck)) => {
-                self.send(Cmd::Current(Some(deck)));
+                self.send(Cmd::Current(Some(deck), change));
                 self.current = Some(Current { track, pipe: Some(pipe), position_ms, stream: None, drained_at: None });
                 self.dirty = true;
                 self.waker.unpark();
                 Ok(())
             }
             Err(e) => {
-                self.send(Cmd::Current(None));
+                self.send(Cmd::Current(None, Change::Quick));
                 Err(e)
             }
         }
@@ -245,7 +293,7 @@ impl Core {
         };
         let stream = current.pipe.as_ref().and_then(|p| p.origin.known()).or(current.stream);
         self.drop_pipe(current.pipe);
-        self.start(current.track, position_ms, stream)
+        self.start(current.track, position_ms, stream, Change::Quick)
     }
 
     fn position(&self, current: &Current) -> (u64, Option<u64>) {
@@ -306,7 +354,7 @@ impl Core {
             c.stream = c.pipe.as_ref().and_then(|p| p.origin.known());
             c.pipe.take()
         });
-        self.send(Cmd::Current(None));
+        self.send(Cmd::Current(None, Change::Quick));
         self.drop_pipe(pipe);
         self.set_playing(false);
         self.dirty = false;
@@ -323,7 +371,7 @@ impl Core {
         self.next = None;
         tracing::warn!(%error, "трек не играет");
         let pipe = self.current.as_mut().and_then(|c| c.pipe.take());
-        self.send(Cmd::Current(None));
+        self.send(Cmd::Current(None, Change::Quick));
         self.drop_pipe(pipe);
         self.current = None;
         self.set_playing(false);
@@ -358,7 +406,7 @@ impl Core {
             return;
         }
         let (position, duration) = self.position(current);
-        let near_end = duration.is_some_and(|d| d.saturating_sub(position) <= self.shared.tuning.prefetch_ms);
+        let near_end = duration.is_some_and(|d| d.saturating_sub(position) <= self.shared.tuning.prefetch_ms + self.crossfade_ms);
         if !(near_end || pipe.shared.eof.load(Acquire)) {
             return;
         }
@@ -421,8 +469,10 @@ impl Core {
         self.flush();
         self.finishing.retain(|t| !t.is_finished());
         self.take_advance();
+        self.release_outgoing();
         self.watch_current();
         self.prefetch();
+        self.plan_overlap();
         self.ask_next_address();
         self.status();
         self.hold_downloads();
@@ -459,6 +509,8 @@ impl Core {
         }
         let pipe = self.current.take().and_then(|c| c.pipe);
         self.drop_pipe(pipe);
+        let faded = self.outgoing.take();
+        self.drop_pipe(faded);
         std::mem::take(&mut self.finishing)
     }
 }
@@ -593,7 +645,7 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
         let home = Arc::new(Mutex::new(Some(renderer)));
         let mut device = Device { home, broken: Arc::default(), stream: None };
         let format = device.open(shared.output.as_ref())?;
-        let core = Core {
+        let mut core = Core {
             shared: shared.clone(),
             io: runtime.handle().clone(),
             app,
@@ -607,6 +659,8 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
             playing: false,
             current: None,
             next: None,
+            outgoing: None,
+            crossfade_ms: 0,
             addresses: Default::default(),
             asked: None,
             holding: false,
@@ -615,6 +669,7 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
             dirty: false,
         };
         core.set_volume(f32::from_bits(shared.volume.load(Relaxed)));
+        core.set_transitions(*lock(&shared.transitions));
         Ok((device, runtime, core))
     };
     match prepare() {
@@ -642,6 +697,7 @@ impl StreamEngine {
             tuning: Arc::new(tuning),
             events: broadcast::channel(64).0,
             volume: AtomicU32::new(1.0f32.to_bits()),
+            transitions: Mutex::default(),
             core: Mutex::new(None),
             downloads,
             client: OnceLock::new(),
@@ -720,7 +776,7 @@ impl Engine for StreamEngine {
             }
             core.sent = None;
             core.set_playing(play);
-            core.start(track.clone(), position_ms, stream)
+            core.start(track.clone(), position_ms, stream, Change::Track)
         })
     }
 
@@ -744,7 +800,7 @@ impl Engine for StreamEngine {
             let finished = core.current.as_ref().filter(|c| c.pipe.is_none()).map(|c| (c.track.clone(), c.stream.clone()));
             core.set_playing(true);
             match finished {
-                Some((track, stream)) => core.start(track, 0, stream),
+                Some((track, stream)) => core.start(track, 0, stream, Change::Quick),
                 None => Ok(()),
             }
         })
@@ -768,6 +824,14 @@ impl Engine for StreamEngine {
         self.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Relaxed);
         if let Some(core) = lock(&self.shared.core).as_ref() {
             core.set_volume(volume);
+        }
+        Ok(())
+    }
+
+    async fn set_transitions(&self, wanted: Transitions) -> Result<()> {
+        *lock(&self.shared.transitions) = wanted;
+        if let Some(core) = lock(&self.shared.core).as_mut() {
+            core.set_transitions(wanted);
         }
         Ok(())
     }

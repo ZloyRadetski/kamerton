@@ -37,10 +37,10 @@ pub const SPOTIFY: &str = "spotify";
 pub const YTMUSIC: &str = "ytmusic";
 
 pub fn backends(setup: &Setup) -> Vec<Backend> {
-    let capabilities = Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true, download: true, clips: false };
+    let capabilities = Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true, download: true, clips: false, transitions: false };
     [
         ServiceInfo { id: SPOTIFY, name: "Spotify", login_hint: "Нужен Premium. Четыре шага", capabilities },
-        ServiceInfo { id: YTMUSIC, name: "YouTube Music", login_hint: "Вход через браузер", capabilities: Capabilities { clips: true, ..capabilities } },
+        ServiceInfo { id: YTMUSIC, name: "YouTube Music", login_hint: "Вход через браузер", capabilities: Capabilities { clips: true, transitions: true, ..capabilities } },
     ]
     .into_iter()
     .map(|info| Backend {

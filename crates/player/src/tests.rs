@@ -7,7 +7,7 @@ use crate::{
     render::Lease,
 };
 use async_trait::async_trait;
-use kamerton_core::{Artwork, AudioStream, Engine, EngineEvent, Error, Kind, MediaId, Result, StreamResolver, Track, downloads::*};
+use kamerton_core::{Artwork, AudioStream, Engine, EngineEvent, Error, Kind, MediaId, Result, StreamResolver, Track, Transitions, downloads::*};
 use std::{
     any::Any,
     collections::HashMap,
@@ -833,4 +833,173 @@ async fn full_disk_stops_downloads() {
     println!("{:?} {:?}", view.halt, view.items.iter().map(|i| i.status).collect::<Vec<_>>());
     assert_eq!(view.halt, Some(kamerton_core::downloads::Halt::DiskFull));
     assert!(view.items.iter().all(|i| i.status.state == kamerton_core::downloads::State::Queued));
+}
+
+// --- плавность
+
+fn fades(smooth: bool, crossfade_ms: u32) -> Transitions {
+    Transitions { smooth, crossfade_ms }
+}
+
+/// Сколько секунд звучало между этими уровнями.
+fn between(heard: &[f32], low: f32, high: f32) -> f64 {
+    heard.iter().filter(|s| **s > low && **s < high).count() as f64 / f64::from(RATE)
+}
+
+impl Rig {
+    /// Два долгих трека, первый — за пять секунд до конца.
+    async fn near_the_end(a: &Track, b: &Track, crossfade_ms: u32) -> Rig {
+        let rig = Rig::new().await;
+        rig.server.add("a.wav", wav(31.0, 0.5));
+        rig.server.add("b.wav", wav(31.0, 0.25));
+        rig.engine.set_transitions(fades(false, crossfade_ms)).await.unwrap();
+        rig.engine.load(a, 26_000, true).await.unwrap();
+        rig.engine.set_next(Some(b)).await.unwrap();
+        rig
+    }
+
+    async fn advanced(&mut self) {
+        self.until(|e| matches!(e, EngineEvent::Advanced { .. })).await;
+    }
+
+    /// Весь звук от первого громкого места.
+    fn heard(&self) -> Vec<f32> {
+        let heard = self.device.heard.lock().unwrap().clone();
+        let first = heard.iter().position(|s| *s > 0.4995).unwrap();
+        heard[first..].to_vec()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn smooth_pause_fades_out_and_back() {
+    let mut rig = Rig::new().await;
+    // До и после `activate` настройка одна и та же.
+    rig.engine.release().await.unwrap();
+    rig.engine.set_transitions(fades(true, 0)).await.unwrap();
+    rig.engine.activate().await.unwrap();
+    rig.server.add("a.wav", wav(8.0, 0.5));
+    rig.play("a.wav").await;
+    rig.reach("a.wav", 1_000).await;
+    rig.device.heard.lock().unwrap().clear();
+    rig.engine.pause().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let out = std::mem::take(&mut *rig.device.heard.lock().unwrap());
+    let fall = between(&out, 0.0001, 0.4999);
+    assert!((0.27..0.31).contains(&fall), "затухание {fall}");
+    let start = out.iter().position(|s| *s < 0.4999).unwrap();
+    assert!(out[start..].is_sorted_by(|a, b| a >= b), "громкость только падает");
+    assert_eq!(out.last(), Some(&0.0), "после затухания тишина");
+
+    rig.engine.play().await.unwrap();
+    rig.ended("a.wav").await;
+    let back = rig.device.heard.lock().unwrap().clone();
+    let first = back.iter().position(|s| *s > 0.0001).unwrap();
+    let rise = back[first..].iter().position(|s| *s > 0.4999).unwrap() as f64 / f64::from(RATE);
+    assert!((0.27..0.31).contains(&rise), "нарастание {rise}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_change_fades_but_seek_does_not() {
+    let mut rig = Rig::new().await;
+    rig.engine.set_transitions(fades(true, 0)).await.unwrap();
+    rig.server.add("a.wav", wav(31.0, 0.5));
+    rig.server.add("b.wav", wav(31.0, 0.25));
+    rig.play("a.wav").await;
+    rig.reach("a.wav", 1_000).await;
+    rig.device.heard.lock().unwrap().clear();
+    rig.engine.seek(20_000).await.unwrap();
+    rig.reach("a.wav", 20_500).await;
+    let seek = between(&std::mem::take(&mut *rig.device.heard.lock().unwrap()), 0.0001, 0.4999);
+    assert!(seek < 0.03, "перемотка {seek}");
+
+    rig.play("b.wav").await;
+    rig.reach("b.wav", 500).await;
+    let heard = rig.device.heard.lock().unwrap().clone();
+    let silent = heard.iter().position(|s| *s < 0.0001).unwrap();
+    let fall = between(&heard[..silent], 0.0001, 0.4999);
+    assert!((0.13..0.16).contains(&fall), "смена трека {fall}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crossfade_overlaps_the_tracks_without_a_dip() {
+    let mut rig = Rig::near_the_end(&track("a.wav"), &track("b.wav"), 2_000).await;
+    rig.advanced().await;
+    rig.reach("b.wav", 3_000).await;
+    let heard = rig.heard();
+    let alone = heard.iter().position(|s| (*s - 0.5).abs() > 0.002).unwrap() as f64 / f64::from(RATE);
+    assert!((2.9..3.05).contains(&alone), "до наложения {alone}");
+    let mixed = heard.iter().position(|s| (*s - 0.25).abs() < 0.0001).unwrap() as f64 / f64::from(RATE) - alone;
+    assert!((1.9..2.05).contains(&mixed), "наложение {mixed}");
+    let body = &heard[..(RATE as f64 * 5.5) as usize];
+    let (min, max) = body.iter().fold((1.0f32, 0.0f32), |(a, b), s| (a.min(*s), b.max(*s)));
+    // Два уровня с постоянной мощностью: не тише нового трека и не громче корня из суммы квадратов.
+    assert!(min > 0.249 && max < 0.56, "{min} {max}");
+    let step = body.windows(2).map(|w| (w[0] - w[1]).abs()).fold(0.0, f32::max);
+    assert!(step < 0.001, "щелчок {step}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crossfade_is_skipped_inside_an_album_and_for_short_tracks() {
+    let of = |raw: &str| Track { album_id: Some(MediaId::new("test", Kind::Album, "x")), ..track(raw) };
+    let mut rig = Rig::near_the_end(&of("a.wav"), &of("b.wav"), 2_000).await;
+    rig.advanced().await;
+    rig.reach("b.wav", 500).await;
+    let mixed = between(&rig.heard(), 0.2505, 0.4995);
+    assert!(mixed < 0.001, "альбом {mixed}");
+
+    let mut rig = Rig::new().await;
+    rig.engine.set_transitions(fades(false, 2_000)).await.unwrap();
+    rig.server.add("a.wav", wav(4.0, 0.5));
+    rig.server.add("b.wav", wav(4.0, 0.25));
+    rig.play("a.wav").await;
+    rig.engine.set_next(Some(&track("b.wav"))).await.unwrap();
+    rig.advanced().await;
+    rig.reach("b.wav", 500).await;
+    let mixed = between(&rig.heard(), 0.2505, 0.4995);
+    assert!(mixed < 0.001, "короткие {mixed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_next_track_gets_a_shorter_crossfade() {
+    let mut rig = Rig::near_the_end(&track("a.wav"), &track("b.wav"), 4_000).await;
+    rig.engine.set_next(None).await.unwrap();
+    rig.reach("a.wav", 29_000).await;
+    rig.engine.set_next(Some(&track("b.wav"))).await.unwrap();
+    rig.advanced().await;
+    rig.reach("b.wav", 3_000).await;
+    let heard = rig.heard();
+    let alone = heard.iter().position(|s| (*s - 0.5).abs() > 0.002).unwrap() as f64 / f64::from(RATE);
+    let all = heard.iter().position(|s| (*s - 0.25).abs() < 0.0001).unwrap() as f64 / f64::from(RATE);
+    assert!(alone > 2.9 && (4.8..5.1).contains(&all), "{alone} {all}");
+    assert!(heard[..RATE as usize * 5].iter().all(|s| *s > 0.249), "тишины нет");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_seek_and_load_work_during_a_crossfade() {
+    let mut rig = Rig::near_the_end(&track("a.wav"), &track("b.wav"), 4_000).await;
+    rig.advanced().await;
+    rig.engine.pause().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    rig.device.heard.lock().unwrap().clear();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rig.device.loud(), 0, "на паузе молчат оба");
+    rig.engine.play().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rig.device.heard.lock().unwrap().iter().any(|s| *s > 0.4), "старый трек продолжает затихать");
+
+    // Перемотка относится к новому треку, старый замолкает.
+    rig.engine.seek(20_000).await.unwrap();
+    rig.reach("b.wav", 20_500).await;
+    rig.device.heard.lock().unwrap().clear();
+    rig.reach("b.wav", 21_500).await;
+    assert!(rig.device.heard.lock().unwrap().iter().all(|s| (*s - 0.25).abs() < 0.001), "играет только новый");
+
+    let mut rig = Rig::near_the_end(&track("a.wav"), &track("b.wav"), 4_000).await;
+    rig.server.add("c.wav", wav(31.0, 0.125));
+    rig.advanced().await;
+    rig.play("c.wav").await;
+    rig.reach("c.wav", 500).await;
+    rig.device.heard.lock().unwrap().clear();
+    rig.reach("c.wav", 1_500).await;
+    assert!(rig.device.heard.lock().unwrap().iter().all(|s| (*s - 0.125).abs() < 0.001), "играет только выбранный");
 }

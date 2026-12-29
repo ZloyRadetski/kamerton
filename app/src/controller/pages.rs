@@ -3,7 +3,7 @@
 
 mod saved;
 
-use super::{LIKED_RAW, is_liked_playlist};
+use super::{LIKED_RAW, LIKED_YOUTUBE, is_liked_playlist, is_liked_youtube};
 use kamerton_core::{CollectionPage, HomeFeed, Kind, MediaId, SearchResults, Shelf};
 use saved::Saved;
 use serde::{Deserialize, Serialize};
@@ -107,9 +107,6 @@ pub(super) struct Pages {
     clock: u64,
     disk: Option<Saved>,
 }
-
-/// У YouTube «Понравившиеся» ещё и обычный плейлист.
-const LIKED_YOUTUBE: &str = "LM";
 
 impl Pages {
     /// Память, которая переживает перезапуск.
@@ -231,7 +228,7 @@ impl Pages {
     /// Поставили или сняли лайк.
     pub fn forget_liked(&mut self, service: &str) {
         self.remove_where(|k| {
-            k.service == service && matches!(&k.what, What::Collection(c) if is_liked_playlist(c) || (c.kind == Kind::Playlist && c.raw == LIKED_YOUTUBE))
+            k.service == service && matches!(&k.what, What::Collection(c) if is_liked_playlist(c) || is_liked_youtube(c))
         });
         if let Some(disk) = &self.disk {
             for raw in [LIKED_RAW, LIKED_YOUTUBE] {

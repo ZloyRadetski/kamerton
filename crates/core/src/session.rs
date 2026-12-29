@@ -1,6 +1,6 @@
 //! Сессия: один активный сервис, его очередь и горячая смена.
 
-use crate::{Engine, EngineEvent, Error, MediaId, Queue, QueueItem, Repeat, Result, Service, Track, downloads::Store};
+use crate::{Engine, EngineEvent, Error, MediaId, Queue, QueueItem, Repeat, Result, Service, Track, Transitions, downloads::Store};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -44,6 +44,7 @@ pub enum Command {
     PreviousTrack,
     Seek(u64),
     SetVolume(f32),
+    SetTransitions(Transitions),
     SetShuffle(bool),
     SetRepeat(Repeat),
     Append(Track),
@@ -176,6 +177,7 @@ pub struct Session {
     /// Текущий трек передан движку.
     loaded: bool,
     failures: u32,
+    transitions: Transitions,
 }
 
 impl Session {
@@ -214,6 +216,7 @@ impl Session {
             active: false,
             loaded: false,
             failures: 0,
+            transitions: Transitions::default(),
             saved,
         };
         session.show_slot();
@@ -329,6 +332,7 @@ impl Session {
             self.active = true;
             self.loaded = false;
             engine.set_volume(self.saved.volume).await?;
+            engine.set_transitions(self.transitions).await?;
         }
         Ok(engine)
     }
@@ -432,8 +436,10 @@ impl Session {
     }
 
     async fn command(&mut self, command: Command) -> Result<()> {
-        // Без активного сервиса работают только громкость и сама смена.
-        if self.saved.active.is_none() && !matches!(command, Command::Switch(_) | Command::Forget(_) | Command::SetVolume(_)) {
+        // Без активного сервиса работают только настройки звука и сама смена.
+        if self.saved.active.is_none()
+            && !matches!(command, Command::Switch(_) | Command::Forget(_) | Command::SetVolume(_) | Command::SetTransitions(_))
+        {
             return Err(Error::AuthRequired);
         }
         match command {
@@ -486,6 +492,13 @@ impl Session {
                     if self.active {
                         self.backend()?.engine.set_volume(self.saved.volume).await?;
                     }
+                }
+                Ok(())
+            }
+            Command::SetTransitions(wanted) => {
+                self.transitions = wanted;
+                if self.active {
+                    self.backend()?.engine.set_transitions(wanted).await?;
                 }
                 Ok(())
             }
