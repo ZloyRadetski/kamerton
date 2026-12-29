@@ -459,15 +459,21 @@ export component ControlBox inherits Rectangle {
         height: 16px;
         Label {
             x: 0;
-            width: self.preferred-width;
+            width: parent.width / 2 - 4px;
+            height: parent.height;
             text: Player.position-text;
             font-size: 13px;
+            horizontal-alignment: left;
+            overflow: clip;
         }
         Label {
-            x: parent.width - self.width;
-            width: self.preferred-width;
+            x: parent.width / 2 + 4px;
+            width: parent.width / 2 - 4px;
+            height: parent.height;
             text: Player.length-text;
             font-size: 13px;
+            horizontal-alignment: right;
+            overflow: clip;
         }
     }
     transport := HorizontalLayout {
