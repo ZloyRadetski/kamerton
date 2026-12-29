@@ -273,9 +273,11 @@ component CarouselArrow inherits Press {
 
 component CarouselCard inherits Rectangle {
     in property <CardData> card;
+    callback hover(bool);
     private property <length> art: self.width - 16px;
     private property <bool> active: root.card.key == Player.source || root.card.key == Player.starting;
     private property <bool> hot: tile.hovered || tile.has-focus || play-btn.hovered || play-btn.has-focus;
+    changed hot => { root.hover(self.hot); }
     height: art + 76px;
     tile := Press {
         x: 0;
@@ -345,7 +347,44 @@ component CardCarousel inherits Rectangle {
     private property <length> tile-h: tile-w + 60px;
     private property <length> total-w: root.cards.length > 0 ? root.cards.length * (tile-w + gap) - gap : 0px;
     private property <length> step: max(tile-w + gap, flick.width - tile-w);
+    private property <int> hovered-item: -1;
+    private property <bool> can-left: Nav.wide && flick.content-x < -2px;
+    private property <bool> can-right: Nav.wide && flick.content-width > flick.width + 2px && -flick.content-x < flick.content-width - flick.width - 2px;
+    private property <bool> hot: bg-hover.has-hover || root.hovered-item >= 0 || left-arrow.hovered || left-arrow.has-focus || right-arrow.hovered || right-arrow.has-focus;
+    // Плавная прокрутка по стрелкам без вмешательства в ручной скролл/свайп.
+    private property <bool> animating;
+    private property <bool> anim-toggle;
+    private property <float> anim-start;
+    private property <float> anim-end: 1.0;
+    private property <length> anim-from;
+    private property <length> anim-to;
+    private property <float> anim-t: root.anim-toggle ? 1.0 : 0.0;
+    animate anim-t { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    changed anim-t => {
+        if root.animating && abs(root.anim-end - root.anim-start) > 0.001 {
+            flick.content-x = root.anim-from + (root.anim-to - root.anim-from) * clamp((root.anim-t - root.anim-start) / (root.anim-end - root.anim-start), 0.0, 1.0);
+            if abs(root.anim-t - root.anim-end) < 0.001 {
+                root.animating = false;
+            }
+        }
+    }
+    function scroll-by(delta: length) {
+        root.anim-from = flick.content-x;
+        root.anim-to = clamp((root.animating ? root.anim-to : flick.content-x) + delta, min(0px, flick.width - flick.content-width), 0px);
+        if abs(root.anim-to - root.anim-from) > 1px {
+            root.anim-start = root.anim-t;
+            root.anim-end = root.anim-toggle ? 0.0 : 1.0;
+            root.animating = true;
+            root.anim-toggle = !root.anim-toggle;
+        }
+    }
     height: tile-h + 8px;
+    bg-hover := TouchArea {
+        x: -8px;
+        y: 0;
+        width: parent.width + 16px;
+        height: root.tile-h;
+    }
     flick := Flickable {
         x: -8px;
         y: 0;
@@ -354,36 +393,45 @@ component CardCarousel inherits Rectangle {
         content-width: max(self.width, root.total-w);
         content-height: root.tile-h;
         interactive: true;
+        flicked => { root.animating = false; }
         for card[i] in root.cards: CarouselCard {
             x: i * (root.tile-w + root.gap);
             y: 0;
             width: root.tile-w;
             card: card;
+            hover(on) => {
+                if on { root.hovered-item = i; }
+                else if root.hovered-item == i { root.hovered-item = -1; }
+            }
         }
     }
-    if Nav.wide && flick.content-x < -2px: CarouselArrow {
+    left-arrow := CarouselArrow {
         x: 4px;
         y: 8px + (root.tile-w - 16px - self.height) / 2;
         right: false;
-        clicked => {
-            flick.content-x = min(0px, flick.content-x + root.step);
-        }
+        enabled: root.hot && root.can-left;
+        opacity: root.hot && root.can-left ? 1.0 : 0.0;
+        animate opacity { duration: 150ms; }
+        clicked => { root.scroll-by(root.step); }
     }
-    if Nav.wide && flick.content-width > flick.width + 2px && -flick.content-x < flick.content-width - flick.width - 2px: CarouselArrow {
+    right-arrow := CarouselArrow {
         x: parent.width - self.width - 4px;
         y: 8px + (root.tile-w - 16px - self.height) / 2;
         right: true;
-        clicked => {
-            flick.content-x = max(flick.width - flick.content-width, flick.content-x - root.step);
-        }
+        enabled: root.hot && root.can-right;
+        opacity: root.hot && root.can-right ? 1.0 : 0.0;
+        animate opacity { duration: 150ms; }
+        clicked => { root.scroll-by(-root.step); }
     }
 }
 
 component QuickTrackRow inherits Rectangle {
     in property <TrackData> track;
+    callback hover(bool);
     private property <bool> current: root.track.id == Player.id;
     private property <bool> linked;
     private property <bool> hot: line.hovered || line.has-focus || more-btn.hovered || more-btn.has-focus || root.linked;
+    changed hot => { root.hover(self.hot); }
     height: 60px;
     line := Press {
         x: 0;
@@ -471,7 +519,43 @@ component TrackCarousel inherits Rectangle {
     private property <length> row-h: 62px;
     private property <length> total-w: root.cols > 0 ? root.cols * (col-w + col-gap) - col-gap + 6px : 0px;
     private property <length> step: col-w + col-gap;
+    private property <int> hovered-item: -1;
+    private property <bool> can-left: Nav.wide && flick.content-x < -2px;
+    private property <bool> can-right: Nav.wide && flick.content-width > flick.width + 2px && -flick.content-x < flick.content-width - flick.width - 2px;
+    private property <bool> hot: bg-hover.has-hover || root.hovered-item >= 0 || left-arrow.hovered || left-arrow.has-focus || right-arrow.hovered || right-arrow.has-focus;
+    private property <bool> animating;
+    private property <bool> anim-toggle;
+    private property <float> anim-start;
+    private property <float> anim-end: 1.0;
+    private property <length> anim-from;
+    private property <length> anim-to;
+    private property <float> anim-t: root.anim-toggle ? 1.0 : 0.0;
+    animate anim-t { duration: 320ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    changed anim-t => {
+        if root.animating && abs(root.anim-end - root.anim-start) > 0.001 {
+            flick.content-x = root.anim-from + (root.anim-to - root.anim-from) * clamp((root.anim-t - root.anim-start) / (root.anim-end - root.anim-start), 0.0, 1.0);
+            if abs(root.anim-t - root.anim-end) < 0.001 {
+                root.animating = false;
+            }
+        }
+    }
+    function scroll-by(delta: length) {
+        root.anim-from = flick.content-x;
+        root.anim-to = clamp((root.animating ? root.anim-to : flick.content-x) + delta, min(0px, flick.width - flick.content-width), 0px);
+        if abs(root.anim-to - root.anim-from) > 1px {
+            root.anim-start = root.anim-t;
+            root.anim-end = root.anim-toggle ? 0.0 : 1.0;
+            root.animating = true;
+            root.anim-toggle = !root.anim-toggle;
+        }
+    }
     height: per-col * row-h + 8px;
+    bg-hover := TouchArea {
+        x: -6px;
+        y: 0;
+        width: parent.width + 12px;
+        height: root.per-col * root.row-h;
+    }
     flick := Flickable {
         x: -6px;
         y: 0;
@@ -480,78 +564,106 @@ component TrackCarousel inherits Rectangle {
         content-width: max(self.width, root.total-w);
         content-height: root.per-col * root.row-h;
         interactive: true;
+        flicked => { root.animating = false; }
         for track[i] in root.tracks: QuickTrackRow {
             x: floor(i / 4) * (root.col-w + root.col-gap);
             y: mod(i, 4) * root.row-h;
             width: root.col-w;
             track: track;
+            hover(on) => {
+                if on { root.hovered-item = i; }
+                else if root.hovered-item == i { root.hovered-item = -1; }
+            }
         }
     }
-    if Nav.wide && flick.content-x < -2px: CarouselArrow {
+    left-arrow := CarouselArrow {
         x: 4px;
         y: (flick.height - self.height) / 2;
         right: false;
-        clicked => {
-            flick.content-x = min(0px, flick.content-x + root.step);
-        }
+        enabled: root.hot && root.can-left;
+        opacity: root.hot && root.can-left ? 1.0 : 0.0;
+        animate opacity { duration: 150ms; }
+        clicked => { root.scroll-by(root.step); }
     }
-    if Nav.wide && flick.content-width > flick.width + 2px && -flick.content-x < flick.content-width - flick.width - 2px: CarouselArrow {
+    right-arrow := CarouselArrow {
         x: parent.width - self.width - 4px;
         y: (flick.height - self.height) / 2;
         right: true;
-        clicked => {
-            flick.content-x = max(flick.width - flick.content-width, flick.content-x - root.step);
-        }
+        enabled: root.hot && root.can-right;
+        opacity: root.hot && root.can-right ? 1.0 : 0.0;
+        animate opacity { duration: 150ms; }
+        clicked => { root.scroll-by(-root.step); }
     }
 }
 
-component CardView inherits Press {
+component CardView inherits Rectangle {
     in property <CardData> card;
     in property <bool> boxed;
+    private property <bool> active: root.card.key == Player.source || root.card.key == Player.starting;
+    private property <bool> hot: tile.hovered || tile.has-focus || play-btn.hovered || play-btn.has-focus;
     height: self.width + (root.boxed ? 64px : 48px);
-    label: root.card.title + ", " + root.card.info;
-    border-radius: root.boxed ? 18px : 12px;
-    background: root.boxed ? Theme.panel : transparent;
-    clip: root.boxed;
-    flat: true;
-    clicked => { Page.open-card(root.card.key); }
-    context(x, y) => { Page.card-menu(root.card.key, x, y); }
-    Cover {
+    if !root.boxed: Rectangle {
+        x: -6px;
+        y: -6px;
+        width: parent.width + 12px;
+        height: parent.height + 12px;
+        border-radius: 16px;
+        background: root.hot ? Theme.panel : transparent;
+        animate background { duration: 120ms; }
+    }
+    tile := Press {
         x: 0;
         y: 0;
-        width: root.width;
-        height: root.width;
-        radius: root.card.round ? self.width / 2 : root.boxed ? 0px : 18px;
-        cover: root.card.cover;
-    }
-    VerticalLayout {
-        x: root.boxed ? 12px : 0px;
-        y: root.width + (root.boxed ? 12px : 8px);
-        width: root.width - (root.boxed ? 12px + 10px + 44px + 8px : 0px);
-        height: 40px;
-        Text {
-            height: 20px;
-            text: root.card.title;
-            color: root.card.key == Player.source ? Theme.accent : Theme.text;
-            font-size: 15px;
-            font-weight: 700;
-            overflow: elide;
-            vertical-alignment: center;
-            horizontal-alignment: root.card.round ? center : left;
-            accessible-role: none;
+        width: parent.width;
+        height: parent.height;
+        label: root.card.title + ", " + root.card.info;
+        border-radius: root.boxed ? 18px : 12px;
+        background: root.boxed ? Theme.panel : transparent;
+        clip: root.boxed;
+        flat: true;
+        clicked => { Page.open-card(root.card.key); }
+        context(x, y) => { Page.card-menu(root.card.key, x, y); }
+        Cover {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.width;
+            radius: root.card.round ? self.width / 2 : root.boxed ? 0px : 14px;
+            cover: root.card.cover;
         }
-        Label {
-            height: 20px;
-            text: root.card.info;
-            horizontal-alignment: root.card.round ? center : left;
-            accessible-role: none;
+        VerticalLayout {
+            x: root.boxed ? 12px : 0px;
+            y: root.width + (root.boxed ? 12px : 8px);
+            width: root.width - (root.boxed ? 12px + 10px + 44px + 8px : 0px);
+            height: 40px;
+            Text {
+                height: 20px;
+                text: root.card.title;
+                color: root.card.key == Player.source ? Theme.accent : Theme.text;
+                font-size: 15px;
+                font-weight: 700;
+                overflow: elide;
+                vertical-alignment: center;
+                horizontal-alignment: root.card.round ? center : left;
+                accessible-role: none;
+            }
+            Label {
+                height: 20px;
+                text: root.card.info;
+                horizontal-alignment: root.card.round ? center : left;
+                accessible-role: none;
+            }
         }
     }
-    if root.boxed: CardButton {
-        x: root.width - self.width - 10px;
-        y: root.width + 10px;
+    play-btn := CardButton {
+        x: root.width - self.width - (root.boxed ? 10px : 8px);
+        y: root.boxed ? root.width + 10px : root.width - self.height - 8px;
+        enabled: root.boxed || root.hot || root.active;
+        opacity: root.boxed || root.hot || root.active ? 1.0 : 0.0;
+        animate opacity { duration: 120ms; }
         key: root.card.key;
         title: root.card.title;
+        accent-always: !root.boxed;
     }
 }
 
