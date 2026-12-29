@@ -154,6 +154,10 @@ fn artist_page() {
     let artist = id(Kind::Artist, "UCRr1xG_2WIDs18a6cIiCxeA");
     let page = parse::collection_page(&artist, &fixture!("artist")).unwrap();
     assert_eq!(page.info.title, "Daft Punk");
+    assert_eq!(
+        page.info.artwork.best(400),
+        Some("https://lh3.googleusercontent.com/qLhu6Py_4_xoBsoubKQsXlhOQGqU9YU1ZRAbFusF0LlrPkXbbpu7bEh-k_ZtE4JwLgubvucAQqcK1hRk=w544-h544-p-l90-rj")
+    );
     assert_eq!(page.tracks.len(), 3);
     assert_eq!(page.tracks[0].plays.as_deref(), Some("1,2\u{a0}млрд"));
     assert!(page.shelves.len() >= 2);

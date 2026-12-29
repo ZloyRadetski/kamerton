@@ -163,10 +163,10 @@ struct Header {
 }
 
 fn header(json: &Value) -> Option<Header> {
-    let header =
+    let (kind_key, header) =
         ["musicResponsiveHeaderRenderer", "musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer", "musicDetailHeaderRenderer"]
             .iter()
-            .find_map(|key| find(json, key))?;
+            .find_map(|key| find(json, key).map(|h| (*key, h)))?;
     let title = text(&header["title"]);
     if title.is_empty() {
         return None;
@@ -194,7 +194,17 @@ fn header(json: &Value) -> Option<Header> {
         (None, author) if kind_year.is_empty() => author.to_owned(),
         (None, author) => format!("{kind_year} • {author}"),
     };
-    let art = items::artwork(header.get("thumbnail").unwrap_or(&Value::Null));
+    // У `musicVisualHeaderRenderer` круглая аватарка в `foregroundThumbnail`, а в `thumbnail` — широкий баннер.
+    let thumb = header
+        .get("foregroundThumbnail")
+        .filter(|v| find(v, "thumbnails").is_some())
+        .or_else(|| header.get("thumbnail"))
+        .unwrap_or(&Value::Null);
+    let art = if matches!(kind_key, "musicImmersiveHeaderRenderer" | "musicVisualHeaderRenderer") {
+        items::square_artwork(thumb)
+    } else {
+        items::artwork(thumb)
+    };
     Some(Header { title, subtitle, artists, count: track_count(&text(&header["secondSubtitle"])), art })
 }
 

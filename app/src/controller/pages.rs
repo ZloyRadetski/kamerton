@@ -145,6 +145,15 @@ impl Pages {
         {
             fresh = false;
         }
+        // Старые кэшированные страницы артистов с широким баннером (`w540-h225`) тоже обновляем сразу.
+        if fresh
+            && key.service == "ytmusic"
+            && matches!(&key.what, What::Collection(id) if id.kind == Kind::Artist)
+            && let Body::Collection(p) = &*stored.body
+            && p.info.artwork.0.iter().any(|a| is_wide_google_banner(&a.url))
+        {
+            fresh = false;
+        }
         Some(Hit { page: pick(&stored.body)?, at: stored.at, stale: !fresh })
     }
 
@@ -244,6 +253,14 @@ impl Pages {
     pub fn age(&mut self, by: Duration) {
         self.map.values_mut().for_each(|s| s.at -= by);
     }
+}
+
+/// Широкий баннер Google (`=w540-h225-...`), который раньше попадал в круглую аватарку артиста.
+pub(super) fn is_wide_google_banner(url: &str) -> bool {
+    let Some((_, options)) = url.rsplit_once("=w") else { return false };
+    let Some((w, rest)) = options.split_once("-h") else { return false };
+    let h = rest.split('-').next().unwrap_or("");
+    matches!((w.parse::<u32>(), h.parse::<u32>()), (Ok(w), Ok(h)) if w != h)
 }
 
 /// Начало списка не изменилось и длина прежняя, значит, хвост перечитывать незачем.

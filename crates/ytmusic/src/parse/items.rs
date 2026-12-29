@@ -38,6 +38,52 @@ pub(crate) fn artwork(value: &Value) -> Artwork {
     Artwork(sizes)
 }
 
+/// Аватарка артиста: из широкого баннера Google (`=w1080-h450-p-l90-rj`) делает квадратные размеры,
+/// чтобы при обрезке в круг портрет не приближался в 2.4 раза.
+pub(crate) fn square_artwork(value: &Value) -> Artwork {
+    let Some(list) = super::find(value, "thumbnails") else {
+        return Artwork::default();
+    };
+    let entries = array(list);
+    let mut non_square_google: Option<(String, String)> = None;
+    let mut all_non_square = !entries.is_empty();
+    for t in entries {
+        let Some(url) = t["url"].as_str() else { continue };
+        let w = t["width"].as_u64().unwrap_or(0);
+        let h = t["height"].as_u64().unwrap_or(0);
+        if w > 0 && h > 0 && w == h {
+            all_non_square = false;
+            break;
+        }
+        if non_square_google.is_none()
+            && let Some((base, tail)) = google_wh(url)
+        {
+            let base = if base.starts_with("//") { format!("https:{base}") } else { base.to_owned() };
+            non_square_google = Some((base, tail.to_owned()));
+        }
+    }
+    if all_non_square
+        && let Some((base, tail)) = non_square_google
+    {
+        return Artwork(
+            [226u32, LARGE, 800]
+                .into_iter()
+                .map(|size| ArtworkSize { url: format!("{base}=w{size}-h{size}{tail}"), width: size })
+                .collect(),
+        );
+    }
+    artwork(value)
+}
+
+/// Разбирает Google-ссылку вида `…=w1080-h450-p-l90-rj` на `(база, хвост "-p-l90-rj")`.
+fn google_wh(url: &str) -> Option<(&str, &str)> {
+    let (base, options) = url.rsplit_once("=w")?;
+    let (width, rest) = options.split_once("-h")?;
+    let tail = rest.find('-').map_or("", |at| &rest[at..]);
+    let height = &rest[..rest.len() - tail.len()];
+    (width.parse::<u32>().is_ok() && height.parse::<u32>().is_ok()).then_some((base, tail))
+}
+
 /// Квадратные картинки Google принимают размер в адресе: `…=w120-h120-l90-rj`.
 fn resized(url: &str, size: u32) -> Option<String> {
     let (base, options) = url.rsplit_once("=w")?;
@@ -297,5 +343,24 @@ mod tests {
         assert_eq!(art.0[1].url, "https://lh3.test/x=w544-h544-l90-rj");
         assert_eq!(resized("https://lh3.test/x=w540-h225-p-l90-rj", LARGE), None);
         assert_eq!(resized("https://i.ytimg.test/vi/1/hq.jpg", LARGE), None);
+    }
+
+    #[test]
+    fn converts_wide_artist_banner_to_square_avatar() {
+        let banner = json!({
+            "thumbnails": [
+                {"url": "https://lh3.test/abc=w540-h225-p-l90-rj", "width": 540, "height": 225},
+                {"url": "https://lh3.test/abc=w1080-h450-p-l90-rj", "width": 1080, "height": 450}
+            ]
+        });
+        let art = square_artwork(&banner);
+        assert_eq!(
+            art.0.iter().map(|s| (s.width, s.url.as_str())).collect::<Vec<_>>(),
+            [
+                (226, "https://lh3.test/abc=w226-h226-p-l90-rj"),
+                (544, "https://lh3.test/abc=w544-h544-p-l90-rj"),
+                (800, "https://lh3.test/abc=w800-h800-p-l90-rj"),
+            ]
+        );
     }
 }

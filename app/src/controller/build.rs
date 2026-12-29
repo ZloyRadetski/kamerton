@@ -666,7 +666,13 @@ impl Controller {
         };
 
         let artist = page_info.id.kind == Kind::Artist;
-        let art = if page_info.artwork.0.is_empty() { &card.artwork } else { &page_info.artwork };
+        let art = if page_info.artwork.0.is_empty()
+            || (artist && !card.artwork.0.is_empty() && page_info.artwork.0.iter().any(|a| super::pages::is_wide_google_banner(&a.url)))
+        {
+            &card.artwork
+        } else {
+            &page_info.artwork
+        };
         let info = if !page_info.subtitle.is_empty() {
             page_info.subtitle.clone()
         } else if artist {
