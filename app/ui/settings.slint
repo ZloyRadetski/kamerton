@@ -1,7 +1,7 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
-import { Press, RoundButton, PillButton, Chip, Slider, Switch, Heading, Label } from "widgets.slint";
+import { Press, RoundButton, PillButton, Slider, Switch, Heading, Label } from "widgets.slint";
 import { Strings } from "strings.slint";
 import { Nav, Settings, Devices, Player } from "state.slint";
 
@@ -61,6 +61,68 @@ component Option inherits Press {
         VerticalLayout {
             alignment: center;
             Switch { on: root.on; }
+        }
+    }
+}
+
+component SegmentedChoice inherits VerticalLayout {
+    in property <string> title;
+    in property <[string]> options;
+    in property <int> selected;
+    callback pick(int);
+    padding-top: 12px;
+    padding-bottom: 12px;
+    padding-left: 14px;
+    padding-right: 14px;
+    spacing: 10px;
+    Line { title: root.title; }
+    Rectangle {
+        height: 42px;
+        border-radius: 12px;
+        background: Theme.bg;
+        border-width: 1px;
+        border-color: Theme.line;
+        private property <length> inner-w: max(0px, self.width - 6px);
+        private property <length> seg-w: inner-w / max(1, root.options.length);
+        // Плавно скользящая подложка выбранного варианта.
+        Rectangle {
+            x: 3px + clamp(root.selected, 0, max(0, root.options.length - 1)) * parent.seg-w;
+            y: 3px;
+            width: parent.seg-w;
+            height: parent.height - 6px;
+            border-radius: 9px;
+            background: Theme.raised;
+            border-width: 1px;
+            border-color: #ffffff1a;
+            animate x { duration: 180ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+        }
+        HorizontalLayout {
+            padding: 3px;
+            for name[i] in root.options: Press {
+                horizontal-stretch: 1;
+                height: parent.height - 6px;
+                border-radius: 9px;
+                label: name;
+                flat: i == root.selected;
+                accessible-role: radio-button;
+                accessible-checkable: true;
+                accessible-checked: i == root.selected;
+                clicked => { root.pick(i); }
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    height: parent.height;
+                    text: name;
+                    color: i == root.selected ? Theme.text : Theme.dim;
+                    animate color { duration: 140ms; }
+                    font-size: Nav.wide ? 14px : 13px;
+                    font-weight: i == root.selected ? 600 : 500;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
         }
     }
 }
@@ -172,53 +234,25 @@ export component SettingsView inherits ScrollView {
                         on: Settings.netease;
                         clicked => { Settings.toggle-netease(); }
                     }
-                    VerticalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 10px;
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        spacing: 10px;
-                        Line { title: Strings.settings-language-title; }
-                        HorizontalLayout {
-                            alignment: Nav.wide ? start : stretch;
-                            spacing: 6px;
-                            for item in [
-                                { label: Strings.settings-language-auto, value: 0 },
-                                { label: Strings.settings-language-ru, value: 1 },
-                                { label: Strings.settings-language-en, value: 2 },
-                            ]: Chip {
-                                pad-left: Nav.wide ? 13px : 8px;
-                                pad-right: Nav.wide ? 13px : 8px;
-                                font-size: Nav.wide ? 14px : 13px;
-                                text: item.label;
-                                active: Settings.language == item.value;
-                                clicked => { Settings.set-language(item.value); }
-                            }
-                        }
+                    SegmentedChoice {
+                        title: Strings.settings-language-title;
+                        options: [
+                            Strings.settings-language-auto,
+                            Strings.settings-language-ru,
+                            Strings.settings-language-en,
+                        ];
+                        selected: Settings.language;
+                        pick(v) => { Settings.set-language(v); }
                     }
-                    if Settings.has-tray: VerticalLayout {
-                        padding-top: 12px;
-                        padding-bottom: 10px;
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        spacing: 10px;
-                        Line { title: Strings.settings-close-title; }
-                        HorizontalLayout {
-                            alignment: Nav.wide ? start : stretch;
-                            spacing: 6px;
-                            for item in [
-                                { label: Strings.settings-close-ask, value: 0 },
-                                { label: Strings.settings-close-tray, value: 1 },
-                                { label: Strings.settings-close-quit, value: 2 },
-                            ]: Chip {
-                                pad-left: Nav.wide ? 13px : 8px;
-                                pad-right: Nav.wide ? 13px : 8px;
-                                font-size: Nav.wide ? 14px : 13px;
-                                text: item.label;
-                                active: Settings.close-action == item.value;
-                                clicked => { Settings.set-close-action(item.value); }
-                            }
-                        }
+                    if Settings.has-tray: SegmentedChoice {
+                        title: Strings.settings-close-title;
+                        options: [
+                            Strings.settings-close-ask,
+                            Strings.settings-close-tray,
+                            Strings.settings-close-quit,
+                        ];
+                        selected: Settings.close-action;
+                        pick(v) => { Settings.set-close-action(v); }
                     }
                 }
                 Rectangle { height: 20px; }
