@@ -905,9 +905,22 @@ fn home_hero_always_first_and_carousels_open_shelf() {
     rig.ui(Action::OpenShelf(0));
     let opened = rig.controller.model();
     assert_eq!(opened.screen, Screen::Collection);
+    assert_eq!(opened.section, Screen::Collection, "внутри полки «Главная» не должна гореть активной");
+    assert_eq!(opened.opened_card, -1);
     assert_eq!(opened.page.rows.iter().filter(|r| r.kind == RowKind::Track).count(), 6);
     rig.ui(Action::Back);
-    assert_eq!(rig.controller.model().screen, Screen::Home);
+    let back = rig.controller.model();
+    assert_eq!(back.screen, Screen::Home);
+    assert_eq!(back.section, Screen::Home);
+
+    // Открытие плейлиста снимает подсветку с «Главной» и выставляет opened_card.
+    let card_key = model.page.rows[0].index;
+    rig.ui(Action::OpenCard(card_key));
+    let pl = rig.controller.model();
+    assert_eq!(pl.screen, Screen::Collection);
+    assert_eq!(pl.section, Screen::Collection);
+    assert_eq!(pl.opened_card, card_key);
+    rig.ui(Action::Back);
 
     // «Показать все» для полки коллекций открывает полную сетку карточек.
     rig.ui(Action::OpenShelf(1));

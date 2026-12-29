@@ -233,6 +233,7 @@ impl App {
 
         set!(Nav, set_screen, screen);
         set!(Nav, set_section, section);
+        set!(Nav, set_opened_card, opened_card);
         set!(Nav, set_wide, wide);
         set!(Nav, set_side_player, side_player);
         set!(Nav, set_columns, columns);

@@ -557,7 +557,13 @@ component CardView inherits Press {
 
 component HeroRow inherits Rectangle {
     in property <Row> item;
-    height: Nav.wide ? 380px : 190px;
+    private property <bool> roomy: Nav.wide && root.width >= 600px;
+    private property <length> cover-w: min(root.height, root.width * 0.46);
+    private property <length> pad-x: root.roomy ? 28px : 18px;
+    private property <length> gap: root.roomy ? 24px : 14px;
+    private property <length> text-w: max(110px, root.width - root.cover-w - root.pad-x - root.gap);
+    private property <length> title-size: clamp(root.text-w * 0.105, Nav.wide ? 22px : 19px, Nav.wide ? 44px : 26px);
+    height: Nav.wide ? clamp(root.width * 0.42, 220px, 340px) : clamp(root.width * 0.52, 180px, 220px);
     Press {
         x: 0;
         y: 0;
@@ -572,47 +578,50 @@ component HeroRow inherits Rectangle {
         Cover {
             x: parent.width - self.width;
             y: 0;
-            width: parent.height;
+            width: root.cover-w;
             height: parent.height;
             radius: 0px;
             background: transparent;
             cover: root.item.cover;
         }
         VerticalLayout {
-            x: Nav.wide ? 28px : 18px;
+            x: root.pad-x;
             y: 0;
-            width: Nav.wide ? max(290px, parent.width - parent.height - 28px) : parent.width - 36px;
+            width: root.text-w;
             height: parent.height;
-            padding-bottom: Nav.wide ? 28px : 18px;
+            padding-top: root.roomy ? 20px : 14px;
+            padding-bottom: root.roomy ? 28px : 18px;
             alignment: end;
             Text {
-                width: Nav.wide ? min(parent.width, max(320px, self.preferred-width)) : min(parent.width, 150px);
+                width: parent.width;
                 text: root.item.title;
                 color: Theme.text;
-                font-size: Nav.wide ? 46px : 26px;
+                font-size: root.title-size;
                 font-weight: 700;
                 letter-spacing: self.font-size * -0.025;
                 wrap: word-wrap;
                 overflow: elide;
-                height: min(self.preferred-height, self.font-size * (Nav.wide ? 3.9 : 2.6));
+                height: min(self.preferred-height, root.title-size * 2.7);
                 accessible-role: none;
             }
-            Rectangle { height: 8px; }
+            Rectangle { height: root.roomy ? 8px : 6px; }
             Text {
-                width: Nav.wide ? min(parent.width, 290px) : min(parent.width, 150px);
-                max-height: 44px;
+                width: parent.width;
+                max-height: 40px;
                 text: root.item.info;
                 color: Theme.soft;
-                font-size: Nav.wide ? 16px : 14px;
+                font-size: root.roomy ? 16px : 14px;
                 wrap: word-wrap;
                 overflow: elide;
                 accessible-role: none;
             }
-            Rectangle { height: Nav.wide ? 20px : 14px; }
+            Rectangle { height: root.roomy ? 20px : 14px; }
             HorizontalLayout {
                 alignment: start;
                 PillButton {
                     private property <bool> playing: root.item.index == Player.source && Player.playing;
+                    height: root.roomy ? 48px : 42px;
+                    font-size: root.roomy ? 15px : 14px;
                     text: self.playing ? Strings.action-pause : Strings.action-listen;
                     icon: self.playing ? Icons.pause : Icons.play;
                     opacity: root.item.index == Player.starting ? 0.5 : 1;
@@ -630,8 +639,10 @@ component HeroRow inherits Rectangle {
 
 component HeaderRow inherits Rectangle {
     in property <Row> item;
-    private property <length> art: Nav.wide ? 200px : 132px;
-    height: art + (Nav.wide ? 14px : 14px);
+    private property <bool> roomy: Nav.wide && root.width >= 580px;
+    private property <length> art: Nav.wide ? (root.roomy ? 200px : 156px) : 132px;
+    private property <length> title-size: Nav.wide ? clamp((root.width - root.art - 24px) * 0.105, 24px, 44px) : 22px;
+    height: art + 14px;
     Cover {
         x: 0;
         y: 0;
@@ -641,22 +652,22 @@ component HeaderRow inherits Rectangle {
         cover: root.item.cover;
     }
     VerticalLayout {
-        x: root.art + (Nav.wide ? 24px : 16px);
+        x: root.art + (root.roomy ? 24px : 16px);
         // Две строки крупного названия чуть выше обложки.
-        y: Nav.wide ? -8px : 0px;
-        width: root.width - self.x;
+        y: root.roomy ? -8px : 0px;
+        width: max(120px, root.width - self.x);
         height: root.art - self.y;
         alignment: end;
         Text {
             text: root.item.title;
             color: Theme.text;
-            font-size: Nav.wide ? 44px : 22px;
+            font-size: root.title-size;
             font-weight: 700;
             letter-spacing: self.font-size * -0.025;
             wrap: word-wrap;
             overflow: elide;
             width: parent.width;
-            height: min(self.preferred-height, Nav.wide ? 116px : 56px);
+            height: min(self.preferred-height, root.roomy ? 116px : 66px);
         }
         Rectangle { height: 6px; }
         if root.item.track.artists.length > 0: ArtistLinks {
@@ -840,12 +851,14 @@ export component RowView inherits Rectangle {
     private property <length> inner: self.width - 2 * pad;
     private property <int> columns: Nav.columns;
     private property <length> card-width: (inner - (columns - 1) * 12px) / columns;
-    height: item.kind == RowKind.hero ? (Nav.wide ? 380px : 190px)
+    private property <length> hero-h: Nav.wide ? clamp(inner * 0.42, 220px, 340px) : clamp(inner * 0.52, 180px, 220px);
+    private property <length> header-h: Nav.wide ? (inner >= 580px ? 214px : 170px) : 146px;
+    height: item.kind == RowKind.hero ? hero-h
         : item.kind == RowKind.section ? (item.flag ? 40px : Nav.wide ? 64px : 60px)
         : item.kind == RowKind.cards ? card-width + (item.boxed ? 64px + 12px : 48px + 16px)
         : item.kind == RowKind.card-carousel ? ((Nav.wide ? 188px : 154px) + 68px)
         : item.kind == RowKind.track-carousel ? (min(4, max(1, item.tracks.length)) * 62px + 8px)
-        : item.kind == RowKind.header ? (Nav.wide ? 214px : 146px)
+        : item.kind == RowKind.header ? header-h
         : item.kind == RowKind.artist-hit ? 108px
         : item.kind == RowKind.recent ? 52px
         : item.kind == RowKind.message ? 96px

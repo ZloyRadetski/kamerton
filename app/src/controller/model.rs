@@ -235,6 +235,8 @@ pub struct ToastModel {
 pub struct Model {
     pub screen: Screen,
     pub section: Screen,
+    /// Номер открытой карточки коллекции (для подсветки в боковой панели); -1 — нет.
+    pub opened_card: i32,
     pub wide: bool,
     pub side_player: bool,
     pub columns: i32,

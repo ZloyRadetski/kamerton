@@ -9,6 +9,7 @@ import { Nav, Page, Player, Sidebar } from "state.slint";
 
 component SidebarRow inherits Rectangle {
     in property <PlaylistItem> item;
+    private property <bool> opened: root.item.key == Nav.opened-card;
     height: 50px;
     Press {
         x: 0;
@@ -16,6 +17,7 @@ component SidebarRow inherits Rectangle {
         width: parent.width;
         height: 48px;
         border-radius: 12px;
+        background: root.opened ? Theme.raised : transparent;
         label: root.item.title;
         clicked => { Page.open-card(root.item.key); }
         context(x, y) => { Page.card-menu(root.item.key, x, y); }
@@ -38,9 +40,9 @@ component SidebarRow inherits Rectangle {
             x: 58px;
             width: parent.width - self.x - (root.item.pinned ? 34px : 8px);
             text: root.item.title;
-            color: root.item.key == Player.source ? Theme.accent : Theme.soft;
+            color: root.item.key == Player.source ? Theme.accent : (root.opened ? Theme.text : Theme.soft);
             font-size: 16px;
-            font-weight: 500;
+            font-weight: root.opened ? 600 : 500;
             vertical-alignment: center;
             overflow: elide;
             accessible-role: none;

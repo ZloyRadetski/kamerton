@@ -31,8 +31,13 @@ impl Controller {
             .map(|e| e.screen)
             .find(|s| matches!(s, Screen::Home | Screen::Search | Screen::Library | Screen::Settings))
             .unwrap_or(Screen::Home);
-        // На экранах очереди и устройств с телефона ни один раздел не выбран.
-        let section = if matches!(screen, Screen::Queue | Screen::Devices) { screen } else { section };
+        // На страницах коллекций, полок, очереди и устройств ни один верхний раздел не подсвечен.
+        let section = if matches!(screen, Screen::Collection | Screen::Queue | Screen::Devices) { screen } else { section };
+        let opened_card = if screen == Screen::Collection {
+            self.top().collection.as_ref().map(|c| self.cards.find(Some(&c.card.id))).unwrap_or(-1)
+        } else {
+            -1
+        };
 
         let caps = self.capabilities();
         let service_name =
@@ -46,6 +51,7 @@ impl Controller {
         Model {
             screen,
             section,
+            opened_card,
             wide,
             side_player,
             columns,

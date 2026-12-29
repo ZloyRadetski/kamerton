@@ -242,6 +242,7 @@ component PageList inherits ListView {
 component Skeleton inherits Rectangle {
     private property <length> pad: Nav.wide ? 0px : 16px;
     private property <length> inner: self.width - 2 * pad;
+    private property <length> hero-h: Nav.wide ? clamp(inner * 0.42, 220px, 340px) : clamp(inner * 0.52, 180px, 220px);
     private property <length> card: (inner - (Nav.columns - 1) * 12px) / Nav.columns;
     clip: true;
     accessible-role: progress-indicator;
@@ -250,13 +251,13 @@ component Skeleton inherits Rectangle {
         x: root.pad;
         y: 0;
         width: root.inner;
-        height: Nav.wide ? 380px : 190px;
+        height: root.hero-h;
         border-radius: Nav.wide ? 20px : 18px;
         background: Theme.panel;
     }
     Rectangle {
         x: root.pad;
-        y: (Nav.wide ? 380px : 190px) + 24px;
+        y: root.hero-h + 24px;
         width: 120px;
         height: 22px;
         border-radius: 11px;
@@ -264,7 +265,7 @@ component Skeleton inherits Rectangle {
     }
     for i in Nav.columns * 2: Rectangle {
         x: root.pad + mod(i, Nav.columns) * (root.card + 12px);
-        y: (Nav.wide ? 380px : 190px) + 62px + floor(i / Nav.columns) * (root.card + 76px);
+        y: root.hero-h + 62px + floor(i / Nav.columns) * (root.card + 76px);
         width: root.card;
         height: root.card + 64px;
         border-radius: 18px;

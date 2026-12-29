@@ -5,6 +5,8 @@ export global Nav {
     in property <Screen> screen: Screen.home;
     // Раздел навигации, из которого пришли на текущий экран.
     in property <Screen> section: Screen.home;
+    // Номер открытой коллекции (для подсветки плейлиста в боковой панели); -1 — нет.
+    in property <int> opened-card: -1;
     in property <bool> wide;
     in property <bool> side-player;
     in property <int> columns: 2;
