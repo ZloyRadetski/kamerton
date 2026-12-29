@@ -8,7 +8,7 @@ mod service;
 use kamerton_core::{Backend, Capabilities, ServiceInfo};
 pub use run::{SCREENS, run, screenshot};
 pub use service::DemoService;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 /// Как отвечает каталог.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -27,21 +27,26 @@ pub struct Setup {
     pub signed_out: bool,
     /// Двести треков в каждом плейлисте, для замера памяти.
     pub long: bool,
+    /// На главной полки треков всех размеров.
+    pub shelves: bool,
+    /// Папка с выдуманными загрузками YouTube Music.
+    pub downloads: Option<PathBuf>,
 }
 
 pub const SPOTIFY: &str = "spotify";
 pub const YTMUSIC: &str = "ytmusic";
 
 pub fn backends(setup: &Setup) -> Vec<Backend> {
-    let capabilities = Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true };
+    let capabilities = Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true, download: true, clips: false };
     [
         ServiceInfo { id: SPOTIFY, name: "Spotify", login_hint: "Нужен Premium. Четыре шага", capabilities },
-        ServiceInfo { id: YTMUSIC, name: "YouTube Music", login_hint: "Вход через браузер", capabilities },
+        ServiceInfo { id: YTMUSIC, name: "YouTube Music", login_hint: "Вход через браузер", capabilities: Capabilities { clips: true, ..capabilities } },
     ]
     .into_iter()
     .map(|info| Backend {
-        service: DemoService::new(info, setup.mode, !setup.signed_out, setup.long),
+        service: DemoService::new(info.clone(), setup.mode, !setup.signed_out, setup.long, setup.shelves),
         engine: Arc::new(engine::SilentEngine::new()),
+        downloads: setup.downloads.as_deref().filter(|_| info.id == YTMUSIC).map(content::downloads),
     })
     .collect()
 }

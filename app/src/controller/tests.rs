@@ -1,7 +1,8 @@
 //! Контроллер с настоящей сессией и выдуманными сервисами.
 //! Задержки заданы воротами: тест сам решает, когда придёт ответ.
 
-use super::{model::Model, *};
+use super::{downloads::TAB, model::Model, *};
+use crate::ui::LoadState;
 use crate::ui::{ErrorKind, LyricsState, PageStatus, RowKind};
 use async_trait::async_trait;
 use kamerton_core::*;
@@ -46,8 +47,36 @@ struct Fake {
     engine_broken: AtomicBool,
     /// Плейлист из шести треков, порциями по два. Шестой сервис не показывает.
     has_playlist: AtomicBool,
+    /// Внизу страниц есть полка, которую надо догрузить.
+    has_late: AtomicBool,
     more_gate: Arc<Gate>,
     more_fails: AtomicUsize,
+    /// Есть только у сервиса, который умеет скачивать.
+    store: std::sync::OnceLock<Arc<kamerton_core::downloads::Store>>,
+    offline: AtomicBool,
+    /// Что ответить на вопрос о клипе.
+    clip: std::sync::Mutex<Result<Option<Clip>>>,
+    /// Какие размеры клипа спрашивали.
+    clip_sizes: std::sync::Mutex<Vec<u32>>,
+    calls: Calls,
+}
+
+/// Сколько раз спрашивали сервис.
+#[derive(Default)]
+struct Calls {
+    home: AtomicUsize,
+    search: AtomicUsize,
+    open: AtomicUsize,
+    more: AtomicUsize,
+    related: AtomicUsize,
+    late: AtomicUsize,
+    /// Медленные поиски, которые дошли до конца.
+    slow_done: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+fn count(n: &AtomicUsize) -> usize {
+    n.load(Ordering::SeqCst)
 }
 
 impl Fake {
@@ -57,7 +86,7 @@ impl Fake {
                 id,
                 name,
                 login_hint: "",
-                capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true },
+                capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true, download: false, clips: false },
             },
             signed_in: AtomicBool::new(signed_in),
             hold_home: AtomicBool::new(false),
@@ -68,8 +97,14 @@ impl Fake {
             logouts: AtomicUsize::new(0),
             engine_broken: AtomicBool::new(false),
             has_playlist: AtomicBool::new(false),
+            has_late: AtomicBool::new(false),
             more_gate: Gate::new(),
             more_fails: AtomicUsize::new(0),
+            store: std::sync::OnceLock::new(),
+            offline: AtomicBool::new(false),
+            clip: std::sync::Mutex::new(Ok(None)),
+            clip_sizes: Default::default(),
+            calls: Calls::default(),
         })
     }
 
@@ -90,6 +125,7 @@ impl Fake {
             album_id: None,
             duration_ms: Some(200_000),
             added_at: None,
+            plays: None,
             artwork: Artwork::default(),
             url: None,
         }
@@ -124,7 +160,7 @@ impl Service for Fake {
     }
 
     async fn restore(&self) -> Result<AuthState> {
-        Ok(self.state())
+        if self.offline.load(Ordering::SeqCst) { Err(Error::Offline) } else { Ok(self.state()) }
     }
 
     async fn login_start(&self) -> Result<LoginStep> {
@@ -150,7 +186,12 @@ impl Service for Fake {
         Ok(())
     }
 
+    fn failures(&self) -> u64 {
+        count(&self.calls.failures) as u64
+    }
+
     async fn home(&self) -> Result<Vec<Shelf>> {
+        self.calls.home.fetch_add(1, Ordering::SeqCst);
         if self.hold_home.load(Ordering::SeqCst) {
             self.home_gate.pass().await;
         }
@@ -189,20 +230,76 @@ impl Service for Fake {
         })
     }
 
+    async fn clip(&self, _track: &Track, size: u32) -> Result<Option<Clip>> {
+        self.clip_sizes.lock().unwrap().push(size);
+        self.clip.lock().unwrap().clone()
+    }
+
     async fn related(&self, _track: &MediaId) -> Result<Vec<Shelf>> {
+        self.calls.related.fetch_add(1, Ordering::SeqCst);
         Ok(vec![Shelf::tracks("@shelf-similar-tracks", vec![self.track("sim1"), self.track("sim2")])])
     }
 
+    fn late(&self, _owner: Option<&MediaId>, tracks: &[Track]) -> Option<String> {
+        self.has_late.load(Ordering::SeqCst).then(|| tracks.len().to_string())
+    }
+
+    async fn late_shelves(&self, _late: &str) -> Result<Vec<Shelf>> {
+        self.calls.late.fetch_add(1, Ordering::SeqCst);
+        let artist = Collection {
+            id: MediaId::new(self.info.id, Kind::Artist, "друг"),
+            title: "Друг".into(),
+            subtitle: String::new(),
+            track_count: None,
+            artwork: Artwork::default(),
+            url: None,
+        };
+        Ok(vec![Shelf::collections("@shelf-collaborators", vec![artist])])
+    }
+
     async fn search(&self, query: &str) -> Result<SearchResults> {
+        self.calls.search.fetch_add(1, Ordering::SeqCst);
         if query.starts_with("медленно") {
             self.search_gate.pass().await;
+            self.calls.slow_done.fetch_add(1, Ordering::SeqCst);
         }
         Ok(SearchResults { tracks: vec![self.track(query)], collections: Vec::new() })
     }
 
     async fn open(&self, id: &MediaId) -> Result<CollectionPage> {
+        self.calls.open.fetch_add(1, Ordering::SeqCst);
         if !self.has_playlist.load(Ordering::SeqCst) {
             return Err(Error::Offline);
+        }
+        if id.kind == Kind::Artist && id.raw == "rich_artist" {
+            let info = Collection {
+                id: id.clone(),
+                title: "Богатый артист".into(),
+                subtitle: String::new(),
+                track_count: None,
+                artwork: Artwork::default(),
+                url: None,
+            };
+            let tracks = (1..=15).map(|n| self.track(&format!("хит {n}"))).collect();
+            let card = |raw: &str, title: &str| Collection {
+                id: MediaId::new(self.info.id, Kind::Album, raw),
+                title: title.into(),
+                subtitle: "2024".into(),
+                track_count: Some(10),
+                artwork: Artwork::default(),
+                url: None,
+            };
+            let albums = (1..=6).map(|n| card(&format!("al{n}"), &format!("Альбом {n}"))).collect();
+            let singles = (1..=2).map(|n| card(&format!("sg{n}"), &format!("Сингл {n}"))).collect();
+            return Ok(CollectionPage {
+                info,
+                tracks,
+                next: None,
+                shelves: vec![
+                    Shelf::collections("Альбомы", albums),
+                    Shelf::collections("Синглы и мини-альбомы", singles),
+                ],
+            });
         }
         let info = Collection {
             id: id.clone(),
@@ -217,6 +314,7 @@ impl Service for Fake {
     }
 
     async fn open_more(&self, _id: &MediaId, next: &str) -> Result<Page<Track>> {
+        self.calls.more.fetch_add(1, Ordering::SeqCst);
         self.more_gate.pass().await;
         if self.more_fails.load(Ordering::SeqCst) > 0 {
             self.more_fails.fetch_sub(1, Ordering::SeqCst);
@@ -261,7 +359,12 @@ impl Engine for Quiet {
     async fn release(&self) -> Result<()> {
         Ok(())
     }
-    async fn load(&self, _track: &Track, _position_ms: u64, _play: bool) -> Result<()> {
+    async fn load(&self, track: &Track, position_ms: u64, play: bool) -> Result<()> {
+        // Звук пошёл: видео его ждёт.
+        if self.service.info.capabilities.clips {
+            let track = track.id.clone();
+            let _ = self.events.send(EngineEvent::Status { track, playing: play, buffering: false, position_ms, duration_ms: None });
+        }
         Ok(())
     }
     async fn set_next(&self, _track: Option<&Track>) -> Result<()> {
@@ -296,20 +399,24 @@ impl Rig {
     }
 
     fn with_finder(services: &[&Arc<Fake>], finder: Option<LyricsFinder>) -> Self {
+        Self::with_data(services, finder, None, None)
+    }
+
+    fn with_data(services: &[&Arc<Fake>], finder: Option<LyricsFinder>, saved: Option<PathBuf>, data: Option<PathBuf>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let backends = services
             .iter()
-            .map(|s| Backend { service: (*s).clone(), engine: Arc::new(Quiet { service: (*s).clone(), events: broadcast::channel(8).0 }) })
+            .map(|s| Backend { service: (*s).clone(), engine: Arc::new(Quiet { service: (*s).clone(), events: broadcast::channel(8).0 }), downloads: s.store.get().cloned() })
             .collect();
         let session = {
             let _guard = runtime.enter();
-            Session::start(backends, None)
+            Session::start(backends, saved)
         };
         let (tx, inbox) = mpsc::channel();
         let sink: Sink = Arc::new(move |msg| {
             let _ = tx.send(msg);
         });
-        let mut controller = Controller::new(session, runtime.handle().clone(), sink, Arc::default(), None, None, finder);
+        let mut controller = Controller::new(session, runtime.handle().clone(), sink, Arc::default(), data, None, finder);
         controller.start();
         Self { controller, inbox, _runtime: runtime }
     }
@@ -406,6 +513,24 @@ fn like_is_shown_at_once_and_rolled_back_on_error() {
     a.like_fails.store(false, Ordering::SeqCst);
     rig.ui(Action::Like);
     assert!(rig.settle(PAUSE).player.liked);
+}
+
+#[test]
+fn save_button_offers_likes_and_playlists() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| m.service_name == "A");
+    rig.ui(Action::SaveCurrent { x: 0.0, y: 0.0 });
+    assert!(!rig.controller.model().menu.open, "без трека сохранять нечего");
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+    rig.until("трек", |m| m.player.has_track && m.player.can_save);
+
+    rig.ui(Action::SaveCurrent { x: 0.0, y: 0.0 });
+    let menu = rig.until("плейлисты", |m| m.menu.open && !m.menu.loading).menu;
+    assert!(menu.saving && menu.picking && menu.can_like && !menu.liked);
+    rig.ui(Action::MenuLike);
+    let model = rig.settle(PAUSE);
+    assert!(model.player.liked && !model.menu.open);
 }
 
 #[test]
@@ -549,6 +674,42 @@ fn playing_card_is_marked_and_toggles() {
     let track = a.track("1");
     rig.controller.play("Тест".into(), vec![track], 0, None, None);
     rig.until("без выделения", |m| m.player.source == -1);
+}
+
+/// У «Похожего» и полки нет карточки, но их кнопка тоже ставит паузу, а не запускает заново.
+#[test]
+fn pages_without_card_toggle_too() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    // Играет что-то постороннее: на странице «Слушать», а не «Пауза».
+    rig.controller.play("Тест".into(), vec![a.track("solo")], 0, None, None);
+    rig.until("постороннее", |m| m.player.title == "solo" && m.player.playing);
+    rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
+    rig.ui(Action::MenuRelated);
+    let model = rig.until("похожее", |m| titles(m) == ["sim1", "sim2"]);
+    assert_ne!(model.page.rows[0].index, model.player.source);
+    toggles(&mut rig, "sim1", "sim2");
+
+    rig.ui(Action::Go(Screen::Home));
+    let tracks = (1..=6).map(|n| a.track(&format!("t{n}"))).collect();
+    rig.controller.home.load =
+        Load::Ready(HomeState { shelves: vec![Shelf { title: "Полка".into(), items: Vec::new(), tracks }], next: None, at: None });
+    rig.ui(Action::OpenShelf(0));
+    let model = rig.controller.model();
+    assert_ne!(model.page.rows[0].index, model.player.source, "играет другая страница");
+    toggles(&mut rig, "t1", "t2");
+}
+
+/// Включить страницу, перейти на второй трек, поставить паузу и продолжить с него же.
+fn toggles(rig: &mut Rig, first: &str, second: &str) {
+    rig.ui(Action::PlayAll { shuffle: false });
+    rig.until("играет", |m| m.player.title == first && m.player.playing && m.player.source == m.page.rows[0].index);
+    rig.ui(Action::PlayTrack(1));
+    rig.until("второй", |m| m.player.title == second && m.player.playing && m.player.source == m.page.rows[0].index);
+    rig.ui(Action::PlayAll { shuffle: false });
+    rig.until("пауза", |m| m.player.title == second && !m.player.playing);
+    rig.ui(Action::PlayAll { shuffle: false });
+    rig.until("дальше", |m| m.player.title == second && m.player.playing);
 }
 
 #[test]
@@ -735,6 +896,121 @@ fn lyrics_come_from_shared_base_when_service_has_none() {
 }
 
 #[test]
+fn lyrics_priority_live_over_plain_and_configurable_order() {
+    let a = Fake::new("a", "A", true);
+    let finder: LyricsFinder = Arc::new(|_track, provider| {
+        Box::pin(async move {
+            match provider {
+                LyricsProvider::Lrclib => {
+                    Ok(Some(Lyrics { lines: vec![LyricLine { at_ms: None, text: "plain lrc".into() }], source: "LRCLIB".into() }))
+                }
+                LyricsProvider::Karalyr => Ok(None),
+                LyricsProvider::Kugou => {
+                    Ok(Some(Lyrics { lines: vec![LyricLine { at_ms: Some(1500), text: "live kugou".into() }], source: "KuGou".into() }))
+                }
+                LyricsProvider::Netease => {
+                    Ok(Some(Lyrics { lines: vec![LyricLine { at_ms: Some(2000), text: "live netease".into() }], source: "NetEase".into() }))
+                }
+                LyricsProvider::Service => Ok(None),
+            }
+        })
+    });
+    let mut rig = Rig::with_finder(&[&a], Some(finder));
+    rig.until("вход", |m| hero(m).is_some());
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+
+    // LRCLIB выше KuGou, но у него только обычный текст → побеждает Live из KuGou.
+    let model = rig.until("live из kugou", |m| m.player.lyrics_state == LyricsState::Synced);
+    assert_eq!(model.player.lyrics_source, "KuGou");
+
+    // Поднимаем NetEase выше KuGou → побеждает Live из NetEase.
+    rig.ui(Action::MoveLyricsProvider { id: "netease".into(), delta: -1 });
+    let model = rig.until("live из netease", |m| m.player.lyrics_source == "NetEase");
+    assert_eq!(model.player.lyrics_state, LyricsState::Synced);
+
+    // Выключаем обоих с Live → откатываемся на обычный текст LRCLIB.
+    rig.ui(Action::ToggleLyricsProvider("kugou".into()));
+    rig.ui(Action::ToggleLyricsProvider("netease".into()));
+    let model = rig.until("обычный из lrclib", |m| m.player.lyrics_state == LyricsState::Plain);
+    assert_eq!(model.player.lyrics_source, "LRCLIB");
+
+    // Выключаем и LRCLIB → текста нет.
+    rig.ui(Action::ToggleLyricsProvider("lrclib".into()));
+    let model = rig.until("нет текста", |m| m.player.lyrics_state == LyricsState::Missing);
+    assert!(model.player.lyrics.is_empty());
+}
+
+#[test]
+fn autoplay_in_settings_and_track_play_counts_exposed() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    assert!(rig.controller.model().settings.autoplay);
+    rig.ui(Action::ToggleAutoplay);
+    assert!(!rig.controller.model().settings.autoplay);
+
+    let mut t = a.track("хит");
+    t.plays = Some("56 млн".into());
+    let day = listens::today();
+    rig.controller.listens.add(&t, day);
+    rig.controller.listens.add(&t, day);
+    rig.controller.play("Тест".into(), vec![t], 0, None, None);
+    rig.until("играет", |m| m.player.has_track);
+    rig.ui(Action::Go(Screen::Queue));
+    let model = rig.controller.model();
+    let now_row = model.page.rows.iter().find(|r| r.kind == RowKind::NowPlaying).unwrap();
+    assert_eq!(now_row.track.plays, "56 млн");
+    assert_eq!(now_row.track.my_plays, 2);
+}
+
+#[test]
+fn artist_profile_shows_top_ten_with_show_all_and_carousel_shelves() {
+    let a = Fake::new("a", "A", true);
+    a.has_playlist.store(true, Ordering::SeqCst);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("главная", |m| hero(m).is_some());
+
+    let artist = Collection {
+        id: MediaId::new("a", Kind::Artist, "rich_artist"),
+        title: "Богатый артист".into(),
+        subtitle: String::new(),
+        track_count: None,
+        artwork: Artwork::default(),
+        url: None,
+    };
+    rig.controller.open(artist);
+    let model = rig.until("профиль артиста", |m| !titles(m).is_empty());
+
+    // В профиле артиста показываем только 10 популярных треков из 15.
+    assert_eq!(titles(&model).len(), 10);
+
+    // У секции «Популярное» есть кнопка «Показать все».
+    let popular = model.page.rows.iter().find(|r| r.kind == RowKind::Section && r.index == build::ARTIST_TOP_SHELF).unwrap();
+    assert!(!popular.info.is_empty());
+
+    // Альбомы и синглы рендерятся каруселями, а не сеткой карточек.
+    let carousels: Vec<_> = model.page.rows.iter().filter(|r| r.kind == RowKind::CardCarousel).collect();
+    assert_eq!(carousels.len(), 2);
+    assert_eq!(carousels[0].cards.len(), 6);
+    assert_eq!(carousels[1].cards.len(), 2);
+    assert!(!model.page.rows.iter().any(|r| r.kind == RowKind::Cards));
+
+    // Нажимаем «Показать все» у «Популярного» → открываются все 15 треков.
+    rig.ui(Action::OpenShelf(popular.index));
+    let all_tracks = rig.controller.model();
+    assert_eq!(titles(&all_tracks).len(), 15);
+
+    // Возвращаемся и открываем «Показать все» у «Альбомов» → открывается сетка всех 6 альбомов.
+    rig.ui(Action::Back);
+    let albums_sec = model.page.rows.iter().find(|r| r.kind == RowKind::Section && r.title == "Альбомы").unwrap();
+    assert_eq!(albums_sec.index, build::ARTIST_SHELF_BASE);
+    rig.ui(Action::OpenShelf(albums_sec.index));
+    let all_albums = rig.controller.model();
+    let shown: usize = all_albums.page.rows.iter().filter(|r| r.kind == RowKind::Cards).map(|r| r.cards.len()).sum();
+    assert_eq!(shown, 6);
+}
+
+#[test]
 fn block_track_skips_in_list_plays_directly_and_can_undo() {
     let a = Fake::new("a", "A", true);
     let mut rig = open_playlist(&a);
@@ -895,6 +1171,7 @@ fn home_hero_always_first_and_carousels_open_shelf() {
             Shelf { title: "Новые релизы".into(), items: cards, tracks: Vec::new() },
         ],
         next: None,
+        at: None,
     });
     let model = rig.controller.model();
     assert_eq!(model.page.rows[0].kind, RowKind::Hero, "Hero всегда строго наверху");
@@ -938,4 +1215,733 @@ fn home_hero_always_first_and_carousels_open_shelf() {
     assert_eq!(opened_cards.screen, Screen::Collection);
     let shown: usize = opened_cards.page.rows.iter().filter(|r| r.kind == RowKind::Cards).map(|r| r.cards.len()).sum();
     assert_eq!(shown, 6);
+}
+
+/// Папка с загрузками для одного теста.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("kamerton-app-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Сервис `a` умеет скачивать, `b` нет.
+fn with_store(dir: &Dir) -> (Arc<Fake>, Arc<Fake>, Arc<kamerton_core::downloads::Store>) {
+    let (a, b) = (Fake::new("a", "A", true), Fake::new("b", "B", true));
+    a.has_playlist.store(true, Ordering::SeqCst);
+    let store = kamerton_core::downloads::Store::open(&dir.0);
+    let _ = a.store.set(store.clone());
+    (a, b, store)
+}
+
+/// Докачать всё, что стоит в очереди.
+fn finish(store: &kamerton_core::downloads::Store) {
+    while let Some(job) = store.claim() {
+        std::fs::write(&job.part, [1; 1000]).unwrap();
+        store.progress(&job.track.id, 1000, Some(1000));
+        store.release(&job.track.id, kamerton_core::downloads::Outcome::Done, "audio/mp4", None);
+    }
+}
+
+fn liked_menu(rig: &mut Rig) {
+    rig.ui(Action::Go(Screen::Library));
+    rig.ui(Action::LibraryTab(3));
+    rig.until("любимые треки", |m| found(m) == Some("1"));
+    rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
+}
+
+fn sections(model: &Model) -> Vec<&str> {
+    model.page.rows.iter().filter(|r| r.kind == RowKind::Section).map(|r| r.title.as_str()).collect()
+}
+
+#[test]
+fn first_download_warns_then_shows_progress() {
+    let dir = Dir::new("track");
+    let (a, b, store) = with_store(&dir);
+    let mut rig = Rig::new(&[&a, &b]);
+    rig.until("вход", |m| hero(m).is_some());
+    let model = rig.controller.model();
+    assert!(model.downloads.available && !model.downloads.tab, "до включения вкладки нет");
+
+    liked_menu(&mut rig);
+    assert!(rig.controller.model().menu.can_download);
+    rig.ui(Action::MenuDownload);
+    assert!(rig.controller.model().downloads.prompt, "сначала предупреждение");
+    rig.ui(Action::DownloadsAnswer(false));
+    let model = rig.controller.model();
+    assert!(!model.downloads.prompt && !model.downloads.enabled);
+    assert!(store.view().items.is_empty(), "отказ ничего не качает");
+
+    liked_menu(&mut rig);
+    rig.ui(Action::MenuDownload);
+    rig.ui(Action::DownloadsAnswer(true));
+    let model = rig.controller.model();
+    assert!(model.downloads.enabled && model.downloads.tab);
+    let load = |m: &Model| m.page.rows.iter().find(|r| r.kind == RowKind::Track).map(|r| r.track.load);
+    assert_eq!(load(&model), Some(LoadState::Queued));
+
+    finish(&store);
+    rig.until("трек скачан", |m| load(m) == Some(LoadState::Done));
+    rig.ui(Action::LibraryTab(TAB as i32));
+    let model = rig.controller.model();
+    assert_eq!(found(&model), Some("1"));
+    assert_eq!(sections(&model).len(), 1);
+
+    rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
+    assert_eq!(rig.controller.model().menu.load, LoadState::Done);
+    rig.ui(Action::MenuUndownload);
+    assert!(store.view().items.is_empty());
+}
+
+#[test]
+fn service_without_downloads_hides_them() {
+    let dir = Dir::new("other");
+    let (a, b, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let mut rig = Rig::new(&[&a, &b]);
+    rig.until("вход", |m| hero(m).is_some());
+    rig.ui(Action::Go(Screen::Library));
+    rig.ui(Action::LibraryTab(TAB as i32));
+    assert_eq!(rig.controller.model().page.rows[0].kind, RowKind::Downloads);
+
+    rig.ui(Action::Select("b".into()));
+    let model = rig.until("переход в B", |m| m.service_name == "B");
+    assert!(!model.downloads.available && !model.downloads.tab);
+    assert_eq!(rig.controller.library_tab, 0);
+    liked_menu(&mut rig);
+    assert!(!rig.controller.model().menu.can_download);
+}
+
+#[test]
+fn playlist_is_sized_kept_and_removed() {
+    let dir = Dir::new("list");
+    let (a, _, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let mut rig = Rig::new(&[&a]);
+    let model = rig.until("вход", |m| hero(m).is_some());
+    let key = model.page.rows[0].index;
+    rig.ui(Action::OpenCard(key));
+    rig.until("плейлист", |m| m.page.can_download);
+    // Страница и подсчёт размера читают список независимо.
+    (0..8).for_each(|_| a.more_gate.open());
+    rig.ui(Action::PageDownload);
+    let model = rig.until("размер", |m| m.downloads.prompt);
+    assert!(model.downloads.prompt_text.contains('5'), "{}", model.downloads.prompt_text);
+    assert!(store.view().items.is_empty(), "до согласия ничего не качаем");
+
+    rig.ui(Action::DownloadsAnswer(true));
+    let model = rig.controller.model();
+    assert!(model.page.kept);
+    assert_eq!(store.view().items.len(), 5);
+    finish(&store);
+
+    rig.until("всё скачано", |m| m.page.kept && !m.page.unfinished);
+    rig.ui(Action::PageDownload);
+    let model = rig.controller.model();
+    assert!(model.downloads.prompt && !model.downloads.prompt_discard, "сначала вопрос");
+    assert_eq!(store.view().items.len(), 5, "без согласия ничего не удаляем");
+    rig.ui(Action::DownloadsAnswer(false));
+    assert!(rig.controller.model().page.kept && store.view().items.len() == 5);
+
+    rig.ui(Action::PageDownload);
+    rig.ui(Action::DownloadsAnswer(true));
+    assert!(!rig.controller.model().page.kept);
+    assert!(store.view().items.is_empty());
+}
+
+#[test]
+fn unfinished_playlist_offers_to_finish() {
+    use kamerton_core::downloads::{Outcome, State};
+    let dir = Dir::new("unfinished");
+    let (a, _, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let mut rig = Rig::new(&[&a]);
+    let model = rig.until("вход", |m| hero(m).is_some());
+    rig.ui(Action::OpenCard(model.page.rows[0].index));
+    rig.until("плейлист", |m| m.page.can_download);
+    (0..16).for_each(|_| a.more_gate.open());
+    rig.ui(Action::PageDownload);
+    rig.until("размер", |m| m.downloads.prompt);
+    rig.ui(Action::DownloadsAnswer(true));
+
+    let job = store.claim().unwrap();
+    store.release(&job.track.id, Outcome::Failed, "", None);
+    finish(&store);
+    let count = |state: State| store.view().items.iter().filter(|i| i.status.state == state).count();
+    assert_eq!((count(State::Done), count(State::Failed)), (4, 1));
+
+    rig.ui(Action::PageDownload);
+    let model = rig.controller.model();
+    assert!(model.page.unfinished && model.downloads.prompt && model.downloads.prompt_discard);
+    assert!(model.downloads.prompt_text.contains("4") && model.downloads.prompt_text.contains("5"), "{}", model.downloads.prompt_text);
+    // Докачалось, пока окно открыто: ответ всё равно не должен удалить музыку.
+    store.retry(None);
+    finish(&store);
+    rig.ui(Action::DownloadsAnswer(true));
+    assert_eq!(count(State::Done), 5);
+
+    store.broken(&job.track.id);
+    rig.ui(Action::PageDownload);
+    rig.ui(Action::DownloadsDiscard);
+    assert!(store.view().items.is_empty() && !rig.controller.model().page.kept);
+}
+
+#[test]
+fn logout_removes_downloads_and_clear_asks_twice() {
+    let dir = Dir::new("logout");
+    let (a, b, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let mut rig = Rig::new(&[&a, &b]);
+    rig.until("вход", |m| hero(m).is_some());
+    store.add([a.track("1"), a.track("2")], kamerton_core::downloads::Owner::Manual);
+    finish(&store);
+    rig.ui(Action::DownloadsClear);
+    assert!(rig.controller.model().downloads.confirm_clear);
+    assert_eq!(store.view().items.len(), 2);
+    rig.ui(Action::DownloadsClear);
+    assert!(store.view().items.is_empty());
+
+    store.add([a.track("3")], kamerton_core::downloads::Owner::Manual);
+    finish(&store);
+    rig.ui(Action::Logout("a".into()));
+    rig.ui(Action::Logout("a".into()));
+    rig.until("выход", |_| store.view().items.is_empty());
+    assert_eq!(std::fs::read_dir(dir.0.join("audio")).map_or(0, Iterator::count), 0, "файлов не осталось");
+}
+
+#[test]
+fn most_played_are_downloaded_and_manual_ones_stay() {
+    let dir = Dir::new("top");
+    let (a, _, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    let day = listens::today();
+    for _ in 0..3 {
+        rig.controller.listens.add(&a.track("часто"), day);
+    }
+    rig.controller.listens.add(&a.track("редко"), day);
+    store.add([a.track("сам")], kamerton_core::downloads::Owner::Manual);
+    rig.ui(Action::DownloadsAuto);
+    let names = |store: &kamerton_core::downloads::Store| store.view().items.into_iter().map(|i| i.track.title).collect::<Vec<_>>();
+    assert_eq!(names(&store), ["сам", "часто"]);
+
+    rig.ui(Action::Go(Screen::Library));
+    rig.ui(Action::LibraryTab(TAB as i32));
+    assert!(sections(&rig.controller.model()).len() >= 2);
+    rig.ui(Action::DownloadsAuto);
+    assert_eq!(names(&store), ["сам"]);
+}
+
+/// Запуск без сети: страница загрузок открыта, скачанный трек запускается.
+#[test]
+fn downloads_open_without_network() {
+    let dir = Dir::new("offline");
+    let (a, _, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let saved = dir.0.join("session.json");
+    {
+        let mut rig = Rig::with_data(&[&a], None, Some(saved.clone()), None);
+        rig.until("вход", |m| hero(m).is_some());
+        store.add([a.track("1")], kamerton_core::downloads::Owner::Manual);
+        finish(&store);
+        rig.settle(PAUSE);
+    }
+    a.offline.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_data(&[&a], None, Some(saved), None);
+    rig.until("нет сети", |m| m.page.status == PageStatus::Offline && m.downloads.any);
+    rig.ui(Action::Go(Screen::Library));
+    rig.ui(Action::LibraryTab(TAB as i32));
+    assert_eq!(found(&rig.controller.model()), Some("1"));
+    rig.ui(Action::PlayTrack(0));
+    rig.until("играет", |m| m.player.has_track && m.player.playing);
+}
+
+/// Открыть карточку с главной.
+fn open_hero(rig: &mut Rig) {
+    rig.ui(Action::Go(Screen::Home));
+    let key = rig.controller.model().page.rows.iter().find(|r| r.kind == RowKind::Hero).expect("карточка на главной").index;
+    rig.ui(Action::OpenCard(key));
+}
+
+#[test]
+fn reopened_page_is_instant_and_spends_nothing() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    (0..2).for_each(|_| a.more_gate.open());
+    rig.until("все треки", |m| titles(m) == ["1", "2", "3", "4", "5"]);
+    open_hero(&mut rig);
+    let model = rig.controller.model();
+    assert_eq!(titles(&model), ["1", "2", "3", "4", "5"], "показали сразу, без ожидания");
+    rig.settle(PAUSE);
+    assert_eq!((count(&a.calls.open), count(&a.calls.more), count(&a.calls.home)), (1, 2, 1));
+}
+
+#[test]
+fn stale_page_is_shown_while_it_is_reread() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    (0..2).for_each(|_| a.more_gate.open());
+    let all = ["1", "2", "3", "4", "5"];
+    rig.until("все треки", |m| titles(m) == all);
+    rig.controller.pages.age(Duration::from_secs(180));
+    open_hero(&mut rig);
+    assert_eq!(titles(&rig.controller.model()), all);
+    assert_eq!(titles(&rig.settle(PAUSE)), all, "начало прежнее, хвост не трогаем");
+    assert_eq!((count(&a.calls.open), count(&a.calls.more)), (2, 2));
+    // Обновилась и память.
+    open_hero(&mut rig);
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.open), 2);
+
+    // Сервис недоступен: старая страница лучше ошибки.
+    a.has_playlist.store(false, Ordering::SeqCst);
+    rig.controller.pages.age(Duration::from_secs(180));
+    open_hero(&mut rig);
+    let model = rig.settle(PAUSE);
+    assert_eq!(titles(&model), all);
+    assert_eq!((count(&a.calls.open), model.toast.error), (3, None));
+}
+
+#[test]
+fn half_loaded_page_continues_from_memory() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    open_hero(&mut rig);
+    (0..4).for_each(|_| a.more_gate.open());
+    rig.until("все треки", |m| titles(m) == ["1", "2", "3", "4", "5"]);
+    assert_eq!(count(&a.calls.open), 1);
+}
+
+#[test]
+fn play_button_uses_the_same_memory() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    (0..2).for_each(|_| a.more_gate.open());
+    rig.until("все треки", |m| titles(m).len() == 5);
+    rig.ui(Action::Go(Screen::Home));
+    let key = rig.controller.model().page.rows[0].index;
+    rig.ui(Action::PlayCard(key));
+    rig.until("играет", |m| m.player.has_track);
+    assert_eq!(queue(&rig), ["1", "2", "3", "4", "5"]);
+    assert_eq!((count(&a.calls.open), count(&a.calls.more)), (1, 2));
+}
+
+#[test]
+fn changed_playlist_is_forgotten() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    (0..2).for_each(|_| a.more_gate.open());
+    rig.until("все треки", |m| titles(m).len() == 5);
+    let playlist = MediaId::new("a", Kind::Playlist, "p");
+    let ticket = Ticket { service: "a".into(), seq: 0 };
+    rig.controller.handle(Msg::Added(ticket, playlist, "Список".into(), Ok(())));
+    open_hero(&mut rig);
+    rig.until("заново", |m| titles(m) == ["1", "2"]);
+    assert_eq!(count(&a.calls.open), 2);
+}
+
+#[test]
+fn like_forgets_liked_tracks() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    let liked = Collection {
+        id: MediaId::new("a", Kind::Playlist, LIKED_RAW),
+        title: "Любимые".into(),
+        subtitle: String::new(),
+        track_count: None,
+        artwork: Artwork::default(),
+        url: None,
+    };
+    rig.controller.open(liked.clone());
+    rig.until("любимые", |m| titles(m) == ["1"]);
+    let key = rig.controller.page_key(What::Collection(liked.id)).unwrap();
+    assert!(rig.controller.pages.collection(&key).is_some());
+    rig.controller.toggle_like(MediaId::new("a", Kind::Track, "новая"));
+    rig.settle(PAUSE);
+    assert!(rig.controller.pages.collection(&key).is_none());
+}
+
+#[test]
+fn memory_survives_switch_but_not_logout() {
+    let (a, b) = (Fake::new("a", "A", true), Fake::new("b", "B", true));
+    let mut rig = Rig::new(&[&a, &b]);
+    rig.until("главная A", |m| hero(m) == Some("Главная A"));
+    rig.ui(Action::Select("b".into()));
+    rig.until("главная B", |m| hero(m) == Some("Главная B"));
+    rig.ui(Action::Select("a".into()));
+    rig.until("главная A", |m| hero(m) == Some("Главная A"));
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.home), 1);
+
+    let key = rig.controller.page_key(What::Home(None)).unwrap();
+    rig.ui(Action::Logout("a".into()));
+    rig.ui(Action::Logout("a".into()));
+    rig.until("переход в B", |m| m.service_name == "B");
+    assert!(rig.controller.pages.home(&key).is_none());
+    assert_eq!(count(&b.calls.home), 1);
+}
+
+#[test]
+fn search_and_related_are_remembered() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    rig.ui(Action::Go(Screen::Search));
+    for query in ["раз", "два", " Раз "] {
+        rig.ui(Action::Query(query.into()));
+        rig.ui(Action::QueryAccepted);
+        rig.until("нашли", |m| found(m) == Some(query.trim().to_lowercase().as_str()));
+    }
+    assert_eq!(count(&a.calls.search), 2);
+
+    for _ in 0..2 {
+        rig.controller.open_related(a.track("песня"));
+        rig.until("похожее", |m| titles(m) == ["sim1", "sim2"]);
+        rig.ui(Action::Back);
+    }
+    assert_eq!(count(&a.calls.related), 1);
+}
+
+#[test]
+fn old_home_is_refreshed_when_returning() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    rig.ui(Action::Go(Screen::Search));
+    rig.ui(Action::Go(Screen::Home));
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.home), 1);
+    rig.controller.pages.age(Duration::from_secs(20 * 60));
+    rig.ui(Action::Go(Screen::Search));
+    rig.ui(Action::Go(Screen::Home));
+    assert!(hero(&rig.controller.model()).is_some(), "старая главная остаётся на экране");
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.home), 2);
+
+    // Фильтр туда и обратно.
+    rig.ui(Action::HomeChip("p:relax".into()));
+    rig.until("релакс", |m| titles(m) == ["calm1"]);
+    rig.ui(Action::HomeChip("p:relax".into()));
+    assert!(hero(&rig.controller.model()).is_some());
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.home), 3);
+}
+
+#[test]
+fn lower_shelves_load_only_when_reached() {
+    let a = Fake::new("a", "A", true);
+    a.has_late.store(true, Ordering::SeqCst);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    rig.controller.open_related(a.track("песня"));
+    rig.until("похожее", |m| titles(m) == ["sim1", "sim2"]);
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.late), 0, "до низа ещё не долистали");
+    let more = |m: &Model| m.page.rows.iter().any(|r| r.kind == RowKind::More);
+    assert!(more(&rig.controller.model()));
+    rig.ui(Action::LoadMore);
+    rig.ui(Action::LoadMore);
+    rig.settle(PAUSE);
+    assert!(!more(&rig.controller.model()));
+    assert_eq!(count(&a.calls.late), 1);
+
+    // Полка осталась в памяти вместе со страницей.
+    rig.ui(Action::Back);
+    rig.controller.open_related(a.track("песня"));
+    assert!(!more(&rig.controller.model()));
+    // И не пропадает, когда страницу перечитали.
+    rig.ui(Action::Back);
+    rig.controller.pages.age(Duration::from_secs(2 * 60 * 60));
+    rig.controller.open_related(a.track("песня"));
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.related), 2);
+    assert!(!more(&rig.controller.model()));
+    rig.ui(Action::Back);
+    rig.controller.open_related(a.track("песня"));
+    assert!(!more(&rig.controller.model()), "и в памяти тоже");
+    assert_eq!(count(&a.calls.late), 1);
+}
+
+#[test]
+fn obsolete_search_is_dropped() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    rig.ui(Action::Go(Screen::Search));
+    rig.ui(Action::Query("медленно".into()));
+    rig.ui(Action::QueryAccepted);
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.search), 1);
+    rig.ui(Action::Query("быстро".into()));
+    rig.ui(Action::QueryAccepted);
+    rig.until("нашли", |m| found(m) == Some("быстро"));
+    a.search_gate.open();
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.calls.slow_done), 0, "прежний поиск бросили на полпути");
+}
+
+#[test]
+fn pages_survive_restart_but_not_logout() {
+    let temp = crate::disk::Temp::new("controller");
+    let a = Fake::new("a", "A", true);
+    let start = || {
+        let mut rig = Rig::with_data(&[&a], None, None, Some(temp.0.clone()));
+        rig.until("главная", |m| hero(m).is_some());
+        rig
+    };
+    let mut rig = start();
+    rig.controller.open_related(a.track("песня"));
+    rig.until("похожее", |m| titles(m) == ["sim1", "sim2"]);
+    rig.controller.flush_pages();
+    drop(rig);
+    let saved = || std::fs::read_dir(temp.0.join("cache/pages")).unwrap().count();
+    assert_eq!(saved(), 2);
+
+    let mut rig = start();
+    rig.controller.open_related(a.track("песня"));
+    assert_eq!(titles(&rig.controller.model()), ["sim1", "sim2"]);
+    rig.settle(PAUSE);
+    assert_eq!((count(&a.calls.home), count(&a.calls.related)), (1, 1), "после перезапуска в сеть не ходили");
+
+    rig.ui(Action::Logout("a".into()));
+    rig.ui(Action::Logout("a".into()));
+    rig.settle(PAUSE);
+    assert_eq!(count(&a.logouts), 1);
+    assert_eq!(saved(), 0, "вышли, и страниц аккаунта на диске нет");
+}
+
+#[test]
+fn navigation_tells_where_the_page_comes_from() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    let mut last = rig.controller.model().turn;
+    assert_eq!(last.1, Turn::Forward, "плейлист открыт с главной");
+    let mut turned = |rig: &mut Rig, action: Action| {
+        rig.ui(action);
+        let turn = rig.controller.model().turn;
+        let moved = turn.0 != last.0;
+        last = turn;
+        moved.then_some(turn.1)
+    };
+    assert_eq!(turned(&mut rig, Action::Back), Some(Turn::Back));
+    assert_eq!(turned(&mut rig, Action::Go(Screen::Home)), None, "уже на главной");
+    assert_eq!(turned(&mut rig, Action::Go(Screen::Library)), Some(Turn::Right));
+    assert_eq!(turned(&mut rig, Action::LibraryTab(2)), Some(Turn::InnerRight));
+    assert_eq!(turned(&mut rig, Action::LibraryTab(2)), None);
+    assert_eq!(turned(&mut rig, Action::LibraryTab(1)), Some(Turn::InnerLeft));
+    assert_eq!(turned(&mut rig, Action::Go(Screen::Search)), Some(Turn::Left));
+    assert_eq!(turned(&mut rig, Action::Query("песня".into())), None, "набор текста ничего не двигает");
+    assert_eq!(turned(&mut rig, Action::Go(Screen::Settings)), Some(Turn::Right));
+}
+
+/// Плеер знает, куда едет трек: вперёд, назад, а перемотка и пауза ничего не двигают.
+#[test]
+fn track_change_tells_its_direction() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| m.service_name == "A");
+    let tracks = vec![a.track("1"), a.track("2"), a.track("3")];
+    rig.controller.play("Тест".into(), tracks, 0, None, None);
+    let first = rig.until("первый", |m| m.player.title == "1").swap;
+    rig.ui(Action::Next);
+    let second = rig.until("второй", |m| m.player.title == "2").swap;
+    assert_eq!(second, (first.0 + 1, false));
+    rig.ui(Action::Next);
+    assert_eq!(rig.until("третий", |m| m.player.title == "3").swap, (first.0 + 2, false));
+    rig.ui(Action::PreviousTrack);
+    assert_eq!(rig.until("снова второй", |m| m.player.title == "2").swap, (first.0 + 3, true));
+    rig.ui(Action::Toggle);
+    assert_eq!(rig.settle(PAUSE).swap.0, first.0 + 3);
+}
+
+#[test]
+fn column_sort_cycles_three_states_and_sorts_by_plays() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    (0..8).for_each(|_| a.more_gate.open());
+    rig.until("весь список", |m| titles(m).len() == 5);
+
+    let day = listens::today();
+    for _ in 0..3 {
+        rig.controller.listens.add(&a.track("4"), day);
+    }
+    rig.controller.listens.add(&a.track("2"), day);
+
+    // 1-й клик по прослушиваниям — больше сверху; 2-й — меньше сверху; 3-й — сброс к порядку списка.
+    rig.ui(Action::Sort(SortKey::Plays));
+    assert_eq!(titles(&rig.controller.model()), ["4", "2", "1", "3", "5"]);
+    rig.ui(Action::Sort(SortKey::Plays));
+    assert_eq!(titles(&rig.controller.model()), ["2", "4", "1", "3", "5"]);
+    rig.ui(Action::Sort(SortKey::Plays));
+    assert_eq!(titles(&rig.controller.model()), ["1", "2", "3", "4", "5"]);
+}
+
+#[test]
+fn track_columns_toggle_resize_reset_and_escape() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    let model = rig.controller.model();
+    assert!(model.track_columns.show_artist && model.track_columns.show_album && !model.track_columns.show_added);
+
+    rig.ui(Action::ColumnsMenuOpen { x: 420.0, y: 120.0 });
+    assert!(rig.controller.model().track_columns.menu_open);
+    rig.ui(Action::ColumnToggle(3));
+    rig.ui(Action::ColumnToggle(1));
+    let model = rig.controller.model();
+    assert!(model.track_columns.menu_open, "переключение колонки не закрывает меню");
+    assert!(!model.track_columns.show_artist && model.track_columns.show_added);
+
+    // Esc закрывает меню колонок, оставаясь на странице.
+    rig.ui(Action::Back);
+    let model = rig.controller.model();
+    assert!(!model.track_columns.menu_open);
+    assert_eq!(model.screen, Screen::Collection);
+
+    rig.ui(Action::ColumnsSaveWidths([360.0, 150.0, 210.0, 110.0, 80.0, 140.0]));
+    let model = rig.controller.model();
+    assert_eq!((model.track_columns.w_title, model.track_columns.w_album), (360.0, 210.0));
+
+    rig.ui(Action::ColumnsReset);
+    let model = rig.controller.model();
+    assert!(model.track_columns.show_artist && !model.track_columns.show_added);
+    assert_eq!(model.track_columns.w_title, prefs::TrackColumnsPref::default().w_title);
+}
+
+// ---------- клипы и анимированные обложки ----------
+
+fn clip(url: &str) -> Clip {
+    Clip { url: url.into(), headers: Vec::new(), width: 640, height: 360, fps: 25, segments: Vec::new() }
+}
+
+/// Сервис с клипами, анимированная обложка для любого трека, кроме «пусто», и окно телефона.
+fn film_rig(signed: &[&Arc<Fake>]) -> Rig {
+    let mut rig = Rig::new(signed);
+    let covers: film::MotionFinder = Arc::new(|track, side| {
+        Box::pin(async move { Ok((track.title != "пусто").then(|| Moving::Cover { file: track.title.into(), side, fps: 24 })) })
+    });
+    rig.controller.set_video(true, Some(covers));
+    rig.controller.set_scale(1.0);
+    rig.ui(Action::Resized { width: 400.0, height: 800.0 });
+    rig.until("вход", |m| hero(m).is_some());
+    rig
+}
+
+fn with_clips(id: &'static str) -> Arc<Fake> {
+    let mut fake = Fake::new(id, "A", true);
+    Arc::get_mut(&mut fake).unwrap().info.capabilities.clips = true;
+    fake
+}
+
+fn shown(model: &Model) -> Option<&Moving> {
+    model.film.as_ref().map(|f| &*f.moving)
+}
+
+fn is_clip(model: &Model, url: &str) -> bool {
+    matches!(shown(model), Some(Moving::Clip(c)) if c.url == url)
+}
+
+fn is_cover(model: &Model) -> bool {
+    matches!(shown(model), Some(Moving::Cover { .. }))
+}
+
+#[test]
+fn clip_loads_only_while_its_place_is_visible_and_playing() {
+    let a = with_clips("a");
+    *a.clip.lock().unwrap() = Ok(Some(clip("1")));
+    let sizes = || a.clip_sizes.lock().unwrap().clone();
+    let mut rig = film_rig(&[&a]);
+    rig.controller.play("Тест".into(), vec![a.track("песня"), a.track("другая")], 0, None, None);
+    rig.until("играет", |m| m.player.playing);
+    assert_eq!(shown(&rig.settle(PAUSE)), None);
+    assert!(sizes().is_empty(), "плеер закрыт — трафик не тратим");
+
+    rig.ui(Action::OpenPlayer(true));
+    let model = rig.until("клип", |m| is_clip(m, "1"));
+    let film = model.film.unwrap();
+    assert_eq!((film.track, sizes()), (a.track("песня").id, vec![360]));
+
+    rig.ui(Action::OpenPlayer(false));
+    assert!(rig.controller.model().film.is_none(), "картинку не видно");
+    rig.ui(Action::OpenPlayer(true));
+    let model = rig.settle(PAUSE);
+    assert_eq!((model.film.unwrap().seq, sizes().len()), (film.seq, 1), "второй раз не ищем");
+
+    // На большом экране нужна картинка крупнее, а прежняя идёт, пока новой нет.
+    *a.clip.lock().unwrap() = Ok(Some(clip("крупный")));
+    rig.ui(Action::Resized { width: 1600.0, height: 1000.0 });
+    assert!(is_clip(&rig.controller.model(), "1"));
+    rig.until("крупный клип", |m| is_clip(m, "крупный"));
+    assert_eq!(sizes(), [360, 480]);
+
+    *a.clip.lock().unwrap() = Ok(None);
+    rig.ui(Action::Next);
+    assert!(!is_clip(&rig.until("другой трек", |m| m.player.title == "другая"), "крупный"), "чужой клип сразу убираем");
+    rig.until("обложка", is_cover);
+}
+
+#[test]
+fn broken_clip_is_retried_once_then_replaced_by_the_cover() {
+    let a = with_clips("a");
+    *a.clip.lock().unwrap() = Ok(Some(clip("1")));
+    let mut rig = film_rig(&[&a]);
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+    rig.until("играет", |m| m.player.playing);
+    rig.ui(Action::OpenPlayer(true));
+    let first = rig.until("клип", |m| is_clip(m, "1")).film.unwrap().seq;
+
+    rig.controller.handle(Msg::FilmFailed(first));
+    let second = rig.until("клип ещё раз", |m| is_clip(m, "1") && m.film.as_ref().unwrap().seq != first).film.unwrap().seq;
+    rig.controller.handle(Msg::FilmFailed(first));
+    assert!(is_clip(&rig.controller.model(), "1"), "поздняя жалоба на прежний показ ничего не меняет");
+
+    rig.controller.handle(Msg::FilmFailed(second));
+    let third = rig.until("обложка", is_cover).film.unwrap().seq;
+    rig.controller.handle(Msg::FilmFailed(third));
+    assert_eq!(shown(&rig.settle(PAUSE)), None, "дальше обычная обложка без повторов");
+    assert_eq!(a.clip_sizes.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn clips_and_covers_are_switched_separately() {
+    let a = with_clips("a");
+    *a.clip.lock().unwrap() = Err(Error::Offline);
+    let mut rig = film_rig(&[&a]);
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+    rig.until("играет", |m| m.player.playing);
+    rig.ui(Action::OpenPlayer(true));
+    rig.until("без клипа — обложка", is_cover);
+    *a.clip.lock().unwrap() = Ok(Some(clip("1")));
+
+    rig.ui(Action::ToggleMotion);
+    let model = rig.until("клип", |m| is_clip(m, "1"));
+    assert!(model.settings.has_clips && model.settings.clips && !model.settings.motion);
+    rig.ui(Action::ToggleClips);
+    assert_eq!(shown(&rig.settle(PAUSE)), None);
+    rig.ui(Action::ToggleMotion);
+    rig.until("только обложка", is_cover);
+    assert_eq!(a.clip_sizes.lock().unwrap().len(), 2, "выключенные клипы не ищем");
+}
+
+#[test]
+fn service_without_clips_keeps_the_still_cover() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = film_rig(&[&a]);
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+    rig.until("играет", |m| m.player.playing);
+    rig.ui(Action::OpenPlayer(true));
+    let model = rig.settle(PAUSE);
+    assert_eq!(shown(&model), None);
+    assert!(!model.settings.has_clips && a.clip_sizes.lock().unwrap().is_empty());
 }

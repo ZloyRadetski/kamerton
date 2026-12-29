@@ -1,19 +1,28 @@
 //! Обложки: грузятся по запросу видимого, декодируются под нужный размер,
 //! лежат в LRU с жёстким лимитом по байтам. Из них же берётся цвет интерфейса.
 
-use crate::ui::{AppWindow, Covers};
-use kamerton_core::Artwork;
-use slint::{Color, ComponentHandle, Image, Rgb8Pixel, SharedPixelBuffer};
+use crate::{
+    disk::Folder,
+    ui::{AppWindow, Covers},
+};
+use kamerton_core::{Artwork, downloads::Store};
+use slint::{Color, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    hash::Hash,
-    sync::{Arc, Mutex},
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{runtime::Handle, sync::Semaphore};
 
 const CACHE_LIMIT: usize = 10 * 1024 * 1024;
+/// Сколько скачанных обложек держим на диске.
+const DISK_LIMIT: u64 = 160 * 1024 * 1024;
 const DOWNLOAD_LIMIT: usize = 8 * 1024 * 1024;
 /// Не удавшуюся обложку пробуем снова не раньше.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
@@ -23,6 +32,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(30);
 pub struct Registry {
     ids: HashMap<String, i32>,
     arts: Vec<Artwork>,
+    /// Где лежат обложки скачанных треков.
+    stores: Vec<Arc<Store>>,
 }
 
 impl Registry {
@@ -40,7 +51,13 @@ impl Registry {
 
     pub fn url(&self, id: i32, width: u32) -> Option<String> {
         let art = self.arts.get(usize::try_from(id).ok()?.checked_sub(1)?)?;
-        art.best(width).map(str::to_owned)
+        // Скачанная обложка видна и без сети.
+        let local = art.0.first().and_then(|first| self.stores.iter().find_map(|s| s.cover(&first.url)));
+        local.map(|p| p.display().to_string()).or_else(|| art.best(width).map(str::to_owned))
+    }
+
+    pub fn add_store(&mut self, store: Arc<Store>) {
+        self.stores.push(store);
     }
 }
 
@@ -99,7 +116,7 @@ pub struct Colors {
 }
 
 pub struct Decoded {
-    pub buffer: SharedPixelBuffer<Rgb8Pixel>,
+    pub buffer: SharedPixelBuffer<Rgba8Pixel>,
     pub colors: Colors,
 }
 
@@ -130,7 +147,8 @@ pub fn decode(bytes: &[u8], size: u32) -> Option<Decoded> {
     let small = if side > size { square.resize_exact(size, size, image::imageops::FilterType::Triangle) } else { square };
     let rgb = small.to_rgb8();
     let colors = colors(&rgb);
-    let buffer = SharedPixelBuffer::<Rgb8Pixel>::clone_from_slice(rgb.as_raw(), rgb.width(), rgb.height());
+    let rgba = small.to_rgba8();
+    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height());
     Some(Decoded { buffer, colors })
 }
 
@@ -237,6 +255,57 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     tokio::fs::read(path).await.ok()
 }
 
+static READS: Semaphore = Semaphore::const_new(3);
+
+/// Скачанные обложки на диске.
+struct Saved {
+    folder: Folder,
+    /// Сколько раз папку очищали: скачанное до очистки уже не сохраняем.
+    cleared: AtomicU64,
+}
+
+impl Saved {
+    fn name(url: &str) -> Option<String> {
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        url.hash(&mut hasher);
+        Some(format!("{:016x}", hasher.finish()))
+    }
+
+    fn clear(&self) {
+        self.cleared.fetch_add(1, Ordering::SeqCst);
+        self.folder.remove_where(|_| true);
+    }
+}
+
+/// Обложка с диска, а если её там нет, из сети. Сохраняем только то, что открылось как картинка.
+async fn load(client: &reqwest::Client, saved: Option<Arc<Saved>>, slots: Arc<Semaphore>, url: &str, size: u32) -> Option<Decoded> {
+    let saved = saved.and_then(|s| Some((s, Saved::name(url)?)));
+    if let Some((s, name)) = saved.clone() {
+        // Чтение с диска не ждёт сети, но декодировать всё разом памяти не хватит.
+        let _place = READS.acquire().await;
+        let found = tokio::task::spawn_blocking(move || decode(&s.folder.read(&name)?, size)).await.ok().flatten();
+        if found.is_some() {
+            return found;
+        }
+    }
+    let cleared = saved.as_ref().map(|(s, _)| s.cleared.load(Ordering::SeqCst));
+    let _slot = slots.acquire_owned().await;
+    let bytes = fetch(client, url).await?;
+    tokio::task::spawn_blocking(move || {
+        let decoded = decode(&bytes, size)?;
+        if let Some((s, name)) = saved {
+            s.folder.write(&name, &bytes, || Some(s.cleared.load(Ordering::SeqCst)) == cleared);
+        }
+        Some(decoded)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 type Key = (i32, u32);
 
 struct Cache {
@@ -245,10 +314,12 @@ struct Cache {
     pending: HashSet<Key>,
     failed: HashMap<Key, Instant>,
     generation: i32,
+    dropped: i32,
     registry: Arc<Mutex<Registry>>,
     runtime: Handle,
     client: reqwest::Client,
     slots: Arc<Semaphore>,
+    saved: Option<Arc<Saved>>,
     ui: slint::Weak<AppWindow>,
     loaded: std::rc::Rc<dyn Fn()>,
 }
@@ -266,14 +337,9 @@ impl Cache {
             return;
         };
         self.pending.insert(key);
-        let (client, slots) = (self.client.clone(), self.slots.clone());
+        let (client, slots, saved) = (self.client.clone(), self.slots.clone(), self.saved.clone());
         self.runtime.spawn(async move {
-            let _slot = slots.acquire_owned().await;
-            let bytes = fetch(&client, &url).await;
-            let decoded = match bytes {
-                Some(bytes) => tokio::task::spawn_blocking(move || decode(&bytes, key.1)).await.ok().flatten(),
-                None => None,
-            };
+            let decoded = load(&client, saved, slots, &url, key.1).await;
             let _ = slint::invoke_from_event_loop(move || finish(key, decoded));
         });
     }
@@ -287,6 +353,11 @@ impl Cache {
         let other = self.images.keys().filter(|k| k.0 == id).max_by_key(|k| k.1).copied();
         other.and_then(|k| self.images.get(&k).cloned()).unwrap_or_default()
     }
+
+    /// Нужный размер уже лежит в кэше или загрузка завершилась ошибкой.
+    fn is_ready(&self, id: i32, size: u32) -> bool {
+        self.images.map.contains_key(&(id, size)) || self.failed.contains_key(&(id, size))
+    }
 }
 
 /// Освободить декодированные обложки (например, когда окно спрятано в трей).
@@ -294,8 +365,10 @@ pub fn drop_images() {
     CACHE.with_borrow_mut(|cache| {
         if let Some(cache) = cache.as_mut() {
             cache.images = Lru::new(CACHE_LIMIT);
-            cache.generation += 1;
+            cache.dropped = cache.dropped.wrapping_add(1);
+            cache.generation = cache.generation.wrapping_add(1);
             if let Some(ui) = cache.ui.upgrade() {
+                ui.global::<Covers>().set_dropped(cache.dropped);
                 ui.global::<Covers>().set_generation(cache.generation);
             }
         }
@@ -310,7 +383,8 @@ fn finish(key: Key, decoded: Option<Decoded>) {
             Some(d) => {
                 let bytes = d.buffer.as_bytes().len();
                 cache.colors.insert(key.0, d.colors);
-                cache.images.insert(key, Image::from_rgb8(d.buffer), bytes);
+                // Альфа везде 255, поэтому premultiplied совпадает с обычным RGBA и отдаётся в Skia без копирования.
+                cache.images.insert(key, Image::from_rgba8_premultiplied(d.buffer), bytes);
                 cache.failed.remove(&key);
             }
             None => {
@@ -330,22 +404,34 @@ fn finish(key: Key, decoded: Option<Decoded>) {
     }
 }
 
-/// Подключить кэш к окну. `loaded` зовётся после каждой загрузки.
-pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, loaded: impl Fn() + 'static) {
+/// Удалить обложки с диска: по ним видно, что слушали в аккаунте, из которого вышли.
+/// Чьи они, папка не знает, поэтому уходят все, остальные скачаются заново.
+pub fn forget_saved() {
+    CACHE.with_borrow(|c| {
+        if let Some(saved) = c.as_ref().and_then(|c| c.saved.as_ref()) {
+            saved.clear();
+        }
+    });
+}
+
+/// Подключить кэш к окну. `loaded` зовётся после каждой загрузки, `saved` — папка для скачанного.
+pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, saved: Option<PathBuf>, loaded: impl Fn() + 'static) {
     // Так же поставщика выбирают остальные части программы.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().unwrap_or_default();
+    let client = crate::http().timeout(Duration::from_secs(20)).build().unwrap_or_default();
     CACHE.set(Some(Cache {
         images: Lru::new(CACHE_LIMIT),
         colors: HashMap::new(),
         pending: HashSet::new(),
         failed: HashMap::new(),
         generation: 0,
+        dropped: 0,
         registry,
         runtime,
         client,
         slots: Arc::new(Semaphore::new(3)),
+        saved: saved.map(|dir| Arc::new(Saved { folder: Folder::new(dir, DISK_LIMIT), cleared: AtomicU64::new(0) })),
         ui: ui.as_weak(),
         loaded: std::rc::Rc::new(loaded),
     }));
@@ -357,6 +443,15 @@ pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, 
             return Image::default();
         }
         CACHE.with_borrow_mut(|c| c.as_mut().map(|c| c.image(id, bucket(px))).unwrap_or_default())
+    });
+    let weak_ready = ui.as_weak();
+    ui.global::<Covers>().on_ready(move |id, width| {
+        let scale = weak_ready.upgrade().map_or(1.0, |ui| ui.window().scale_factor());
+        let px = (width * scale).ceil() as u32;
+        if id == 0 || px == 0 {
+            return true;
+        }
+        CACHE.with_borrow(|c| c.as_ref().is_some_and(|c| c.is_ready(id, bucket(px))))
     });
     ui.global::<Covers>().on_tint(|id, _generation| colors_of(id).map_or(color(PANEL), |c| color(c.tint)));
 }
@@ -422,5 +517,36 @@ mod tests {
         assert_ne!(r.id(&art("b")), a);
         assert_eq!(r.url(a, 50).as_deref(), Some("a"));
         assert_eq!(r.url(0, 50), None);
+    }
+
+    #[test]
+    fn saved_cover_needs_no_network() {
+        let temp = crate::disk::Temp::new("covers");
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(80, 80, image::Rgb([200, 40, 40]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/cover", server.local_addr().unwrap());
+        // Сервер отвечает ровно один раз.
+        let answer = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut socket, _) = server.accept().unwrap();
+            let _ = socket.read(&mut [0; 2048]).unwrap();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", png.len()).unwrap();
+            socket.write_all(&png).unwrap();
+        });
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let saved = || Some(Arc::new(Saved { folder: Folder::new(temp.0.clone(), DISK_LIMIT), cleared: AtomicU64::new(0) }));
+        let get = |s: Option<Arc<Saved>>| runtime.block_on(load(&client, s, Arc::new(Semaphore::new(1)), &url, 64)).is_some();
+        assert!(get(saved()));
+        answer.join().unwrap();
+        let after_restart = saved();
+        assert!(get(after_restart.clone()), "второй раз берём с диска");
+        after_restart.as_ref().unwrap().clear();
+        assert!(!get(after_restart), "после очистки пришлось бы идти в сеть");
     }
 }

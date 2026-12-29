@@ -1,7 +1,7 @@
 //! Тексты из NetEase Cloud Music, когда в LRCLIB их нет. API неофициальный, поэтому любой сбой — просто «не нашлось».
 //! Наружу уходят только название и исполнитель, без аккаунта и cookies.
 
-use super::{DRIFT_SECS, clean_title, synced};
+use super::{DRIFT_SECS, clean_title, plain, synced, versions};
 use kamerton_core::{LyricLine, Lyrics, Track};
 use serde::{Deserialize, de::DeserializeOwned};
 use std::time::Duration;
@@ -12,8 +12,6 @@ const SOURCE: &str = "NetEase";
 const PATIENCE: Duration = Duration::from_secs(4);
 /// У скольких подходящих записей смотреть текст.
 const TRIES: usize = 3;
-/// Пометки другой версии песни: её текст может не совпасть по времени.
-const VERSIONS: [&str; 10] = ["live", "remix", "cover", "acoustic", "karaoke", "instrumental", "demo", "концерт", "ремикс", "кавер"];
 /// Начала служебных строк: слова, музыка, аранжировка, продюсер и прочие авторы.
 const CREDITS: [&str; 12] = ["作词", "作曲", "编曲", "制作人", "监制", "混音", "录音", "母带", "和声", "吉他", "出品", "发行"];
 /// «Чистая музыка, наслаждайтесь» — так отмечают песни без слов.
@@ -108,17 +106,6 @@ fn fitting<'a>(songs: &'a [Song], track: &Track) -> Vec<&'a Song> {
     fit
 }
 
-/// Только буквы и цифры в нижнем регистре: знаки и пробелы везде расставляют по-разному.
-fn plain(text: &str) -> String {
-    text.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect()
-}
-
-fn versions(title: &str) -> Vec<&'static str> {
-    // Пометка бывает только в хвосте: песня может и сама называться «Live and Let Die».
-    let tail = title[clean_title(title).len()..].to_lowercase();
-    VERSIONS.into_iter().filter(|v| tail.contains(v)).collect()
-}
-
 fn lines(text: &str) -> Vec<LyricLine> {
     let mut lines = synced(text);
     if lines.is_empty() {
@@ -149,6 +136,7 @@ mod tests {
             album_id: None,
             duration_ms: Some(secs * 1000),
             added_at: None,
+            plays: None,
             artwork: Artwork::default(),
             url: None,
         }

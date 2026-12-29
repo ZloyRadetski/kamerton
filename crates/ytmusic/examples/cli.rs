@@ -1,7 +1,7 @@
 //! Проверка без интерфейса, всегда анонимно:
-//! `cargo run -p kamerton-ytmusic --example cli -- search <запрос> | open <id> | stream <id трека>`
+//! `cargo run -p kamerton-ytmusic --example cli -- search <запрос> | open <id> | stream <id трека> | lyrics <id трека>… | clip <исполнитель> <название> <id трека>`
 
-use kamerton_core::{Error, Kind, MediaId, MemorySecrets, Service, StreamResolver, Track};
+use kamerton_core::{ArtistRef, Error, Kind, MediaId, MemorySecrets, Service, StreamResolver, Track};
 use kamerton_ytmusic::YtMusic;
 use std::sync::Arc;
 
@@ -26,6 +26,21 @@ fn page_id(raw: &str) -> MediaId {
         id(Kind::Artist, raw)
     } else {
         id(Kind::Playlist, raw.trim_start_matches("VL"))
+    }
+}
+
+fn blank(raw: &str) -> Track {
+    Track {
+        id: id(Kind::Track, raw),
+        title: String::new(),
+        artists: Vec::new(),
+        album: None,
+        album_id: None,
+        duration_ms: None,
+        added_at: None,
+        plays: None,
+        artwork: Default::default(),
+        url: None,
     }
 }
 
@@ -84,7 +99,32 @@ async fn run(args: &[String]) -> Result<(), Error> {
                 println!("байты {from}-{to}: {status}, получено {got} — {}", if ok { "скачивается" } else { "НЕ скачивается" });
             }
         }
-        _ => println!("search <запрос> | open <id> | stream <id трека>"),
+        [command, artist, title, raw] if command == "clip" => {
+            let track = Track { title: title.clone(), artists: vec![ArtistRef { name: artist.clone(), id: None }], ..blank(raw) };
+            match service.clip(&track, 480).await? {
+                Some(clip) => {
+                    println!("{clip:?}, кусков: {}", clip.segments.len());
+                    // Адрес личный, поэтому печатаем его только по просьбе.
+                    if std::env::var_os("SHOW_URL").is_some() {
+                        println!("{}\n{}", clip.url, clip.headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<String>());
+                    }
+                }
+                None => println!("клипа нет"),
+            }
+        }
+        [command, raws @ ..] if command == "lyrics" && !raws.is_empty() => {
+            for raw in raws {
+                match service.lyrics(&blank(raw)).await {
+                    Ok(Some(l)) => {
+                        let timed = l.lines.iter().filter(|line| line.at_ms.is_some()).count();
+                        println!("{raw}: строк {}, со временем {timed}, источник {}", l.lines.len(), l.source);
+                    }
+                    Ok(None) => println!("{raw}: текста нет"),
+                    Err(error) => println!("{raw}: ошибка: {error}"),
+                }
+            }
+        }
+        _ => println!("search <запрос> | open <id> | stream <id трека> | lyrics <id трека>… | clip <исполнитель> <название> <id трека>"),
     }
     Ok(())
 }

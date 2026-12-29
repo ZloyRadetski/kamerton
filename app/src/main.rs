@@ -4,8 +4,8 @@
 mod secrets;
 
 use kamerton_app::Options;
-use kamerton_core::Backend;
-use kamerton_player::StreamEngine;
+use kamerton_core::{Backend, downloads::Store};
+use kamerton_player::{StreamEngine, download_in_background};
 use kamerton_spotify::Spotify;
 use kamerton_ytmusic::YtMusic;
 use std::{
@@ -84,11 +84,19 @@ fn services(dir: &Path) -> Vec<Backend> {
     let secrets = Arc::new(secrets::SystemSecrets);
     let mut list = Vec::new();
     match YtMusic::new(secrets.clone(), Some(dir.join("ytmusic"))) {
-        Ok(service) => list.push(Backend { engine: Arc::new(StreamEngine::new(service.clone())), service }),
+        Ok(service) => {
+            let store = Store::open(dir);
+            download_in_background(store.clone(), service.clone());
+            let engine = Arc::new(StreamEngine::new(service.clone(), Some(store.clone())));
+            if let Ok(client) = engine.media_client() {
+                service.use_media_client(client);
+            }
+            list.push(Backend { engine, service, downloads: Some(store) });
+        }
         Err(e) => eprintln!("YouTube Music недоступен: {e}"),
     }
     let spotify = Spotify::new(secrets, dir.join("spotify"));
-    list.push(Backend { engine: spotify.engine(), service: spotify });
+    list.push(Backend { engine: spotify.engine(), service: spotify, downloads: None });
     list
 }
 
@@ -108,5 +116,98 @@ fn main() -> ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kamerton_core::{AuthState, Kind, MediaId, Service, StreamResolver};
+    use std::time::{Duration, Instant};
+
+    /// Сколько ждать адрес звука с сохранённым входом.
+    /// `cargo test -p kamerton --bin kamerton stream_timing -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "ходит в YouTube с сохранённым входом"]
+    async fn stream_timing() {
+        let service = YtMusic::new(Arc::new(secrets::SystemSecrets), data_dir().map(|d| d.join("ytmusic"))).unwrap();
+        let premium = match service.restore().await.unwrap() {
+            AuthState::SignedIn { premium, .. } => format!("вход есть, premium: {premium:?}"),
+            AuthState::SignedOut => "входа нет".into(),
+        };
+        println!("{premium}");
+        for raw in ["4D7u5KF7SP8", "dQw4w9WgXcQ", "fJ9rUzIMcZQ", "4D7u5KF7SP8"] {
+            let started = Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(14), service.resolve(&MediaId::new("ytmusic", Kind::Track, raw))).await;
+            let outcome = match result {
+                Ok(Ok(_)) => "есть".into(),
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "не дождались".into(),
+            };
+            println!("{raw}: {:.2?} {outcome}", started.elapsed());
+        }
+    }
+
+    struct NoNetwork;
+
+    #[async_trait::async_trait]
+    impl StreamResolver for NoNetwork {
+        async fn resolve(&self, _: &MediaId) -> kamerton_core::Result<kamerton_core::AudioStream> {
+            Err(kamerton_core::Error::Offline)
+        }
+    }
+
+    /// Настоящий файл с YouTube скачивается целиком и играет с диска без сети.
+    /// `cargo test -p kamerton --bin kamerton live_download -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "ходит в YouTube без входа"]
+    async fn live_download() {
+        use kamerton_core::{Engine, EngineEvent, Track, downloads::{Owner, State}};
+        let dir = std::env::temp_dir().join(format!("kamerton-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let track = Track {
+            id: MediaId::new("ytmusic", Kind::Track, "jNQXAC9IVRw"),
+            title: String::new(),
+            artists: vec![],
+            album: None,
+            album_id: None,
+            duration_ms: Some(19_000),
+            added_at: None,
+            plays: None,
+            artwork: Default::default(),
+            url: None,
+        };
+        let store = Store::open(&dir);
+        store.configure(|c| c.enabled = true);
+        store.set_ready(true);
+        download_in_background(store.clone(), YtMusic::new(Arc::new(kamerton_core::MemorySecrets::default()), None).unwrap());
+        store.add([track.clone()], Owner::Manual);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(40) && !matches!(store.view().items[0].status.state, State::Done | State::Failed) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let view = store.view();
+        println!("{:?}, {} байт, {:.1?}, остановка: {:?}", view.items[0].status, view.items[0].bytes, started.elapsed(), view.halt);
+
+        let engine = StreamEngine::new(Arc::new(NoNetwork), Some(store.clone()));
+        let mut events = engine.events();
+        engine.activate().await.unwrap();
+        engine.set_volume(0.0).await.unwrap();
+        engine.load(&track, 0, true).await.unwrap();
+        let played = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(EngineEvent::Status { playing: true, position_ms, .. }) if position_ms > 1500 => break Ok(position_ms),
+                    Ok(EngineEvent::Failed { error, .. } | EngineEvent::EngineFailed(error)) => break Err(error),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        engine.release().await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("с диска: {played:?}");
+        assert_eq!(view.items[0].status.state, State::Done);
+        assert!(matches!(played, Ok(Ok(_))));
     }
 }

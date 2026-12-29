@@ -1,13 +1,17 @@
 //! Интерфейс Kamerton. Сервисы и движки приносит вызывающий.
 
+#[cfg(target_os = "android")]
+mod android;
 mod bind;
 pub mod controller;
 mod covers;
+mod disk;
 #[cfg(feature = "demo")]
 pub mod demo;
 mod errors;
 pub mod i18n;
 mod lyrics;
+mod motion;
 #[cfg(target_os = "linux")]
 mod mpris;
 #[cfg(target_os = "linux")]
@@ -15,6 +19,7 @@ mod single;
 mod text;
 #[cfg(target_os = "linux")]
 mod tray;
+mod video;
 
 pub mod ui {
     slint::include_modules!();
@@ -31,6 +36,16 @@ use std::{
     time::Duration,
 };
 use tokio::task::AbortHandle;
+
+/// Заготовка HTTP-клиента с общими для программы настройками.
+pub(crate) fn http() -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder();
+    // Системная проверка сертификатов на Android требует инициализации из Java.
+    #[cfg(target_os = "android")]
+    let builder =
+        builder.tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|der| reqwest::Certificate::from_der(der).ok()));
+    builder
+}
 
 /// Сколько ждать движок при выходе.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -74,7 +89,7 @@ pub(crate) fn apply_desktop_min_size(_window: &slint::Window) {}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    /// `software` или `femtovg`; пусто — `SLINT_BACKEND`, а без него `software`.
+    /// `software` или `femtovg`; пусто — `SLINT_BACKEND`, иначе GPU (`femtovg`) с откатом на `software`.
     pub renderer: Option<String>,
     /// Куда писать очередь и настройки. Без папки ничего не сохраняется.
     pub data_dir: Option<PathBuf>,
@@ -102,18 +117,19 @@ pub fn run_with(options: Options, factory: impl FnOnce() -> Vec<Backend>) -> Res
     result
 }
 
-/// По умолчанию рисуем программно: так приложение занимает в разы меньше памяти.
+/// На ПК по умолчанию используется GPU-рендер (`femtovg`) с автоматическим откатом на `software`.
+/// Явный выбор через `--renderer` или `SLINT_BACKEND` имеет приоритет.
 fn select_renderer(choice: Option<&str>) -> Result<(), slint::PlatformError> {
     // На Android рендер задаёт сам бэкенд.
     if cfg!(target_os = "android") {
         return Ok(());
     }
-    let name = match choice {
-        Some(name) => name,
-        None if std::env::var_os("SLINT_BACKEND").is_none() => "software",
-        None => return Ok(()),
-    };
-    slint::BackendSelector::new().renderer_name(name.to_owned()).select()
+    // Бэкенд нужен уже сейчас: `set_xdg_app_id` до первого окна сам его не создаёт.
+    let selector = slint::BackendSelector::new();
+    match choice {
+        Some(name) => selector.renderer_name(name.to_owned()).select(),
+        None => selector.select(),
+    }
 }
 
 /// Всё, что живёт, пока открыто окно.
@@ -145,13 +161,19 @@ impl App {
         #[cfg(target_os = "linux")]
         slint::set_xdg_app_id("kamerton")?;
         let ui = ui::AppWindow::new()?;
+        #[cfg(target_os = "android")]
+        android::keep_window(slint::ComponentHandle::as_weak(&ui));
         let registry = Arc::new(Mutex::new(Registry::default()));
-        covers::install(&ui, registry.clone(), runtime.handle().clone(), bind::cover_loaded);
+        let motion = data_dir.as_ref().and_then(|d| motion::finder(d.join("cache/motion")));
+        let saved = data_dir.as_ref().map(|d| d.join("cache/covers"));
+        covers::install(&ui, registry.clone(), runtime.handle().clone(), saved, bind::cover_loaded);
         let mut controller = Controller::new(session.clone(), runtime.handle().clone(), bind::sink(), registry, data_dir, picker, finder);
         if let Some((w, h)) = controller.prefs.window_size {
             let (min_w, min_h) = if cfg!(target_os = "android") { (320, 480) } else { (DESKTOP_MIN_WIDTH, DESKTOP_MIN_HEIGHT) };
             ui.window().set_size(slint::LogicalSize::new(w.max(min_w) as f32, h.max(min_h) as f32));
         }
+        controller.set_folder_picker(folder_picker());
+        controller.set_video(video::available(), motion);
         let initial_locale = controller.catalog.locale();
         controller.start();
         let inner = bind::install(ui, controller);
@@ -182,6 +204,7 @@ impl App {
             }
         });
 
+        #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(unused_mut))]
         let mut tasks = Vec::new();
         #[cfg(target_os = "linux")]
         if single_instance {
@@ -195,6 +218,8 @@ impl App {
             tasks.push(tray_task);
             let _ = initial_locale;
         }
+        #[cfg(target_os = "android")]
+        tasks.push(android::spawn(runtime.handle(), session.clone()));
         #[cfg(not(target_os = "linux"))]
         let _ = (session, initial_locale);
 
@@ -213,6 +238,8 @@ impl App {
         let session = {
             let controller = self.inner.controller.borrow();
             controller.save();
+            controller.flush_downloads();
+            controller.flush_pages();
             controller.session()
         };
         bind::uninstall();
@@ -232,5 +259,15 @@ fn file_picker() -> Option<FilePicker> {
 
 #[cfg(target_os = "android")]
 fn file_picker() -> Option<FilePicker> {
+    None
+}
+
+#[cfg(not(target_os = "android"))]
+fn folder_picker() -> Option<FilePicker> {
+    Some(Arc::new(|| Box::pin(async { rfd::AsyncFileDialog::new().pick_folder().await.map(|f| f.path().to_owned()) })))
+}
+
+#[cfg(target_os = "android")]
+fn folder_picker() -> Option<FilePicker> {
     None
 }

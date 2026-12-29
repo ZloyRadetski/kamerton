@@ -4,12 +4,16 @@ use crate::{
     Config,
     store::{self, Store},
 };
-use kamerton_core::{Collection, Error, Result};
+use kamerton_core::{Collection, Error, Result, gate::Gate};
 use reqwest::{Client, Method, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
@@ -50,13 +54,35 @@ struct Inner {
     http: OnceLock<Client>,
     /// Под этим замком идёт и обновление: оно всегда одно.
     tokens: tokio::sync::Mutex<Option<Tokens>>,
-    /// До этого момента Spotify просил не приходить.
-    blocked: Mutex<Option<Instant>>,
+    /// Очередь запросов; она же помнит, до какого момента Spotify просил не приходить.
+    gate: Gate<String, Value>,
+    /// Растёт при входе и выходе.
+    account: AtomicU64,
+    /// Срок ожидания с прошлого запуска уже прочитан.
+    block_loaded: tokio::sync::OnceCell<()>,
+    /// Недавние ответы: лимит Spotify маленький, а одно и то же нужно главной, радио и «Похожему».
+    answers: Mutex<HashMap<String, (Instant, Value)>>,
     /// Кэш новинок подписанных артистов на сеанс, чтобы не расходовать лимит запросов.
     releases: Mutex<Option<(Instant, Vec<Collection>)>>,
 }
 
 const RELEASES_TTL: Duration = Duration::from_secs(1800);
+const ANSWERS_MAX: usize = 200;
+/// Короткое ожидание незачем помнить между запусками.
+const BLOCK_SAVE_SECS: u64 = 30;
+/// Защита от сбитых часов: дольше суток сохранённому сроку не верим.
+const BLOCK_MAX_SECS: u64 = 24 * 3600;
+
+/// Сколько можно помнить ответ. Плейлисты и лайки меняет сам человек, их не запоминаем.
+fn answer_ttl(url: &str) -> Option<Duration> {
+    let minutes = match url {
+        "/me/player/recently-played" => 5,
+        "/search" | "/me/top/tracks" | "/me/top/artists" => 30,
+        _ if url.starts_with("/tracks/") || url.starts_with("/artists/") => 30,
+        _ => return None,
+    };
+    Some(Duration::from_secs(minutes * 60))
+}
 
 impl Api {
     pub fn new(store: Store, config: Config) -> Self {
@@ -66,7 +92,10 @@ impl Api {
                 store,
                 http: OnceLock::new(),
                 tokens: Default::default(),
-                blocked: Default::default(),
+                gate: Default::default(),
+                account: Default::default(),
+                block_loaded: Default::default(),
+                answers: Default::default(),
                 releases: Default::default(),
             }),
         }
@@ -129,8 +158,28 @@ impl Api {
         let mut slot = self.inner.tokens.lock().await;
         self.save(&tokens).await?;
         *slot = Some(tokens);
-        *self.inner.blocked.lock().unwrap() = None;
-        Ok(())
+        self.forget_answers();
+        // Читать старый срок после нового входа уже не нужно.
+        let _ = self.inner.block_loaded.set(());
+        self.inner.gate.resume();
+        self.store().delete(store::BLOCKED).await
+    }
+
+    /// Ответы принадлежат аккаунту: новому они не подходят, даже если ещё в пути.
+    fn forget_answers(&self) {
+        self.inner.account.fetch_add(1, Ordering::SeqCst);
+        self.inner.gate.forget();
+        *self.inner.releases.lock().unwrap() = None;
+        self.inner.answers.lock().unwrap().clear();
+    }
+
+    /// Номер входа: по нему отсеиваются ответы, запрошенные прошлым аккаунтом.
+    pub(crate) fn account(&self) -> u64 {
+        self.inner.account.load(Ordering::SeqCst)
+    }
+
+    pub fn failures(&self) -> u64 {
+        self.inner.gate.failures()
     }
 
     async fn save(&self, tokens: &Tokens) -> Result<()> {
@@ -142,7 +191,7 @@ impl Api {
     pub async fn forget(&self) -> Result<()> {
         let mut slot = self.inner.tokens.lock().await;
         *slot = None;
-        *self.inner.releases.lock().unwrap() = None;
+        self.forget_answers();
         let mut result = Ok(());
         for key in store::ALL {
             result = result.and(self.store().delete(key).await);
@@ -198,16 +247,17 @@ impl Api {
     /// `url` — путь от корня API или полная ссылка на следующую страницу.
     pub async fn request(&self, method: Method, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
         let url = self.url(url)?;
-        if let Some(until) = *self.inner.blocked.lock().unwrap() {
-            let left = until.saturating_duration_since(Instant::now());
-            if !left.is_zero() {
-                return Err(Error::RateLimited { retry_after_secs: Some(left.as_secs().max(1)) });
-            }
-        }
+        self.inner.block_loaded.get_or_init(|| self.load_block()).await;
+        // Одинаковые запросы объединяем, только если они ничего не меняют.
+        let key = (method == Method::GET).then(|| format!("{url} {query:?}"));
+        self.inner.gate.run(key, self.send(method, &url, query, body)).await
+    }
+
+    async fn send(&self, method: Method, url: &str, query: &[(&str, &str)], body: Option<&Value>) -> Result<Value> {
         let mut token = self.access(None).await?;
         let mut retried = false;
         loop {
-            let mut request = self.http()?.request(method.clone(), &url).bearer_auth(&token);
+            let mut request = self.http()?.request(method.clone(), url).bearer_auth(&token);
             if !query.is_empty() {
                 request = request.query(query);
             }
@@ -225,11 +275,20 @@ impl Api {
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
                 let secs = retry_after(&response);
-                *self.inner.blocked.lock().unwrap() = Some(Instant::now() + Duration::from_secs(secs.unwrap_or(1)));
+                self.inner.gate.pause(Duration::from_secs(secs.unwrap_or(1)));
+                tracing::warn!(secs, "Spotify просит подождать");
+                if let Some(secs) = secs.filter(|s| *s >= BLOCK_SAVE_SECS)
+                    && let Err(error) = self.store().set(store::BLOCKED, (unix_now() + secs).to_string()).await
+                {
+                    tracing::warn!(%error, "срок ожидания Spotify не сохранился");
+                }
                 return Err(Error::RateLimited { retry_after_secs: secs });
             }
             let bytes = response.bytes().await.map_err(network)?;
             if !status.is_success() {
+                if status.is_server_error() {
+                    self.inner.gate.failed();
+                }
                 return Err(failure(status, &bytes));
             }
             if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -245,7 +304,37 @@ impl Api {
     }
 
     pub async fn get(&self, url: &str, query: &[(&str, &str)]) -> Result<Value> {
-        self.request(Method::GET, url, query, None).await
+        let Some(ttl) = answer_ttl(url) else {
+            return self.request(Method::GET, url, query, None).await;
+        };
+        let key = format!("{url} {query:?}");
+        if let Some((at, value)) = self.inner.answers.lock().unwrap().get(&key)
+            && at.elapsed() < ttl
+        {
+            return Ok(value.clone());
+        }
+        let account = self.account();
+        let value = self.request(Method::GET, url, query, None).await?;
+        if account != self.account() {
+            return Ok(value);
+        }
+        let mut answers = self.inner.answers.lock().unwrap();
+        if answers.len() >= ANSWERS_MAX
+            && let Some(oldest) = answers.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
+        {
+            answers.remove(&oldest);
+        }
+        answers.insert(key, (Instant::now(), value.clone()));
+        Ok(value)
+    }
+
+    /// Вспомнить срок ожидания с прошлого запуска, чтобы не стучаться раньше времени.
+    async fn load_block(&self) {
+        let Ok(Some(saved)) = self.store().get(store::BLOCKED).await else { return };
+        let left = saved.parse::<u64>().unwrap_or(0).saturating_sub(unix_now()).min(BLOCK_MAX_SECS);
+        if left > 0 {
+            self.inner.gate.pause(Duration::from_secs(left));
+        }
     }
 
     /// Токен уходит только на адрес API, что бы ни лежало в метке страницы.

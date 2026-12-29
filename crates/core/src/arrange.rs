@@ -15,6 +15,7 @@ pub enum SortKey {
     Album,
     Added,
     Duration,
+    Plays,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,9 +67,48 @@ fn sort_by_opt<T: Ord>(order: &mut [usize], keys: &[Option<T>], descending: bool
     });
 }
 
+/// Разобрать компактную строку прослушиваний («56 млн», «1,2 млрд», «12K», «1,234») в число.
+pub fn parse_plays(text: &str) -> Option<u64> {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let (mult, suffix_used) = if lower.contains("млрд") || lower.ends_with('b') {
+        (1_000_000_000.0, true)
+    } else if lower.contains("млн") || lower.ends_with('m') {
+        (1_000_000.0, true)
+    } else if lower.contains("тыс") || lower.ends_with('k') {
+        (1_000.0, true)
+    } else {
+        (1.0, false)
+    };
+    if suffix_used {
+        let mut num = String::with_capacity(lower.len());
+        let mut dot = false;
+        for c in lower.chars() {
+            if c.is_ascii_digit() {
+                num.push(c);
+            } else if (c == '.' || c == ',') && !dot {
+                num.push('.');
+                dot = true;
+            }
+        }
+        let val: f64 = num.parse().ok()?;
+        (val.is_finite() && val >= 0.0).then_some((val * mult).round() as u64)
+    } else {
+        let digits: String = lower.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    }
+}
+
 impl Sort {
     /// Номера треков в нужном порядке. Равные остаются в порядке списка, пустые значения всегда в конце.
     pub fn order(self, tracks: &[Track]) -> Vec<usize> {
+        self.order_with_plays(tracks, &[])
+    }
+
+    /// То же, что `order`, но с учётом личных прослушиваний пользователя для `SortKey::Plays`.
+    pub fn order_with_plays(self, tracks: &[Track], my_plays: &[u32]) -> Vec<usize> {
         let mut order: Vec<usize> = (0..tracks.len()).collect();
         let text = |f: fn(&Track) -> String| tracks.iter().map(|t| Some(fold(&f(t))).filter(|s| !s.is_empty())).collect::<Vec<_>>();
         match self.key {
@@ -80,6 +120,19 @@ impl Sort {
             // По умолчанию новые сверху; повторный выбор — старые сверху.
             SortKey::Added => sort_by_opt(&mut order, &tracks.iter().map(|t| t.added_at).collect::<Vec<_>>(), !self.reversed),
             SortKey::Duration => sort_by_opt(&mut order, &tracks.iter().map(|t| t.duration_ms).collect::<Vec<_>>(), self.reversed),
+            // По умолчанию чаще слушаемые сверху; повторный выбор — реже слушаемые сверху.
+            SortKey::Plays => {
+                let keys: Vec<Option<(u64, u32)>> = tracks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let personal = my_plays.get(i).copied().unwrap_or(0);
+                        let global = t.plays.as_deref().and_then(parse_plays).unwrap_or(0);
+                        (personal > 0 || global > 0).then_some((global, personal))
+                    })
+                    .collect();
+                sort_by_opt(&mut order, &keys, !self.reversed);
+            }
         }
         order
     }
@@ -206,5 +259,30 @@ mod tests {
         assert!(matches(&tracks[0], &fold("ночь")));
         assert!(matches(&tracks[0], ""));
         assert!(!matches(&tracks[0], "черный пёс"));
+    }
+
+    #[test]
+    fn sorts_by_plays_and_parses_counts() {
+        assert_eq!(parse_plays("56\u{a0}млн"), Some(56_000_000));
+        assert_eq!(parse_plays("1,2 млрд"), Some(1_200_000_000));
+        assert_eq!(parse_plays("12.5K"), Some(12_500));
+        assert_eq!(parse_plays("1,234"), Some(1_234));
+        assert_eq!(parse_plays(""), None);
+
+        let mut tracks = list(&[
+            ("zero", "a", None, None, None),
+            ("one", "a", None, None, None),
+            ("three", "a", None, None, None),
+            ("global", "a", None, None, None),
+        ]);
+        tracks[3].plays = Some("56 млн".into());
+        let my_plays = [0, 1, 3, 0];
+        // Общие прослушивания главнее; если их нет — сортируем по личным.
+        assert_eq!(Sort { key: SortKey::Plays, reversed: false }.order_with_plays(&tracks, &my_plays), [3, 2, 1, 0]);
+        assert_eq!(Sort { key: SortKey::Plays, reversed: true }.order_with_plays(&tracks, &my_plays), [1, 2, 3, 0]);
+        // Без общих прослушиваний работают личные.
+        tracks[3].plays = None;
+        assert_eq!(Sort { key: SortKey::Plays, reversed: false }.order_with_plays(&tracks, &my_plays), [2, 1, 0, 3]);
+        assert_eq!(Sort { key: SortKey::Plays, reversed: true }.order_with_plays(&tracks, &my_plays), [1, 2, 0, 3]);
     }
 }

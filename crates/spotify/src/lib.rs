@@ -25,7 +25,7 @@ const INFO: ServiceInfo = ServiceInfo {
     id: "spotify",
     name: "Spotify",
     login_hint: "Нужен Premium. Четыре шага",
-    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true },
+    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true, download: false, clips: false },
 };
 
 /// Адреса и сроки. Менять нужно только в тестах.
@@ -112,6 +112,9 @@ impl Service for Spotify {
     fn info(&self) -> &ServiceInfo {
         &INFO
     }
+    fn failures(&self) -> u64 {
+        self.api.failures()
+    }
     fn auth(&self) -> AuthState {
         self.auth.lock().unwrap().clone()
     }
@@ -172,5 +175,11 @@ impl Service for Spotify {
     async fn related(&self, track: &MediaId) -> Result<Vec<Shelf>> {
         let soloist = self.engine.autoplay_for(&track.raw);
         self.check(self.api.related_with_autoplay(track, &soloist).await)
+    }
+    fn late(&self, owner: Option<&MediaId>, tracks: &[Track]) -> Option<String> {
+        catalog::collaborators(owner, tracks)
+    }
+    async fn late_shelves(&self, late: &str) -> Result<Vec<Shelf>> {
+        self.check(self.api.collaborators_shelf(late).await)
     }
 }

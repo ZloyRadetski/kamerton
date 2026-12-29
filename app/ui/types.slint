@@ -1,6 +1,8 @@
 // Типы, которыми контроллер и интерфейс обмениваются.
 
 export enum Screen { start, login, home, search, library, collection, queue, devices, settings }
+// Откуда приходит новая страница; `inner-*` — меняется только список под шапкой.
+export enum Turn { none, left, right, forward, back, inner, inner-left, inner-right }
 export enum PageStatus { ready, loading, offline, error, outdated }
 export enum ErrorKind {
     auth, premium, unavailable, rate-limited, offline, outdated, service-changed, unsupported, invalid, other,
@@ -8,7 +10,10 @@ export enum ErrorKind {
 export enum ErrorFix { none, retry, login, update, settings, back }
 export enum RowKind {
     hero, section, cards, card-carousel, track-carousel, track, queue-item, now-playing, header, artist-hit, recent, message, more, tools,
+    downloads,
 }
+// Есть ли трек на диске.
+export enum LoadState { none, queued, active, done, failed }
 export enum LyricsState { hidden, loading, missing, synced, plain }
 export enum LoginFieldKind { none, text, secret, file }
 
@@ -18,6 +23,8 @@ export struct CardData {
     info: string,
     cover: int,
     round: bool,
+    // Только что встала на это место.
+    fresh: bool,
 }
 
 export struct ArtistLink {
@@ -37,11 +44,15 @@ export struct TrackData {
     album: bool,
     album-name: string,
     added: string,
+    plays: string,
+    my-plays: int,
     length: string,
     cover: int,
     liked: bool,
     blocked: bool,
     recommended: bool,
+    load: LoadState,
+    percent: int,
 }
 
 export struct Row {
@@ -66,12 +77,22 @@ export struct PlaylistItem {
     cover: int,
     round: bool,
     pinned: bool,
+    // Только что появилась и уже уходит: строка раскрывается и складывается.
+    fresh: bool,
+    leaving: bool,
 }
 
 export struct BlockedItem {
     id: string,
     name: string,
     artist: bool,
+}
+
+export struct LyricsProviderRow {
+    id: string,
+    name: string,
+    info: string,
+    enabled: bool,
 }
 
 export struct ChipItem {
@@ -87,4 +108,18 @@ export struct ServiceRow {
     hint: string,
     active: bool,
     signed-in: bool,
+}
+
+export struct ColLayout {
+    title-w: length,
+    artist-x: length,
+    artist-w: length,
+    album-x: length,
+    album-w: length,
+    added-x: length,
+    added-w: length,
+    duration-x: length,
+    duration-w: length,
+    plays-x: length,
+    plays-w: length,
 }

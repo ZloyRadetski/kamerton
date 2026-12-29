@@ -50,7 +50,9 @@ fn search_songs_have_details() {
         assert!(track.album_id.as_ref().is_some_and(|a| a.kind == Kind::Album));
         assert_eq!(track.url.as_deref().unwrap(), format!("https://music.youtube.com/watch?v={}", track.id.raw));
         assert!(track.artwork.0.last().unwrap().width >= 500);
+        assert!(track.plays.is_some(), "{}", track.title);
     }
+    assert_eq!(found.tracks[0].plays.as_deref(), Some("309\u{a0}млн"));
 }
 
 #[test]
@@ -79,7 +81,9 @@ fn album_page() {
         assert_eq!(track.album.as_deref(), Some("Random Access Memories"));
         assert!(track.artists.iter().any(|a| a.name == "Daft Punk"));
         assert!(track.duration_ms.is_some() && !track.artwork.0.is_empty());
+        assert!(track.plays.is_some(), "{}", track.title);
     }
+    assert_eq!(page.tracks[0].plays.as_deref(), Some("56\u{a0}млн"));
     assert_eq!(page.next, None);
     assert!(!page.shelves.is_empty());
 }
@@ -89,11 +93,60 @@ fn playlist_page_and_its_continuation() {
     let list = id(Kind::Playlist, "PLciALUPf8sIJlvH350O8PWh4UbSbOffSJ");
     let page = parse::collection_page(&list, &fixture!("playlist")).unwrap();
     assert_eq!(page.tracks.len(), 3);
+    assert_eq!(page.tracks[0].added_at, Some(1_656_474_812));
+    assert_eq!(page.tracks[2].added_at, Some(1_598_316_073));
     assert_eq!(page.info.track_count, Some(496));
     assert_eq!(page.next.as_deref(), Some("c:TOKEN"));
     let more = parse::more_tracks(&fixture!("playlist_more")).unwrap();
     assert_eq!(more.items.len(), 2);
+    assert_eq!(more.items[0].added_at, Some(1_555_900_851));
     assert_eq!(more.next.as_deref(), Some("c:TOKEN"));
+}
+
+#[test]
+fn web_playlist_plays_extracts_lockups_legacy_and_continuation() {
+    let sample = json!({
+        "contents": {
+            "items": [
+                {
+                    "lockupViewModel": {
+                        "contentId": "v1",
+                        "metadata": {
+                            "lockupMetadataViewModel": {
+                                "metadata": {
+                                    "contentMetadataViewModel": {
+                                        "metadataRows": [
+                                            {"metadataParts": [{"text": {"content": "Artist"}}]},
+                                            {"metadataParts": [{"text": {"content": "166\u{a0}млн просмотров"}}, {"text": {"content": "9 лет назад"}}]}
+                                        ]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "playlistVideoRenderer": {
+                        "videoId": "v2",
+                        "videoInfo": {"runs": [{"text": "112K views"}, {"text": " • "}, {"text": "2 years ago"}]}
+                    }
+                },
+                {
+                    "continuationItemViewModel": {
+                        "continuationCommand": {
+                            "innertubeCommand": {
+                                "continuationCommand": {"token": "NEXT_WEB"}
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    });
+    let (plays, next) = parse::web_playlist_plays(&sample);
+    assert_eq!(plays.get("v1").map(String::as_str), Some("166\u{a0}млн"));
+    assert_eq!(plays.get("v2").map(String::as_str), Some("112K"));
+    assert_eq!(next.as_deref(), Some("NEXT_WEB"));
 }
 
 #[test]
@@ -102,6 +155,7 @@ fn artist_page() {
     let page = parse::collection_page(&artist, &fixture!("artist")).unwrap();
     assert_eq!(page.info.title, "Daft Punk");
     assert_eq!(page.tracks.len(), 3);
+    assert_eq!(page.tracks[0].plays.as_deref(), Some("1,2\u{a0}млрд"));
     assert!(page.shelves.len() >= 2);
     let (list, shown) = parse::split_top(page.next.as_deref().unwrap()).unwrap();
     assert!(list.starts_with("VL"));
@@ -117,6 +171,7 @@ fn lyrics_of_both_kinds() {
     assert_eq!(timed.lines.len(), 3);
     assert!(timed.lines.iter().all(|l| l.at_ms.is_some()));
     assert!(!timed.source.contains(':'));
+    assert!(timed.source.starts_with("YouTube Music · "), "{}", timed.source);
 
     let plain = parse::plain_lyrics(&fixture!("lyrics_plain")).unwrap();
     assert_eq!(plain.lines.len(), 4);
@@ -235,7 +290,9 @@ async fn serve(mut socket: TcpStream, handler: Handler, log: Arc<Mutex<Vec<Reque
         data.drain(..end + length);
         let (status, body) = handler(&request, &base);
         log.lock().unwrap().push(request);
-        let response = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        // Для переадресации обработчик отдаёт вместо тела новый адрес.
+        let location = if status == 302 { format!("Location: {body}\r\n") } else { String::new() };
+        let response = format!("HTTP/1.1 {status} X\r\n{location}Content-Length: {}\r\n\r\n{body}", body.len());
         if socket.write_all(response.as_bytes()).await.is_err() {
             return;
         }
@@ -388,6 +445,43 @@ async fn resolve_skips_a_client_whose_stream_is_cut_off() {
     assert!(probes.iter().all(|r| r.headers.contains("range: bytes=3999998-3999999")), "проверяем конец файла");
 }
 
+#[tokio::test]
+async fn probe_follows_redirects() {
+    let (base, log) = server(|request, base| {
+        let client = request.body["context"]["client"]["clientName"].as_str().unwrap_or_default();
+        match request.path.as_str() {
+            "/media/moved" => (206, "ab".into()),
+            path if path.starts_with("/media/") => (302, "/media/moved".into()),
+            _ => (200, player(base, client)),
+        }
+    })
+    .await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    let stream = service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    assert!(stream.url.ends_with("/media/moved"), "плееру отдаём конечный адрес");
+    let players = log.lock().unwrap().iter().filter(|r| r.path.contains("/player")).count();
+    assert_eq!(players, 1, "переадресация — не отказ: других клиентов не спрашиваем");
+}
+
+#[tokio::test]
+async fn probe_uses_the_players_client() {
+    let (base, log) = server(|request, base| {
+        let client = request.body["context"]["client"]["clientName"].as_str().unwrap_or_default();
+        match request.path.as_str() {
+            path if path.starts_with("/media/") => (206, "ab".into()),
+            _ => (200, player(base, client)),
+        }
+    })
+    .await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    let mark = [(reqwest::header::HeaderName::from_static("x-media"), reqwest::header::HeaderValue::from_static("1"))];
+    service.use_media_client(reqwest::Client::builder().no_proxy().default_headers(mark.into_iter().collect()).build().unwrap());
+    service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    let log = log.lock().unwrap();
+    assert!(log.iter().filter(|r| r.path.starts_with("/media/")).all(|r| r.headers.contains("x-media: 1")));
+    assert!(log.iter().filter(|r| r.path.contains("/player")).all(|r| !r.headers.contains("x-media")), "API — своим клиентом");
+}
+
 /// Сколько раз спросили плеер, если YouTube первые `refusals` раз отвечает отказом с такой причиной.
 async fn players_asked(reason: &'static str, refusals: usize) -> (bool, usize) {
     let left = std::sync::atomic::AtomicUsize::new(refusals);
@@ -438,6 +532,43 @@ async fn one_limited_client_does_not_stop_the_track() {
             assert_eq!(asked, 3, "при настоящей блокировке быстро останавливаемся");
         }
     }
+}
+
+/// Молчащее соединение не держит трек, а сработавший клиент в следующий раз идёт первым.
+#[tokio::test]
+async fn silent_client_is_overtaken_and_the_winner_is_remembered() {
+    // Сервер отвечает только второму клиенту, первому — через три секунды.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let log: Arc<Mutex<Vec<Request>>> = Arc::default();
+    let (seen, own) = (log.clone(), base.clone());
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let handler: Handler = Arc::new(|request, base| {
+                if request.path.starts_with("/media/") {
+                    return (206, "ab".into());
+                }
+                if request.path.contains("/player") && request.body["context"]["client"]["clientName"] == "VISIONOS" {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                }
+                (200, player(base, "x"))
+            });
+            let (seen, own) = (seen.clone(), own.clone());
+            // Свой поток на соединение: молчание одного не мешает остальным.
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                let socket = socket.into_std().unwrap();
+                runtime.block_on(async move { serve(TcpStream::from_std(socket).unwrap(), handler, seen, own).await });
+            });
+        }
+    });
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    let started = std::time::Instant::now();
+    service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    let started = std::time::Instant::now();
+    service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(400), "{:?}", started.elapsed());
 }
 
 #[tokio::test]
@@ -659,4 +790,124 @@ async fn free_account_plays_via_android_vr_without_premium() {
     let vr = log.iter().find(|r| r.body["context"]["client"]["clientName"] == "ANDROID_VR").unwrap();
     assert_eq!(vr.body["context"]["client"]["androidSdkVersion"], 32);
     assert!(!vr.headers.contains("secret"), "на анонимного клиента ANDROID_VR cookie не уходят");
+}
+
+/// Просьба подождать останавливает страницы, но не музыку.
+#[tokio::test]
+async fn limit_stops_pages_but_not_the_stream() {
+    let (base, log) = server(|request, base| match request.path.as_str() {
+        path if path.starts_with("/media/") => (206, "ab".into()),
+        path if path.contains("/player") => (200, player(base, "x")),
+        // Отсюда плеер берёт номер посетителя.
+        _ if request.body["browseId"] == "FEmusic_home" => (200, json!({"responseContext": {"visitorData": "v"}}).to_string()),
+        _ => (429, String::new()),
+    })
+    .await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    let pages = || log.lock().unwrap().iter().filter(|r| r.body["browseId"].as_str().is_some_and(|b| b.starts_with("MPREb"))).count();
+    let album = id(Kind::Album, "MPREb_1");
+    let (a, b) = tokio::join!(service.open(&album), service.open(&album));
+    assert!(matches!(a, Err(Error::RateLimited { .. })) && matches!(b, Err(Error::RateLimited { .. })));
+    let asked = pages();
+    // Второй раз — это повтор того же запроса через новое соединение, см. `Innertube::post`.
+    assert_eq!(asked, 2, "два одинаковых запроса идут одним");
+    assert!(matches!(service.open(&id(Kind::Album, "MPREb_2")).await, Err(Error::RateLimited { .. })));
+    assert_eq!(pages(), asked, "пока просят подождать, в сеть не ходим");
+    service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+}
+
+// ---------- клипы ----------
+
+const SONG: &str = "MUSIC_VIDEO_TYPE_ATV";
+const CLIP: &str = "MUSIC_VIDEO_TYPE_OMV";
+
+fn queued(video: &str, kind: &str, length: &str) -> Value {
+    json!({"playlistPanelVideoRenderer": {"videoId": video, "title": {"runs": [{"text": "Песня"}]}, "lengthText": {"runs": [{"text": length}]},
+        "navigationEndpoint": {"watchEndpoint": {"videoId": video, "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": kind}}}}}})
+}
+
+fn paired(own: Value, other: Value, map: Value) -> Value {
+    json!({"contents": [queued("other", CLIP, "1:00"),
+        {"playlistPanelVideoWrapperRenderer": {"primaryRenderer": own, "counterpart": [{"counterpartRenderer": other, "segmentMap": map}]}}]})
+}
+
+#[test]
+fn clip_of_the_playing_song() {
+    let map = json!({"segment": [
+        {"primaryVideoStartTimeMilliseconds": "0", "counterpartVideoStartTimeMilliseconds": "12000", "durationMilliseconds": "60000"},
+        {"primaryVideoStartTimeMilliseconds": 60000, "counterpartVideoStartTimeMilliseconds": 80000, "durationMilliseconds": 5000},
+        {"primaryVideoStartTimeMilliseconds": "нет"},
+    ]});
+    let pair = |kind, length, map| parse::panel(&paired(queued("v1", SONG, "3:20"), queued("v2", kind, length), map), "v1").unwrap().pair;
+
+    let (video, segments) = pair(CLIP, "4:00", map.clone()).unwrap();
+    assert_eq!(video, "v2");
+    assert_eq!(segments.iter().map(|s| (s.track_ms, s.clip_ms, s.length_ms)).collect::<Vec<_>>(), [(0, 12_000, 60_000), (60_000, 80_000, 5_000)]);
+    assert_eq!(pair(CLIP, "3:21", Value::Null), Some(("v2".into(), Vec::new())), "без карты хватает той же длины");
+    assert_eq!(pair(CLIP, "4:00", Value::Null), None, "без карты другая длина разъедется со звуком");
+    assert_eq!(pair(SONG, "3:20", map), None, "пара — тоже неподвижная обложка");
+
+    let song = parse::panel(&json!([queued("v1", SONG, "3:20")]), "v1").unwrap();
+    assert_eq!((song.moving, song.length_ms, song.pair), (false, Some(200_000), None));
+    assert!(parse::panel(&json!([queued("v1", CLIP, "3:20")]), "v1").unwrap().moving);
+    assert!(parse::panel(&json!([queued("v3", CLIP, "3:20")]), "v1").is_none());
+}
+
+fn found_clip(video: &str, title: &str, artist: &str, kind: &str, length: &str) -> Value {
+    let column = |runs: Value| json!({"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": runs}}});
+    json!({"musicResponsiveListItemRenderer": {
+        "playlistItemData": {"videoId": video},
+        "flexColumns": [
+            column(json!([{"text": title, "navigationEndpoint": {"watchEndpoint": {"videoId": video,
+                "watchEndpointMusicSupportedConfigs": {"watchEndpointMusicConfig": {"musicVideoType": kind}}}}}])),
+            column(json!([{"text": artist, "navigationEndpoint": {"browseEndpoint": {"browseId": "UC1", "browseEndpointContextSupportedConfigs":
+                {"browseEndpointContextMusicConfig": {"pageType": "MUSIC_PAGE_TYPE_ARTIST"}}}}}, {"text": " • "}, {"text": length}])),
+        ]}})
+}
+
+#[test]
+fn only_a_clip_of_the_same_recording_fits() {
+    let one = |title: &str, artist: &str, length: &str| parse::clips(&found_clip("c", title, artist, CLIP, length)).remove(0);
+    let song = one("Ёлка (feat. Гость)", "Группа", "3:20");
+    let fits = |title, artist, length| parse::same_recording(&song, song.duration_ms, &one(title, artist, length));
+    assert!(fits("Елка", "группа", "3:20"));
+    assert!(fits("Ёлка [Official Video]", "Группа", "3:21"));
+    assert!(!fits("Ёлка", "Группа", "3:22"), "другая длина");
+    assert!(!fits("Ёлка (Live)", "Группа", "3:20"), "концерт — другая запись");
+    assert!(!fits("Ёлка", "Кавер-группа", "3:20"));
+    assert!(!parse::same_recording(&song, None, &one("Ёлка", "Группа", "3:20")), "длина неизвестна");
+    assert!(parse::clips(&found_clip("c", "Ёлка", "Группа", "MUSIC_VIDEO_TYPE_UGC", "3:20")).is_empty(), "любительские не берём");
+}
+
+/// Без входа пары в ответе нет: клип находится поиском, а картинка подбирается по размеру экрана.
+#[tokio::test]
+async fn clip_is_found_by_search_and_sized() {
+    let (base, log) = server(|request, base| match request.path.as_str() {
+        path if path.starts_with("/media/") => (206, "ab".into()),
+        path if path.contains("/next") => (200, json!([queued(request.body["videoId"].as_str().unwrap(), SONG, "3:20")]).to_string()),
+        path if path.contains("/search") => {
+            (200, json!([found_clip("long", "Песня", "Группа", CLIP, "5:00"), found_clip("good", "Песня", "Группа", CLIP, "3:20")]).to_string())
+        }
+        path if path.contains("/player") => {
+            let video = |width: u32, height: u32, codec: &str, fps: u32| {
+                json!({"mimeType": format!("video/mp4; codecs=\"{codec}\""), "width": width, "height": height, "fps": fps,
+                    "contentLength": "4000000", "url": format!("{base}/media/{height}-{codec}-{fps}")})
+            };
+            let formats = json!([video(1920, 1080, "avc1.6", 25), video(1280, 720, "avc1.6", 60), video(854, 480, "av01.0", 25),
+                video(854, 480, "avc1.6", 25), video(640, 360, "avc1.6", 25)]);
+            (200, json!({"playabilityStatus": {"status": "OK"}, "videoDetails": {"videoId": request.body["videoId"]},
+                "streamingData": {"adaptiveFormats": formats}}).to_string())
+        }
+        _ => (200, json!({"responseContext": {"visitorData": "v"}}).to_string()),
+    })
+    .await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    let song = parse::clips(&found_clip("v1", "Песня", "Группа", CLIP, "3:20")).remove(0);
+    let clip = service.clip(&song, 480).await.unwrap().unwrap();
+    assert_eq!((clip.width, clip.height, clip.fps, clip.segments.len()), (854, 480, 25, 0));
+    assert!(clip.url.ends_with("/media/480-avc1.6-25"), "нужен H.264: его умеют все");
+    assert_eq!(service.clip(&song, 720).await.unwrap().unwrap().height, 480, "60 кадров в секунду не берём");
+    assert_eq!(service.clip(&song, 144).await.unwrap().unwrap().height, 360, "мельче нет — берём самую мелкую");
+    let asked: Vec<_> = log.lock().unwrap().iter().filter(|r| r.path.contains("/player")).map(|r| r.body["videoId"].clone()).collect();
+    assert!(asked.iter().all(|v| v == "good"), "{asked:?}");
 }

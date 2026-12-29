@@ -8,13 +8,13 @@ use crate::{
     render::{CANCELLED, Cmd, Controls, Deck, Lease, PENDING, Renderer, STARTED},
 };
 use async_trait::async_trait;
-use kamerton_core::{AudioStream, Engine, EngineEvent, Error, MediaId, Result, StreamResolver, Track};
+use kamerton_core::{AudioStream, Engine, EngineEvent, Error, MediaId, Result, StreamResolver, Track, downloads::Store};
 use rtrb::{Consumer, Producer};
 use std::{
     any::Any,
     collections::VecDeque,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicU32, Ordering::*},
     },
     thread::{self, JoinHandle, Thread},
@@ -45,6 +45,20 @@ struct Shared {
     /// `f32` в битах, как задал пользователь.
     volume: AtomicU32,
     core: Mutex<Option<Core>>,
+    /// Скачанные треки: играем их с диска.
+    downloads: Option<Arc<Store>>,
+    /// Клиент для звука: один на все запуски плеера.
+    client: OnceLock<reqwest::Client>,
+}
+
+impl Shared {
+    fn media_client(&self) -> Result<reqwest::Client> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let client = http::client(&self.tuning)?;
+        Ok(self.client.get_or_init(|| client).clone())
+    }
 }
 
 struct Worker {
@@ -97,6 +111,11 @@ struct Core {
     playing: bool,
     current: Option<Current>,
     next: Option<Next>,
+    addresses: http::Addresses,
+    /// Для какого следующего трека адрес уже спросили.
+    asked: Option<MediaId>,
+    /// Загрузки сейчас ждут нас.
+    holding: bool,
     /// Отменённые потоки, которые ещё не вышли.
     finishing: Vec<JoinHandle<()>>,
     sent: Option<(Status, Instant)>,
@@ -139,15 +158,21 @@ impl Core {
         self.controls.gain.store(volume_gain(volume).to_bits(), Release);
     }
 
-    fn spawn(&self, track: &Track, position_ms: u64, stream: Option<AudioStream>) -> Result<(Pipe, Deck)> {
-        let origin = Origin::new(
+    fn origin(&self, track: &Track, stream: Option<AudioStream>) -> Origin {
+        Origin::new(
             track.id.clone(),
             self.shared.resolver.clone(),
             self.app.clone(),
             self.client.clone(),
             self.shared.tuning.clone(),
             stream,
-        );
+            self.addresses.clone(),
+        )
+        .with_store(self.shared.downloads.as_ref())
+    }
+
+    fn spawn(&self, track: &Track, position_ms: u64, stream: Option<AudioStream>) -> Result<(Pipe, Deck)> {
+        let origin = self.origin(track, stream);
         Pipe::spawn(track.clone(), position_ms, self.format.rate, origin, self.io.clone())
             .map_err(|e| Error::Other(format!("нет потока декодера: {e}")))
     }
@@ -307,6 +332,24 @@ impl Core {
         self.emit(EngineEvent::Failed { track, error });
     }
 
+    /// Как только текущий зазвучал, узнать адрес следующего: тогда «вперёд» сработает сразу.
+    fn ask_next_address(&mut self) {
+        let sounds = self.current.as_ref().and_then(|c| c.pipe.as_ref()).is_some_and(|p| p.shared.produced.load(Acquire) > 0);
+        let Some(next) = self.next.as_ref().filter(|n| sounds && n.pipe.is_none() && self.asked.as_ref() != Some(&n.track.id)) else {
+            return;
+        };
+        self.asked = Some(next.track.id.clone());
+        let origin = self.origin(&next.track, None);
+        if origin.local().is_some() {
+            return;
+        }
+        self.io.spawn(async move {
+            if let Err(error) = origin.stream().await {
+                tracing::debug!(%error, "адрес следующего трека пока не получен");
+            }
+        });
+    }
+
     fn prefetch(&mut self) {
         let Some(current) = &self.current else { return };
         let Some(pipe) = &current.pipe else { return };
@@ -380,7 +423,19 @@ impl Core {
         self.take_advance();
         self.watch_current();
         self.prefetch();
+        self.ask_next_address();
         self.status();
+        self.hold_downloads();
+    }
+
+    /// Пока играющему треку не хватает звука, сеть нужна ему.
+    fn hold_downloads(&mut self) {
+        let Some(store) = &self.shared.downloads else { return };
+        let hungry = self.playing && self.sent.as_ref().is_none_or(|(s, _)| s.buffering) && self.current.is_some();
+        if hungry != self.holding {
+            self.holding = hungry;
+            store.hold(hungry);
+        }
     }
 
     /// Устройство сменилось: дорожки посчитаны под старую частоту, делаем заново.
@@ -397,6 +452,7 @@ impl Core {
 
     fn close(&mut self) -> Vec<JoinHandle<()>> {
         self.set_playing(false);
+        self.hold_downloads();
         if let Some(pipe) = self.next.take().and_then(|n| n.pipe) {
             pipe.shared.state.store(CANCELLED, Release);
             self.drop_pipe(Some(pipe));
@@ -531,7 +587,7 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
             .enable_all()
             .build()
             .map_err(|e| Error::Other(format!("не запустить сеть плеера: {e}")))?;
-        let client = http::client(&shared.tuning)?;
+        let client = shared.media_client()?;
         let controls = Arc::new(Controls::default());
         let (renderer, commands, trash) = Renderer::new(controls.clone());
         let home = Arc::new(Mutex::new(Some(renderer)));
@@ -551,6 +607,9 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
             playing: false,
             current: None,
             next: None,
+            addresses: Default::default(),
+            asked: None,
+            holding: false,
             finishing: vec![],
             sent: None,
             dirty: false,
@@ -572,11 +631,11 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
 
 impl StreamEngine {
     /// Движок с выводом на устройство по умолчанию.
-    pub fn new(resolver: Arc<dyn StreamResolver>) -> Self {
-        Self::with_output(resolver, Arc::new(CpalOutput), Tuning::default())
+    pub fn new(resolver: Arc<dyn StreamResolver>, downloads: Option<Arc<Store>>) -> Self {
+        Self::with_output(resolver, Arc::new(CpalOutput), Tuning::default(), downloads)
     }
 
-    pub(crate) fn with_output(resolver: Arc<dyn StreamResolver>, output: Arc<dyn Output>, tuning: Tuning) -> Self {
+    pub(crate) fn with_output(resolver: Arc<dyn StreamResolver>, output: Arc<dyn Output>, tuning: Tuning, downloads: Option<Arc<Store>>) -> Self {
         let shared = Shared {
             resolver,
             output,
@@ -584,8 +643,16 @@ impl StreamEngine {
             events: broadcast::channel(64).0,
             volume: AtomicU32::new(1.0f32.to_bits()),
             core: Mutex::new(None),
+            downloads,
+            client: OnceLock::new(),
         };
         Self { shared: Arc::new(shared), worker: tokio::sync::Mutex::new(None) }
+    }
+
+    /// HTTP-клиент, которым плеер качает звук. Отдайте его сервису: если проверить адрес этим же клиентом,
+    /// плееру достанется уже открытое соединение.
+    pub fn media_client(&self) -> Result<reqwest::Client> {
+        self.shared.media_client()
     }
 
     /// Сделать что-то с работающим движком и разбудить диспетчер.

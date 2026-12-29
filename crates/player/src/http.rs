@@ -1,12 +1,16 @@
 //! Чтение потока по HTTP диапазонами в короткий буфер. Адреса и заголовки в журнал не попадают.
 
 use bytes::Bytes;
-use kamerton_core::{AudioStream, Error, MediaId, StreamResolver};
+use kamerton_core::{
+    AudioStream, Error, MediaId, StreamResolver,
+    downloads::{Local, Store},
+};
 use reqwest::{StatusCode, header};
 use std::{
+    collections::HashMap,
     io,
     sync::{Arc, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     runtime::Handle,
@@ -52,6 +56,10 @@ pub(crate) fn client(tuning: &Tuning) -> Result<reqwest::Client, Error> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder =
         reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).read_timeout(tuning.read_timeout).pool_max_idle_per_host(2);
+    // Системная проверка сертификатов на Android требует инициализации из Java.
+    #[cfg(target_os = "android")]
+    let builder =
+        builder.tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|der| reqwest::Certificate::from_der(der).ok()));
     #[cfg(test)]
     let builder = builder.no_proxy();
     builder.build().map_err(|_| Error::Other("не удалось создать HTTP-клиент".into()))
@@ -70,7 +78,7 @@ impl Cancel {
     }
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
+pub(crate) struct AbortOnDrop<T>(pub JoinHandle<T>);
 
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
@@ -82,6 +90,32 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Без срока от сервиса адрес держим недолго.
+const FRESH: Duration = Duration::from_secs(5 * 60);
+const REMEMBER: usize = 64;
+
+/// Место под адрес трека. Пока его добывает один, остальные ждут, а не спрашивают ещё раз.
+type Slot = Arc<tokio::sync::Mutex<Option<(AudioStream, SystemTime)>>>;
+
+/// Недавние адреса: повтор, «назад» и заранее узнанный следующий трек начинаются без ожидания.
+#[derive(Clone, Default)]
+pub(crate) struct Addresses(Arc<Mutex<HashMap<MediaId, Slot>>>);
+
+impl Addresses {
+    fn slot(&self, id: &MediaId) -> Slot {
+        let mut slots = lock(&self.0);
+        if slots.len() >= REMEMBER && !slots.contains_key(id) {
+            // Занятые сейчас не трогаем.
+            let now = SystemTime::now();
+            slots.retain(|_, slot| slot.try_lock().map_or(true, |s| s.as_ref().is_some_and(|(_, until)| *until > now)));
+            if slots.len() >= REMEMBER {
+                slots.retain(|_, slot| Arc::strong_count(slot) > 1);
+            }
+        }
+        slots.entry(id.clone()).or_default().clone()
+    }
+}
+
 /// Откуда берётся трек: адрес от сервиса и то, что о нём уже известно.
 pub(crate) struct Origin {
     id: MediaId,
@@ -91,7 +125,10 @@ pub(crate) struct Origin {
     client: reqwest::Client,
     tuning: Arc<Tuning>,
     stream: Mutex<Option<AudioStream>>,
+    addresses: Addresses,
     len: Mutex<Option<u64>>,
+    /// Скачанный файл: пока он цел, сеть не нужна.
+    local: Mutex<Option<(Local, Arc<Store>)>>,
 }
 
 /// Почему поток перестал читаться.
@@ -116,8 +153,26 @@ impl Origin {
         client: reqwest::Client,
         tuning: Arc<Tuning>,
         known: Option<AudioStream>,
+        addresses: Addresses,
     ) -> Self {
-        Self { id, resolver, app, client, tuning, stream: Mutex::new(known), len: Mutex::new(None) }
+        Self { id, resolver, app, client, tuning, stream: Mutex::new(known), addresses, len: Mutex::new(None), local: Mutex::new(None) }
+    }
+
+    /// Играть с диска, если трек скачан.
+    pub fn with_store(self, store: Option<&Arc<Store>>) -> Self {
+        *lock(&self.local) = store.and_then(|s| Some((s.file(&self.id)?, s.clone())));
+        self
+    }
+
+    pub fn local(&self) -> Option<Local> {
+        lock(&self.local).as_ref().map(|(l, _)| l.clone())
+    }
+
+    /// Скачанный файл не читается: дальше играем из сети, а его скачаем заново.
+    pub fn drop_local(&self) {
+        if let Some((_, store)) = lock(&self.local).take() {
+            store.broken(&self.id);
+        }
     }
 
     pub fn known(&self) -> Option<AudioStream> {
@@ -128,14 +183,34 @@ impl Origin {
         *lock(&self.len)
     }
 
-    /// Забыть длину: после смены файла она другая.
-    pub fn reset_len(&self) {
-        *lock(&self.len) = None;
+    pub fn set_len(&self, len: Option<u64>) {
+        *lock(&self.len) = len;
     }
 
-    async fn stream(&self) -> Result<AudioStream, Error> {
+    /// Забыть длину: после смены файла она другая.
+    pub fn reset_len(&self) {
+        self.set_len(None);
+    }
+
+    /// Адрес больше не работает: забыть его везде.
+    async fn forget(&self) {
+        let old = lock(&self.stream).take();
+        let slot = self.addresses.slot(&self.id);
+        let mut saved = slot.lock().await;
+        if saved.as_ref().map(|(s, _)| s) == old.as_ref() {
+            *saved = None;
+        }
+    }
+
+    pub async fn stream(&self) -> Result<AudioStream, Error> {
         if let Some(stream) = self.known() {
             return Ok(stream);
+        }
+        let slot = self.addresses.slot(&self.id);
+        let mut saved = slot.lock().await;
+        if let Some((stream, _)) = saved.as_ref().filter(|(_, until)| *until > SystemTime::now()) {
+            *lock(&self.stream) = Some(stream.clone());
+            return Ok(stream.clone());
         }
         let mut retries = self.tuning.backoff.iter();
         loop {
@@ -150,6 +225,8 @@ impl Origin {
             match result {
                 Ok(stream) => {
                     *lock(&self.stream) = Some(stream.clone());
+                    let until = stream.expires.unwrap_or_else(|| SystemTime::now() + FRESH);
+                    *saved = Some((stream.clone(), until));
                     return Ok(stream);
                 }
                 Err(Error::Offline) => match retries.next() {
@@ -162,7 +239,7 @@ impl Origin {
     }
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Data(Bytes, OwnedSemaphorePermit),
     Eof,
     Fail(Fail),
@@ -175,7 +252,7 @@ fn content_range(value: Option<&header::HeaderValue>) -> Option<(u64, Option<u64
 }
 
 /// Качать файл с места `offset`, пока получатель берёт.
-async fn fetch(origin: Arc<Origin>, mut offset: u64, mut size: usize, tx: mpsc::UnboundedSender<Msg>, budget: Arc<Semaphore>) {
+pub(crate) async fn fetch(origin: Arc<Origin>, mut offset: u64, mut size: usize, tx: mpsc::UnboundedSender<Msg>, budget: Arc<Semaphore>) {
     let last = match download(&origin, &mut offset, &mut size, &tx, &budget).await {
         Ok(()) => Msg::Eof,
         Err(fail) => Msg::Fail(fail),
@@ -303,7 +380,7 @@ async fn download(
                     if !refreshed {
                         // Адрес протух: берём новый и продолжаем с того же места.
                         refreshed = true;
-                        *lock(&origin.stream) = None;
+                        origin.forget().await;
                         continue;
                     }
                     return Err(match status {

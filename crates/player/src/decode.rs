@@ -6,9 +6,10 @@ use crate::{
     render::{Deck, DeckShared},
     resample::{Resampler, to_stereo},
 };
-use kamerton_core::{Error, Track};
+use kamerton_core::{Error, Track, downloads::Local};
 use rtrb::Producer;
 use std::{
+    fs::File,
     io,
     sync::{Arc, Mutex, atomic::Ordering::*},
     thread::{self, JoinHandle},
@@ -27,6 +28,8 @@ use tokio::{runtime::Handle, sync::watch};
 /// Декодированный звук впереди и запас перед стартом, в миллисекундах.
 const RING_MS: usize = 2000;
 const PREBUFFER_MS: usize = 200;
+/// Столько битых пакетов подряд терпим в скачанном файле.
+const BAD_PACKETS: usize = 20;
 
 #[derive(Default)]
 pub(crate) struct Info {
@@ -61,6 +64,7 @@ impl Pipe {
             samples,
             rate,
             track_ms: track.duration_ms,
+            reached: Duration::ZERO,
         };
         let thread = thread::Builder::new().name("player-decode".into()).spawn(move || job.run(start_ms))?;
         let pipe = Pipe { track, start_ms, shared: deck.shared.clone(), info, origin, cancel, thread: Some(thread) };
@@ -87,6 +91,8 @@ struct Job {
     samples: Producer<f32>,
     rate: u32,
     track_ms: Option<u64>,
+    /// До какого места уже разобрали.
+    reached: Duration,
 }
 
 enum Stop {
@@ -105,7 +111,14 @@ impl Job {
         let mut at = Duration::from_millis(start_ms);
         let mut reopened = 0;
         let done = loop {
-            match self.decode(at) {
+            let local = self.origin.local();
+            match self.decode(at, local.as_ref()) {
+                Err(Stop::Cancelled) => break Err(Stop::Cancelled),
+                Err(_) if local.is_some() => {
+                    tracing::warn!("скачанный файл не читается, играем из сети");
+                    self.origin.drop_local();
+                    at = self.reached;
+                }
                 Err(Stop::Reopen(from)) if reopened < 2 => {
                     reopened += 1;
                     at = from;
@@ -141,21 +154,33 @@ impl Job {
     }
 
     /// Декодировать с момента `at` до конца.
-    fn decode(&mut self, at: Duration) -> Result<(), Stop> {
-        let mut remote = Remote::new(self.origin.clone(), self.io.clone(), self.cancel.clone());
-        let failed = remote.failed.clone();
-        remote.prime().map_err(|_| self.stop(&failed, at, unsupported()))?;
-
-        let remote = Source(remote);
+    fn decode(&mut self, at: Duration, local: Option<&Local>) -> Result<(), Stop> {
+        self.reached = at;
+        let mut failed = Arc::default();
+        let input = match local {
+            Some(local) => {
+                let file = File::open(&local.path).map_err(|_| self.stop(&failed, at, unsupported()))?;
+                Source::Disk(file, local.len)
+            }
+            None => {
+                let mut remote = Remote::new(self.origin.clone(), self.io.clone(), self.cancel.clone());
+                failed = remote.failed.clone();
+                remote.prime().map_err(|_| self.stop(&failed, at, unsupported()))?;
+                Source::Net(remote)
+            }
+        };
         let (source, base) = if at.is_zero() {
-            (Spliced::whole(remote), Duration::ZERO)
+            (Spliced::whole(input), Duration::ZERO)
         } else {
-            Spliced::from(remote, at).map_err(|_| self.stop(&failed, at, unsupported()))?
+            Spliced::from(input, at).map_err(|_| self.stop(&failed, at, unsupported()))?
         };
 
-        let stream = self.origin.known();
+        let (mime, known_ms) = match local {
+            Some(local) => (Some(local.mime.clone()), local.duration_ms),
+            None => self.origin.known().map_or((None, None), |s| (Some(s.mime), s.duration_ms)),
+        };
         let mut hint = Hint::new();
-        if let Some(mime) = stream.as_ref().and_then(|s| s.mime.split(';').next()) {
+        if let Some(mime) = mime.as_deref().and_then(|m| m.split(';').next()) {
             hint.mime_type(mime.trim());
         }
         let mss = MediaSourceStream::new(Box::new(source), Default::default());
@@ -177,7 +202,7 @@ impl Job {
             .and_then(|d| time_base.calc_time(symphonia::core::units::Timestamp::new(i64::try_from(d.get()).ok()?)))
             .map(|t| t.as_millis() as u64)
             .filter(|&ms| ms > 0);
-        let duration = stream.and_then(|s| s.duration_ms).or(from_file).or(self.track_ms);
+        let duration = known_ms.or(from_file).or(self.track_ms);
         self.info.lock().unwrap_or_else(|e| e.into_inner()).duration_ms = duration;
 
         let target = at.saturating_sub(base);
@@ -195,7 +220,7 @@ impl Job {
 
         let mut resampler: Option<(u32, Resampler)> = None;
         let (mut raw, mut stereo, mut out) = (vec![], vec![], vec![]);
-        let mut reached = at;
+        let mut bad = 0;
         loop {
             if self.cancel.is_set() {
                 return Err(Stop::Cancelled);
@@ -212,7 +237,7 @@ impl Job {
                     break;
                 }
                 _ => {
-                    return Err(self.stop(&failed, reached, Error::Unavailable("файл повреждён".into())));
+                    return Err(self.stop(&failed, self.reached, Error::Unavailable("файл повреждён".into())));
                 }
             };
             if packet.track_id != track_id {
@@ -220,10 +245,17 @@ impl Job {
             }
             let buffer = match decoder.decode(&packet) {
                 Ok(buffer) => buffer,
-                // Один битый пакет пропускаем.
-                Err(DecodeError::DecodeError(_) | DecodeError::IoError(_)) => continue,
+                // Один битый пакет пропускаем. Много подряд на диске — файл испорчен.
+                Err(DecodeError::DecodeError(_) | DecodeError::IoError(_)) => {
+                    bad += 1;
+                    if local.is_some() && bad > BAD_PACKETS {
+                        return Err(Stop::Failed(unsupported()));
+                    }
+                    continue;
+                }
                 Err(_) => return Err(Stop::Failed(unsupported())),
             };
+            bad = 0;
             let spec = buffer.spec();
             let (rate, channels) = (spec.rate(), spec.channels().count());
             buffer.copy_to_vec_interleaved(&mut raw);
@@ -239,7 +271,7 @@ impl Job {
             let early = ((at.as_secs_f64() - started).max(0.0) * f64::from(rate)).round() as usize;
             let from = early.max(to_frames(packet.trim_start.get())).min(frames);
             let to = frames.saturating_sub(to_frames(packet.trim_end.get())).max(from);
-            reached = reached.max(Duration::from_secs_f64((started + frames as f64 / f64::from(rate)).max(0.0)));
+            self.reached = self.reached.max(Duration::from_secs_f64((started + frames as f64 / f64::from(rate)).max(0.0)));
 
             stereo.clear();
             to_stereo(&raw[from * channels..to * channels], channels, &mut stereo);
@@ -285,26 +317,38 @@ impl Job {
     }
 }
 
-/// `Remote` как источник Symphonia.
-struct Source(Remote);
+/// Источник для Symphonia: сеть или скачанный файл.
+enum Source {
+    Net(Remote),
+    Disk(File, u64),
+}
 
 impl io::Read for Source {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        self.0.read(out)
+        match self {
+            Source::Net(remote) => remote.read(out),
+            Source::Disk(file, _) => file.read(out),
+        }
     }
 }
 
 impl io::Seek for Source {
     fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
-        self.0.seek(to)
+        match self {
+            Source::Net(remote) => remote.seek(to),
+            Source::Disk(file, _) => file.seek(to),
+        }
     }
 }
 
 impl MediaSource for Source {
     fn is_seekable(&self) -> bool {
-        self.0.len().is_some()
+        self.byte_len().is_some()
     }
     fn byte_len(&self) -> Option<u64> {
-        self.0.len()
+        match self {
+            Source::Net(remote) => remote.len(),
+            Source::Disk(_, len) => Some(*len),
+        }
     }
 }

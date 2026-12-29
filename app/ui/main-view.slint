@@ -2,12 +2,12 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon, Icons, Logo } from "icons.slint";
-import { Press, RoundButton, PillButton, Chip, Heading, Label, Input, Switch } from "widgets.slint";
+import { Press, RoundButton, PillButton, Chip, Heading, Label, Input, Switch, ScrollThumb, Cover } from "widgets.slint";
 import { RowView } from "rows.slint";
 import { SettingsView, DevicesView } from "settings.slint";
-import { Screen, PageStatus, ErrorKind, ErrorFix, RowKind } from "types.slint";
+import { Screen, PageStatus, ErrorKind, ErrorFix, RowKind, Turn } from "types.slint";
 import { Strings } from "strings.slint";
-import { Nav, Home, Page, Search, Library } from "state.slint";
+import { Nav, Home, Page, Search, Library, Downloads, Flight } from "state.slint";
 
 export component Brand inherits Rectangle {
     in property <length> logo: 28px;
@@ -145,16 +145,33 @@ component LibraryHeader inherits VerticalLayout {
         text: Strings.nav-library;
     }
     Rectangle { height: Nav.wide ? 14px : 12px; }
-    HorizontalLayout {
-        alignment: start;
-        spacing: Nav.wide ? 6px : 4px;
-        for name[i] in [Strings.library-tab-playlists, Strings.library-tab-albums, Strings.library-tab-artists, Strings.library-tab-tracks]: Chip {
-            text: name;
-            pad-left: Nav.wide ? 13px : 9px;
-            pad-right: Nav.wide ? 13px : 9px;
-            font-size: Nav.wide ? 14px : 13px;
-            active: Library.tab == i;
-            clicked => { Library.set-tab(i); }
+    // На телефоне пять разделов в ряд не помещаются, ряд прокручивается.
+    Flickable {
+        height: 44px;
+        content-width: max(self.width, tabs.preferred-width);
+        content-height: 44px;
+        // Последний раздел иначе открылся бы наполовину за краем.
+        content-x: Library.tab == 4 ? self.width - self.content-width : 0px;
+        tabs := HorizontalLayout {
+            height: 44px;
+            alignment: start;
+            spacing: Nav.wide ? 6px : 4px;
+            for name[i] in [Strings.library-tab-playlists, Strings.library-tab-albums, Strings.library-tab-artists, Strings.library-tab-tracks]: Chip {
+                text: name;
+                pad-left: Nav.wide ? 13px : 9px;
+                pad-right: Nav.wide ? 13px : 9px;
+                font-size: Nav.wide ? 14px : 13px;
+                active: Library.tab == i;
+                clicked => { Library.set-tab(i); }
+            }
+            if Downloads.tab: Chip {
+                text: Strings.library-tab-downloads;
+                pad-left: Nav.wide ? 13px : 9px;
+                pad-right: Nav.wide ? 13px : 9px;
+                font-size: Nav.wide ? 14px : 13px;
+                active: Library.tab == 4;
+                clicked => { Library.set-tab(4); }
+            }
         }
     }
     Rectangle { height: 12px; }
@@ -175,6 +192,15 @@ component BackHeader inherits Rectangle {
         background: Theme.panel;
         label: Strings.nav-back;
         clicked => { Nav.back(); }
+    }
+    if !Nav.wide && Page.can-download && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header: RoundButton {
+        x: root.width - (Page.can-radio ? 3 * self.width + 16px : 2 * self.width + 8px) - root.pad;
+        y: back.y;
+        icon: Icons.download;
+        background: Theme.panel;
+        icon-color: Page.kept ? Theme.accent : #ffffff;
+        label: Page.unfinished ? Strings.action-finish-download : Page.kept ? Strings.action-undownload : Strings.action-download;
+        clicked => { Page.download(); }
     }
     if !Nav.wide && Page.can-radio && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header: RoundButton {
         x: root.width - (Page.rows[0].index >= 0 ? (Page.rows[0].round ? 3 * self.width + 16px : 2 * self.width + 8px) : self.width) - root.pad;
@@ -247,7 +273,36 @@ component Skeleton inherits Rectangle {
     clip: true;
     accessible-role: progress-indicator;
     accessible-label: Strings.loading;
-    Rectangle {
+    // Страница плейлиста или исполнителя: обложка, название и строки.
+    if Nav.screen == Screen.collection: Rectangle {
+        private property <length> art: Nav.wide ? (root.width >= 596px ? 200px : 156px) : 132px;
+        private property <length> left: Nav.wide ? 8px : 16px;
+        Rectangle {
+            x: parent.left;
+            y: 0;
+            width: parent.art;
+            height: parent.art;
+            border-radius: 20px;
+            background: Theme.panel;
+        }
+        for part[i] in [0.8, 0.45]: Rectangle {
+            x: parent.left + parent.art + 20px;
+            y: parent.art * 0.42 + i * 36px;
+            width: (root.width - self.x - parent.left) * part;
+            height: 22px;
+            border-radius: 11px;
+            background: Theme.panel;
+        }
+        for i in 8: Rectangle {
+            x: parent.left;
+            y: parent.art + 30px + i * 64px;
+            width: root.width - 2 * self.x;
+            height: 52px;
+            border-radius: 14px;
+            background: Theme.panel;
+        }
+    }
+    if Nav.screen != Screen.collection: Rectangle {
         x: root.pad;
         y: 0;
         width: root.inner;
@@ -255,7 +310,7 @@ component Skeleton inherits Rectangle {
         border-radius: Nav.wide ? 20px : 18px;
         background: Theme.panel;
     }
-    Rectangle {
+    if Nav.screen != Screen.collection: Rectangle {
         x: root.pad;
         y: root.hero-h + 24px;
         width: 120px;
@@ -263,7 +318,7 @@ component Skeleton inherits Rectangle {
         border-radius: 11px;
         background: Theme.panel;
     }
-    for i in Nav.columns * 2: Rectangle {
+    for i in Nav.screen == Screen.collection ? 0 : Nav.columns * 2: Rectangle {
         x: root.pad + mod(i, Nav.columns) * (root.card + 12px);
         y: root.hero-h + 62px + floor(i / Nav.columns) * (root.card + 76px);
         width: root.card;
@@ -326,6 +381,17 @@ export component ErrorView inherits Rectangle {
                 background: #ffffff;
                 clicked => { Page.fix(Page.error-fix); }
             }
+            if Downloads.any: PillButton {
+                height: 56px;
+                font-size: 17px;
+                text: Strings.downloads-open;
+                icon: Icons.download;
+                background: Theme.raised;
+                clicked => {
+                    Nav.go(Screen.library);
+                    Library.set-tab(4);
+                }
+            }
             if Page.error-fix == ErrorFix.update || Page.error-fix == ErrorFix.login: PillButton {
                 height: 56px;
                 font-size: 17px;
@@ -337,10 +403,195 @@ export component ErrorView inherits Rectangle {
     }
 }
 
+component ChipArrow inherits Press {
+    in property <bool> right;
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: Theme.panel;
+    border-width: 1px;
+    border-color: #ffffff1f;
+    label: root.right ? Strings.player-next : Strings.player-previous;
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: root.right ? Icons.chevron-right : Icons.chevron-left;
+        size: 18px;
+        color: Theme.text;
+    }
+}
+
+// Горизонтальная лента чипов на главной: прокрутка колесом, перетаскиванием и стрелками.
+component ChipBar inherits Rectangle {
+    private property <length> max-scroll: max(0px, flick.content-width - flick.width);
+    private property <bool> overflows: self.max-scroll > 2px;
+    private property <bool> can-left: flick.content-x < -2px;
+    private property <bool> can-right: self.overflows && -flick.content-x < self.max-scroll - 2px;
+    private property <length> step: max(180px, flick.width * 0.65);
+
+    // Плавная прокрутка по стрелкам и колесу без вмешательства в ручной свайп.
+    private property <bool> animating;
+    private property <bool> anim-toggle;
+    private property <float> anim-start;
+    private property <float> anim-end: 1.0;
+    private property <length> anim-from;
+    private property <length> anim-to;
+    private property <float> anim-t: root.anim-toggle ? 1.0 : 0.0;
+    animate anim-t { duration: 260ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+    changed anim-t => {
+        if root.animating && abs(root.anim-end - root.anim-start) > 0.001 {
+            flick.content-x = root.anim-from + (root.anim-to - root.anim-from) * clamp((root.anim-t - root.anim-start) / (root.anim-end - root.anim-start), 0.0, 1.0);
+            if abs(root.anim-t - root.anim-end) < 0.001 {
+                root.animating = false;
+            }
+        }
+    }
+
+    function clamp-scroll() {
+        let min-x = min(0px, flick.width - flick.content-width);
+        if flick.content-x < min-x {
+            root.animating = false;
+            flick.content-x = min-x;
+        } else if flick.content-x > 0px {
+            root.animating = false;
+            flick.content-x = 0px;
+        }
+    }
+
+    function scroll-by(delta: length) {
+        let min-x = min(0px, flick.width - flick.content-width);
+        root.anim-from = flick.content-x;
+        root.anim-to = clamp((root.animating ? root.anim-to : flick.content-x) + delta, min-x, 0px);
+        if abs(root.anim-to - root.anim-from) > 1px {
+            let next-end = root.anim-toggle ? 0.0 : 1.0;
+            if abs(next-end - root.anim-t) > 0.01 {
+                root.anim-start = root.anim-t;
+                root.anim-end = next-end;
+                root.animating = true;
+                root.anim-toggle = !root.anim-toggle;
+            } else {
+                root.anim-start = root.anim-t;
+                root.animating = true;
+            }
+        }
+    }
+
+    changed max-scroll => { root.clamp-scroll(); }
+
+    height: Nav.wide ? 56px : 54px;
+    wheel := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 44px;
+        scroll-event(event) => {
+            if !root.overflows {
+                return reject;
+            }
+            if event.delta-x == 0px && event.delta-y != 0px {
+                if abs(event.delta-y) >= 40px {
+                    root.scroll-by(event.delta-y * 1.5);
+                } else {
+                    root.animating = false;
+                    flick.content-x = clamp(flick.content-x + event.delta-y, min(0px, flick.width - flick.content-width), 0px);
+                }
+                return accept;
+            }
+            reject
+        }
+        flick := Flickable {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 44px;
+            content-width: max(self.width, chip-row.preferred-width);
+            content-height: 44px;
+            interactive: true;
+            flicked => { root.animating = false; }
+            chip-row := HorizontalLayout {
+                height: 44px;
+                padding-left: Nav.wide ? 0px : 16px;
+                padding-right: Nav.wide ? 0px : 16px;
+                alignment: start;
+                spacing: 6px;
+                for chip in Home.chips: Chip {
+                    text: chip.title;
+                    active: chip.active;
+                    pad-left: Nav.wide ? 13px : 11px;
+                    pad-right: Nav.wide ? 13px : 11px;
+                    font-size: Nav.wide ? 14px : 13px;
+                    clicked => { Home.select-chip(chip.token); }
+                }
+            }
+        }
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: Nav.wide ? 72px : 28px;
+            height: parent.height;
+            background: Nav.wide
+                ? @linear-gradient(90deg, Theme.bg 0%, Theme.bg 45%, Theme.bg.with-alpha(0.0) 100%)
+                : @linear-gradient(90deg, Theme.bg 0%, Theme.bg.with-alpha(0.0) 100%);
+            opacity: root.can-left ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; }
+        }
+        Rectangle {
+            x: parent.width - self.width;
+            y: 0px;
+            width: Nav.wide ? 72px : 28px;
+            height: parent.height;
+            background: Nav.wide
+                ? @linear-gradient(90deg, Theme.bg.with-alpha(0.0) 0%, Theme.bg 55%, Theme.bg 100%)
+                : @linear-gradient(90deg, Theme.bg.with-alpha(0.0) 0%, Theme.bg 100%);
+            opacity: root.can-right ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; }
+        }
+        left-arrow := ChipArrow {
+            x: 0px;
+            y: (parent.height - self.height) / 2;
+            right: false;
+            enabled: Nav.wide && root.can-left;
+            visible: self.enabled || self.opacity > 0.01;
+            opacity: Nav.wide && root.can-left ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; }
+            clicked => { root.scroll-by(root.step); }
+        }
+        right-arrow := ChipArrow {
+            x: parent.width - self.width;
+            y: (parent.height - self.height) / 2;
+            right: true;
+            enabled: Nav.wide && root.can-right;
+            visible: self.enabled || self.opacity > 0.01;
+            opacity: Nav.wide && root.can-right ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; }
+            clicked => { root.scroll-by(-root.step); }
+        }
+    }
+}
+
 export component MainView inherits Rectangle {
     private property <bool> paged: Nav.screen == Screen.home || Nav.screen == Screen.search
         || Nav.screen == Screen.library || Nav.screen == Screen.collection || Nav.screen == Screen.queue;
+    // Вкладки приезжают сбоку, вложенные страницы всплывают снизу, при возврате опускаются сверху.
+    private property <bool> inner: Nav.turn == Turn.inner || Nav.turn == Turn.inner-left || Nav.turn == Turn.inner-right;
+    private property <length> shift-x: (1.0 - Nav.turn-t) * (Nav.turn == Turn.left || Nav.turn == Turn.inner-left ? -48px
+        : Nav.turn == Turn.right || Nav.turn == Turn.inner-right ? 48px : 0px);
+    private property <length> shift-y: (1.0 - Nav.turn-t) * (Nav.turn == Turn.forward ? 40px
+        : Nav.turn == Turn.back ? -24px
+        : Nav.turn == Turn.inner ? 20px : 0px);
+    private property <duration> clock: Nav.turn-clock;
+    changed clock => { Nav.tick-turn(); }
+    // Обложка долетела, а страница уже есть: дальше её рисует шапка.
+    private property <bool> landed: Flight.active && !Nav.turning && Page.status != PageStatus.loading;
+    changed landed => {
+        if root.landed { Flight.stop(); }
+    }
     VerticalLayout {
+        x: root.inner ? 0px : root.shift-x;
+        y: root.inner ? 0px : root.shift-y;
+        width: parent.width;
+        height: parent.height;
+        opacity: root.inner ? 1.0 : Nav.turn-fade;
         if Nav.screen == Screen.home && !Nav.wide && (Page.status == PageStatus.ready || Page.status == PageStatus.loading): HorizontalLayout {
             padding-left: 16px;
             Brand { }
@@ -368,31 +619,7 @@ export component MainView inherits Rectangle {
                 }
             }
         }
-        if Nav.screen == Screen.home && Home.chips.length > 0 && (Page.status == PageStatus.ready || Page.status == PageStatus.loading): Rectangle {
-            height: Nav.wide ? 56px : 54px;
-            Flickable {
-                x: Nav.wide ? 0px : 16px;
-                y: 0px;
-                width: parent.width - (Nav.wide ? 0px : 32px);
-                height: 44px;
-                content-width: chip-row.preferred-width;
-                content-height: 44px;
-                interactive: true;
-                chip-row := HorizontalLayout {
-                    height: 44px;
-                    alignment: start;
-                    spacing: 6px;
-                    for chip in Home.chips: Chip {
-                        text: chip.title;
-                        active: chip.active;
-                        pad-left: Nav.wide ? 13px : 11px;
-                        pad-right: Nav.wide ? 13px : 11px;
-                        font-size: Nav.wide ? 14px : 13px;
-                        clicked => { Home.select-chip(chip.token); }
-                    }
-                }
-            }
-        }
+        if Nav.screen == Screen.home && Home.chips.length > 0 && (Page.status == PageStatus.ready || Page.status == PageStatus.loading): ChipBar { }
         if Nav.screen == Screen.search: SearchHeader { }
         if Nav.screen == Screen.library: LibraryHeader { }
         if Nav.screen == Screen.queue: BackHeader {
@@ -400,62 +627,83 @@ export component MainView inherits Rectangle {
             action: Page.can-clear ? Strings.action-clear : "";
             act => { Page.queue-clear(); }
         }
-        if Nav.screen == Screen.queue && Page.can-radio: Rectangle {
-            height: Nav.wide ? 64px : 68px;
-            Press {
-                x: Nav.wide ? 8px : 16px;
-                y: 2px;
-                width: parent.width - (Nav.wide ? 16px : 32px);
-                height: parent.height - 10px;
-                border-radius: 16px;
-                background: Theme.panel;
-                label: Strings.queue-autoplay;
-                accessible-role: switch;
-                accessible-checkable: true;
-                accessible-checked: Page.autoplay;
-                clicked => { Page.toggle-autoplay(); }
-                HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 14px;
-                    spacing: 12px;
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 1;
-                        Text {
-                            text: Strings.queue-autoplay;
-                            color: Theme.text;
-                            font-size: 15px;
-                            font-weight: 700;
-                            overflow: elide;
-                            accessible-role: none;
-                        }
-                        Text {
-                            text: Strings.queue-autoplay-info;
-                            color: Theme.dim;
-                            font-size: 13px;
-                            overflow: elide;
-                            accessible-role: none;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        Switch { on: Page.autoplay; }
-                    }
-                }
-            }
-        }
         if Nav.screen == Screen.devices: BackHeader { title: Strings.nav-devices; }
         if Nav.screen == Screen.collection: BackHeader { }
 
         Rectangle {
             vertical-stretch: 1;
             clip: true;
-            if root.paged && Page.status == PageStatus.ready: PageList { }
+            if root.paged && Page.status == PageStatus.ready: page-hover := TouchArea {
+                private property <float> shown;
+                animate shown { duration: 240ms; easing: ease-out; }
+                init => { self.shown = 1.0; }
+                x: root.inner ? root.shift-x : 0px;
+                y: root.inner ? root.shift-y : 0px;
+                width: parent.width;
+                height: parent.height;
+                // Заготовку сменяет готовый список; во время перехода проявляется вся страница.
+                opacity: Nav.turning ? (root.inner ? Nav.turn-fade : 1.0) : self.shown;
+                page-list := PageList {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    y: 0;
+                    offset: page-list.content-y;
+                    content-length: page-list.content-height;
+                    draggable: Nav.wide;
+                    near: page-hover.has-hover;
+                    scroll-to(y) => { page-list.content-y = y; }
+                }
+            }
             if root.paged && Page.status == PageStatus.loading: Skeleton { }
             if root.paged && (Page.status == PageStatus.offline || Page.status == PageStatus.error
                 || Page.status == PageStatus.outdated): ErrorView { }
-            if Nav.screen == Screen.settings: SettingsView { }
-            if Nav.screen == Screen.devices: DevicesView { }
+            if Nav.screen == Screen.settings: settings-hover := TouchArea {
+                settings-view := SettingsView {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    y: 0;
+                    offset: settings-view.content-y;
+                    content-length: settings-view.content-height;
+                    draggable: Nav.wide;
+                    near: settings-hover.has-hover;
+                    scroll-to(y) => { settings-view.content-y = y; }
+                }
+            }
+            if Nav.screen == Screen.devices: devices-hover := TouchArea {
+                devices-view := DevicesView {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    y: 0;
+                    offset: devices-view.content-y;
+                    content-length: devices-view.content-height;
+                    draggable: Nav.wide;
+                    near: devices-hover.has-hover;
+                    scroll-to(y) => { devices-view.content-y = y; }
+                }
+            }
         }
+    }
+    if Flight.active: Cover {
+        private property <float> t: Nav.turn-t;
+        private property <length> target: Nav.wide ? (root.width >= 596px ? 200px : 156px) : 132px;
+        private property <length> from-x: Flight.x - root.absolute-position.x;
+        private property <length> from-y: Flight.y - root.absolute-position.y;
+        private property <bool> round: Flight.radius >= Flight.height / 2;
+        x: self.from-x + ((Nav.wide ? 8px : 16px) - self.from-x) * self.t;
+        y: self.from-y + (60px - self.from-y) * self.t;
+        width: Flight.width + (self.target - Flight.width) * self.t;
+        height: Flight.height + (self.target - Flight.height) * self.t;
+        radius: self.round ? self.height / 2 : Flight.radius + (20px - Flight.radius) * self.t;
+        art-size: self.target;
+        cover: Flight.cover;
     }
 }

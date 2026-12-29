@@ -1,7 +1,10 @@
 //! То, что интерфейс должен показать. Только данные, без Slint-объектов.
 
 use crate::i18n::Locale;
-use crate::ui::{ErrorFix, ErrorKind, LoginFieldKind, LyricsState, PageStatus, RowKind, Screen};
+use crate::video::Moving;
+use kamerton_core::MediaId;
+use std::sync::Arc;
+use crate::ui::{ErrorFix, ErrorKind, LoadState, LoginFieldKind, LyricsState, PageStatus, RowKind, Screen, Turn};
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackSpec {
@@ -15,12 +18,19 @@ pub struct TrackSpec {
     pub album: bool,
     pub album_name: String,
     pub added: String,
+    /// Глобальные прослушивания из сервиса (например, «56 млн»).
+    pub plays: String,
+    /// Личные прослушивания пользователя в Kamerton.
+    pub my_plays: i32,
     pub length: String,
     pub cover: i32,
     pub liked: bool,
     pub blocked: bool,
     /// Подобран рекомендациями (автопродолжение или радио).
     pub recommended: bool,
+    /// Есть ли трек на диске и сколько процентов уже скачано.
+    pub load: LoadState,
+    pub percent: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -81,9 +91,15 @@ pub struct PageModel {
     pub failure: Option<Failure>,
     pub can_clear: bool,
     pub can_radio: bool,
-    pub autoplay: bool,
     pub page_blocked: bool,
+    pub can_download: bool,
+    /// Открытый список хранится на диске целиком.
+    pub kept: bool,
+    /// Сохранён, но скачан не весь.
+    pub unfinished: bool,
     pub queue_len: i32,
+    /// На странице альбома колонка альбома лишняя.
+    pub hide_album: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -103,6 +119,7 @@ pub struct PlayerModel {
     pub recommended: bool,
     pub liked: bool,
     pub can_like: bool,
+    pub can_save: bool,
     pub shuffle: bool,
     pub repeat: i32,
     pub length: String,
@@ -110,6 +127,38 @@ pub struct PlayerModel {
     pub lyrics: Vec<String>,
     pub lyrics_state: LyricsState,
     pub lyrics_source: String,
+}
+
+/// Загрузки активного сервиса: настройки, сводка и открытый вопрос.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DownloadsModel {
+    pub available: bool,
+    pub tab: bool,
+    pub enabled: bool,
+    pub auto: bool,
+    pub count: i32,
+    pub limit: i32,
+    pub limits: Vec<String>,
+    pub paused: bool,
+    pub waiting: bool,
+    pub failed: bool,
+    pub any: bool,
+    /// Очередь стоит, причина в `note`.
+    pub stuck: bool,
+    pub moving: bool,
+    pub title: String,
+    pub size: String,
+    pub used: f32,
+    pub note: String,
+    pub folder: String,
+    pub can_folder: bool,
+    pub confirm_clear: bool,
+    pub prompt: bool,
+    pub prompt_title: String,
+    pub prompt_text: String,
+    pub prompt_action: String,
+    /// Есть ещё и «Удалить скачанное».
+    pub prompt_discard: bool,
 }
 
 /// Меняется само по ходу игры.
@@ -145,13 +194,25 @@ pub struct ChipSpec {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct LyricsProviderRowModel {
+    pub id: String,
+    pub name: String,
+    pub info: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SettingsModel {
     pub services: Vec<ServiceRowModel>,
     pub unconnected: Vec<ServiceRowModel>,
     pub accounts: Vec<ServiceRowModel>,
     pub tint: bool,
+    pub autoplay: bool,
     pub words: bool,
-    pub netease: bool,
+    pub has_clips: bool,
+    pub clips: bool,
+    pub motion: bool,
+    pub lyrics_providers: Vec<LyricsProviderRowModel>,
     pub has_lyrics: bool,
     pub language: i32,
     pub close_action: i32,
@@ -209,8 +270,16 @@ pub struct MenuModel {
     pub url: String,
     pub open_label: String,
     pub picking: bool,
+    /// Открыто кнопкой «Сохранить»: вместе с плейлистами показываем любимые.
+    pub saving: bool,
     pub loading: bool,
     pub playlists: Vec<CardSpec>,
+    pub can_download: bool,
+    pub load: LoadState,
+    /// Карточка хранится на диске целиком.
+    pub kept: bool,
+    /// Сохранён, но скачан не весь.
+    pub unfinished: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -219,6 +288,7 @@ pub struct SortMenuModel {
     pub collections: bool,
     pub has_album: bool,
     pub has_added: bool,
+    pub has_plays: bool,
     pub has_author: bool,
     pub active: i32,
     pub reversed: bool,
@@ -227,15 +297,43 @@ pub struct SortMenuModel {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct TrackColumnsModel {
+    pub show_artist: bool,
+    pub show_album: bool,
+    pub show_added: bool,
+    pub show_duration: bool,
+    pub show_plays: bool,
+    pub w_title: f32,
+    pub w_artist: f32,
+    pub w_album: f32,
+    pub w_added: f32,
+    pub w_duration: f32,
+    pub w_plays: f32,
+    pub menu_open: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToastModel {
+    pub open: bool,
     pub text: String,
     pub error: Option<ErrorKind>,
     pub fix: ErrorFix,
     pub can_undo: bool,
 }
 
+/// Что показывать на месте большой обложки.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilmModel {
+    pub seq: u64,
+    pub track: MediaId,
+    pub moving: Arc<Moving>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Model {
+    pub film: Option<FilmModel>,
     pub screen: Screen,
     pub section: Screen,
     /// Номер открытой карточки коллекции (для подсветки в боковой панели); -1 — нет.
@@ -253,6 +351,10 @@ pub struct Model {
     pub home_chips: Vec<ChipSpec>,
     /// Номер и место прокрутки.
     pub scroll: (i32, f32),
+    /// Номер перехода и откуда приходит страница.
+    pub turn: (u32, Turn),
+    /// Номер смены трека и был ли это шаг назад.
+    pub swap: (u32, bool),
     pub query: (u32, String),
     pub search_filter: i32,
     pub has_results: bool,
@@ -267,8 +369,10 @@ pub struct Model {
     pub login: LoginModel,
     pub menu: MenuModel,
     pub sort_menu: SortMenuModel,
+    pub track_columns: TrackColumnsModel,
     pub close_prompt: bool,
     pub toast: ToastModel,
+    pub downloads: DownloadsModel,
     pub locale: Option<Locale>,
     /// Обложка следующего трека: грузим заранее.
     pub next_cover: i32,

@@ -192,6 +192,49 @@ async fn rate_limit_is_respected() {
 }
 
 #[tokio::test]
+async fn long_rate_limit_survives_restart() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = calls.clone();
+    let mock = Mock::start(move |_, _| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        let mut r = reply(429, "{}");
+        r.headers.push(("Retry-After", "42589".into()));
+        r
+    })
+    .await;
+    let store = signed_in();
+    assert!(spotify(&mock, store.clone()).search("a").await.is_err());
+    // Новый запуск с тем же хранилищем не должен стучаться раньше срока.
+    let again = spotify(&mock, store.clone()).search("a").await;
+    assert!(matches!(again, Err(Error::RateLimited { retry_after_secs: Some(42500..=42589) })), "{again:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // Срок вышел: запросы снова идут.
+    store.set("spotify.blocked_until", "1").unwrap();
+    let _ = spotify(&mock, store).search("a").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn repeated_answers_do_not_spend_the_limit() {
+    let calls = Arc::new(AtomicU32::new(0));
+    let counter = calls.clone();
+    let mock = Mock::start(move |r, _| match r.path() {
+        "/v1/search" => {
+            counter.fetch_add(1, Ordering::SeqCst);
+            ok(json!({"tracks": {"items": [track("t1")]}}))
+        }
+        _ => reply(404, "{}"),
+    })
+    .await;
+    let service = spotify(&mock, signed_in());
+    let first = service.search("a").await.unwrap();
+    assert_eq!(service.search("a").await.unwrap(), first);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    service.search("b").await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn library_and_playlist_pages() {
     let mock = Mock::start(|r, base| match (r.path(), r.param("offset").as_deref()) {
         ("/v1/me/tracks", None) => ok(json!({"items": [{"added_at": "2026-03-12T10:20:30Z", "track": track("t1")}, {"track": null}],
@@ -367,18 +410,68 @@ async fn home_feed_builds_mix_new_releases_and_related() {
     let feed = service.home_feed(None, None).await.unwrap();
     assert_eq!(feed.chips.len(), 3);
     let mix = feed.shelves.iter().find(|s| s.title == "@shelf-mix").expect("должен быть микс");
-    assert!(mix.tracks.iter().any(|t| t.id.raw == "d1"), "в микс попали находки по соавтору");
-    let releases = feed.shelves.iter().find(|s| s.title == "@shelf-new-releases").expect("должны быть новинки");
+    assert!(mix.tracks.iter().any(|t| t.id.raw == "top1"));
+    // Верх главной обходится пятью запросами, остальное — когда долистали.
+    assert_eq!(mock.requests().len(), 5, "{:?}", mock.requests());
+    let tail = service.home_feed(None, feed.next.as_deref()).await.unwrap();
+    assert_eq!(tail.next, None);
+    let finds = tail.shelves.iter().find(|s| s.title == "@shelf-discovery").expect("должны быть находки");
+    assert!(finds.tracks.iter().any(|t| t.id.raw == "d1"), "находки по соавтору");
+    let releases = tail.shelves.iter().find(|s| s.title == "@shelf-new-releases").expect("должны быть новинки");
     assert_eq!(releases.items[0].id.raw, "alNew", "новинки отсортированы от свежих к старым");
 
     // Повторный вызов берёт новинки из кэша и не тратит лимит на /artists/{id}/albums.
-    let _ = service.home_feed(Some("period:medium"), None).await.unwrap();
+    let other = service.home_feed(Some("period:medium"), None).await.unwrap();
+    let _ = service.home_feed(Some("period:medium"), other.next.as_deref()).await.unwrap();
     assert_eq!(artist_albums_calls.load(Ordering::SeqCst), 1);
 
     // «Похожее» собирает треки, соавторов, альбомы и плейлисты.
     let related = service.related(&id(Kind::Track, "t1")).await.unwrap();
     assert!(related.iter().any(|s| s.title == "@shelf-similar-tracks" && s.tracks.iter().any(|t| t.id.raw == "d1")));
-    assert!(related.iter().any(|s| s.title == "@shelf-collaborators" && s.items[0].id.raw == "ar2"));
+    assert!(!related.iter().any(|s| s.title == "@shelf-collaborators"), "эта полка ждёт, пока до неё долистают");
+    let similar: Vec<_> = related.iter().flat_map(|s| s.tracks.clone()).collect();
+    let late = service.late(Some(&id(Kind::Artist, "ar1")), &similar).expect("есть с кем");
+    let late = service.late_shelves(&late).await.unwrap();
+    assert!(late[0].title == "@shelf-collaborators" && late[0].items[0].id.raw == "ar2");
     assert!(related.iter().any(|s| s.title == "@shelf-albums-singles"));
     assert!(related.iter().any(|s| s.title == "@shelf-related-playlists" && s.items[0].id.raw == "p9"));
+}
+
+#[tokio::test]
+async fn same_requests_go_once_and_a_failed_one_does_not_hide_the_rest() {
+    let mock = Mock::start(|r, _| match r.path() {
+        "/v1/albums/al1" => ok(json!({"id": "al1", "name": "Album", "artists": [], "tracks": {"items": [track("t1")]}})),
+        "/v1/artists/ar1" => reply(404, "{}"),
+        "/v1/artists/ar2" => ok(json!({"id": "ar2", "name": "Second"})),
+        "/v1/artists/ar3" => reply(503, "{}"),
+        "/v1/artists/ar4" => ok(json!({"id": "ar4", "name": "Fourth"})),
+        _ => reply(404, "{}"),
+    })
+    .await;
+    let service = spotify(&mock, signed_in());
+    let album = id(Kind::Album, "al1");
+    let (a, b, c) = tokio::join!(service.open(&album), service.open(&album), service.open(&album));
+    assert!(a.is_ok() && a == b && b == c);
+    assert_eq!(mock.requests().len(), 1);
+
+    // Раньше первая же неудача отбрасывала остальных исполнителей.
+    let before = service.failures();
+    let shelves = service.late_shelves("ar1,ar2,ar3,ar4").await.unwrap();
+    let names: Vec<_> = shelves[0].items.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(names, ["Second", "Fourth"]);
+    assert_eq!(service.failures(), before + 1, "считаем сбой 503, но не «нет такого»");
+}
+
+#[tokio::test]
+async fn limit_stops_requests_waiting_in_line() {
+    let mock = Mock::start(|_, _| {
+        let mut r = reply(429, "{}");
+        r.headers.push(("Retry-After", "7".into()));
+        r
+    })
+    .await;
+    let service = spotify(&mock, signed_in());
+    let _ = service.late_shelves("a1,a2,a3,a4,a5,a6").await;
+    assert!(mock.requests().len() <= 4, "{}", mock.requests().len());
+    assert_eq!(service.failures(), 6);
 }

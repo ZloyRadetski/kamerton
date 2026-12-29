@@ -10,6 +10,19 @@ pub fn albums(cat: &Catalog, n: u64) -> String {
     cat.count("count-albums", n)
 }
 
+/// Место на диске: «187 МБ», «1,2 ГБ».
+pub fn size(cat: &Catalog, bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let mb = bytes as f64 / MB;
+    if mb < 1000.0 {
+        return cat.fmt("size-mb", &[("n", &format!("{}", mb.ceil()))]);
+    }
+    let gb = format!("{:.1}", mb / 1024.0);
+    let gb = gb.strip_suffix(".0").unwrap_or(&gb);
+    let gb = if cat.locale() == Locale::Ru { gb.replace('.', ",") } else { gb.to_owned() };
+    cat.fmt("size-gb", &[("n", &gb)])
+}
+
 /// Время трека: «3:14», «1:02:05».
 pub fn clock(ms: u64) -> String {
     let s = ms / 1000;
@@ -67,6 +80,25 @@ mod tests {
         let en = Catalog::new(Locale::En);
         assert_eq!(tracks(&en, 1), "1 track");
         assert_eq!(tracks(&en, 2), "2 tracks");
+    }
+
+    #[test]
+    fn size_formats() {
+        let (ru, en) = (Catalog::new(Locale::Ru), Catalog::new(Locale::En));
+        assert_eq!(size(&ru, 0), "0 МБ");
+        assert_eq!(size(&ru, 187 * 1024 * 1024), "187 МБ");
+        assert_eq!(size(&ru, 5 * 1024 * 1024 * 1024), "5 ГБ");
+        assert_eq!(size(&ru, 1_288_490_189), "1,2 ГБ");
+        assert_eq!(size(&en, 1_288_490_189), "1.2 GB");
+    }
+
+    #[test]
+    fn rate_wait_formats() {
+        let ru = Catalog::new(Locale::Ru);
+        let wait = |secs| crate::bind::rate_wait(&ru, secs);
+        assert_eq!(wait("7"), "Сервис просит подождать 7 с.");
+        assert_eq!(wait("90"), "Сервис просит подождать примерно 2 мин.");
+        assert!(wait("42589").ends_with("примерно 12 ч."));
     }
 
     #[test]

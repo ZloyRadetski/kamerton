@@ -4,7 +4,7 @@ use crate::auth::Cookies;
 use kamerton_core::{Error, Result};
 use serde_json::{Map, Value, json};
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -133,7 +133,7 @@ pub(crate) struct Api {
     /// Тесты подменяют адрес на локальный.
     pub base: String,
     /// Анонимный номер посетителя: без него YouTube не продолжает списки и чаще считает нас ботом.
-    visitor: Mutex<Option<String>>,
+    visitor: Arc<Mutex<Option<String>>>,
 }
 
 fn client(base: &str) -> Result<reqwest::Client> {
@@ -144,7 +144,11 @@ fn client(base: &str) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30))
         .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(30))
+        // Удачное соединение бережём между треками: на новом YouTube может замолчать.
+        .pool_idle_timeout(Duration::from_secs(10 * 60))
+        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_timeout(Duration::from_secs(5))
+        .http2_keep_alive_while_idle(true)
         // Перенаправление от API — это всегда отказ, и куки по нему слать незачем.
         .redirect(reqwest::redirect::Policy::none());
     #[cfg(target_os = "android")]
@@ -160,7 +164,18 @@ fn client(base: &str) -> Result<reqwest::Client> {
 impl Api {
     pub fn new(base: &str) -> Result<Self> {
         let http = Mutex::new(client(base)?);
-        Ok(Self { http, base: base.to_owned(), visitor: Mutex::new(None) })
+        Ok(Self { http, base: base.to_owned(), visitor: Arc::default() })
+    }
+
+    /// Тот же посетитель, но своё новое соединение.
+    pub fn fork(&self) -> Result<Self> {
+        Ok(Self { http: Mutex::new(client(&self.base)?), base: self.base.clone(), visitor: self.visitor.clone() })
+    }
+
+    /// Дальше работать через соединение `other`.
+    pub fn adopt(&self, other: &Self) {
+        let http = other.http();
+        *self.http.lock().unwrap_or_else(|e| e.into_inner()) = http;
     }
 
     pub fn http(&self) -> reqwest::Client {

@@ -13,18 +13,20 @@ mod stream;
 mod tests;
 
 use async_trait::async_trait;
-use auth::{Change, Cookies, STEP_BROWSER, STEP_BROWSER_WAIT, STEP_COOKIE, STEP_OPEN, Session};
+use auth::{Change, Cookies, STEP_BROWSER, STEP_BROWSER_WAIT, STEP_COOKIE, STEP_OPEN, STEP_WINDOW, Session};
 use cipher::Cipher;
-use innertube::{ANDROID_MUSIC, Api, Credentials, ORIGIN, Profile, WEB};
+use innertube::{ANDROID_MUSIC, Api, Credentials, ORIGIN, Profile, WEB, WEB_SAFARI};
 use kamerton_core::{
-    AudioStream, AuthState, Capabilities, Collection, CollectionPage, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection,
+    AudioStream, AuthState, Capabilities, Clip, Collection, CollectionPage, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection,
     LoginInput, LoginProgress, LoginStep, Lyrics, MediaId, Page, Result, SearchResults, SecretStore, Service, ServiceInfo, Shelf,
     StreamResolver, Track,
+    gate::Gate,
 };
 use serde_json::{Map, Value, json};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 
@@ -32,17 +34,24 @@ const INFO: ServiceInfo = ServiceInfo {
     id: "ytmusic",
     name: "YouTube Music",
     login_hint: "Вход через окно браузера",
-    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true },
+    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: true, radio: true, related: true, download: true, clips: true },
 };
 
 // Фильтры поиска веб-плеера (значения как в ytmusicapi, MIT).
 const ONLY_SONGS: &str = "EgWKAQIIAWoMEA4QChADEAQQCRAF";
+const ONLY_VIDEOS: &str = "EgWKAQIQAWoMEA4QChADEAQQCRAF";
 const ONLY_ALBUMS: &str = "EgWKAQIYAWoMEA4QChADEAQQCRAF";
 
 /// «Мне понравилось» — обычный плейлист с постоянным именем.
 const LIKED: &str = "LM";
 /// Мелкие обновления cookie (`SIDCC`) сохраняем достаточно быстро, чтобы они не терялись при выходе.
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+
+/// Что спрашиваем и от чьего имени: клиент, номер входа, адрес и тело запроса.
+type Ask = (u16, Option<u64>, String, String);
+
+/// Пауза, если YouTube отказал из-за частоты, но не сказал, сколько ждать.
+const LIMIT_PAUSE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct State {
@@ -54,36 +63,85 @@ struct State {
 }
 
 pub struct YtMusic {
-    api: Api,
-    cipher: Cipher,
+    api: Arc<Api>,
+    /// Очередь запросов каталога. Звук идёт мимо неё: он не должен ждать страниц.
+    gate: Gate<Ask, Value>,
+    cipher: Arc<Cipher>,
+    /// Какой прямой клиент сработал в прошлый раз: с него и начинаем.
+    lead: AtomicUsize,
     secrets: Arc<dyn SecretStore>,
     state: Mutex<State>,
     /// Запись и стирание секретов по очереди, чтобы поздняя запись не пережила выход.
     store: Arc<tokio::sync::Mutex<()>>,
-    /// В тестах локальный браузер не запускаем.
+    /// В тестах локальный браузер не запускаем и заранее ничего не готовим.
     allow_browser: bool,
+    /// Своё окно входа, если его умеет показать сама программа.
+    window: Option<LoginWindow>,
+    /// HTTP-клиент плеера: им проверяем адрес звука.
+    media: OnceLock<reqwest::Client>,
 }
+
+/// Ключ для объединения одинаковых запросов. Запросы, которые что-то меняют, не объединяем.
+fn ask(profile: &Profile, owner: Option<u64>, endpoint: &str, body: &Value) -> Option<Ask> {
+    matches!(endpoint, "browse" | "next" | "search").then(|| (profile.number, owner, endpoint.to_owned(), body.to_string()))
+}
+
+/// Пока не отпущен, при отмене возвращает пометку «cookie не сохранены».
+struct Pending<'a>(Option<&'a Mutex<State>>);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.0 {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.unsaved = true;
+            state.saved = None;
+        }
+    }
+}
+
+/// Показать страницу входа и вернуть cookie; `None` — окно закрыли.
+pub type LoginWindow = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<Option<String>>> + Send>> + Send + Sync>;
 
 impl YtMusic {
     /// `cache` — папка для подготовленного скрипта плеера. Без неё он готовится заново при каждом запуске.
     pub fn new(secrets: Arc<dyn SecretStore>, cache: Option<PathBuf>) -> Result<Arc<Self>> {
-        Self::with_options(secrets, cache, ORIGIN, true)
+        Self::with_options(secrets, cache, ORIGIN, true, None)
+    }
+
+    /// То же, но вход идёт в окне самой программы, а не в браузере.
+    pub fn with_login_window(secrets: Arc<dyn SecretStore>, cache: Option<PathBuf>, window: LoginWindow) -> Result<Arc<Self>> {
+        Self::with_options(secrets, cache, ORIGIN, true, Some(window))
     }
 
     #[cfg(test)]
     fn with_base(secrets: Arc<dyn SecretStore>, cache: Option<PathBuf>, base: &str) -> Result<Arc<Self>> {
-        Self::with_options(secrets, cache, base, false)
+        Self::with_options(secrets, cache, base, false, None)
     }
 
-    fn with_options(secrets: Arc<dyn SecretStore>, cache: Option<PathBuf>, base: &str, allow_browser: bool) -> Result<Arc<Self>> {
+    fn with_options(
+        secrets: Arc<dyn SecretStore>,
+        cache: Option<PathBuf>,
+        base: &str,
+        allow_browser: bool,
+        window: Option<LoginWindow>,
+    ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            api: Api::new(base)?,
-            cipher: Cipher::new(cache),
+            api: Arc::new(Api::new(base)?),
+            gate: Gate::default(),
+            cipher: Arc::new(Cipher::new(cache)),
+            lead: AtomicUsize::new(0),
             secrets,
             state: Mutex::default(),
             store: Arc::default(),
             allow_browser,
+            window,
+            media: OnceLock::new(),
         }))
+    }
+
+    /// Проверять адреса звука тем же клиентом, которым плеер их скачивает: соединение достаётся ему открытым.
+    pub fn use_media_client(&self, client: reqwest::Client) {
+        let _ = self.media.set(client);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -109,15 +167,35 @@ impl YtMusic {
             });
             (state.generation, credentials)
         };
-        let reply = self.api.post(profile, endpoint, object(body), credentials.as_ref()).await?;
-        if credentials.is_some() {
-            self.keep_cookies(generation, &reply.set_cookies).await;
-        }
-        Ok(reply.json)
+        let owner = credentials.is_some().then_some(generation);
+        let ask = ask(profile, owner, endpoint, &body);
+        let send = async {
+            let reply = self.api.post(profile, endpoint, object(body), credentials.as_ref()).await?;
+            if credentials.is_some() {
+                self.keep_cookies(generation, &reply.set_cookies).await;
+            }
+            Ok(reply.json)
+        };
+        self.queued(endpoint, ask, send).await
     }
 
     async fn anonymous(&self, profile: &Profile, endpoint: &str, body: Value) -> Result<Value> {
-        Ok(self.api.post(profile, endpoint, object(body), None).await?.json)
+        let ask = ask(profile, None, endpoint, &body);
+        self.queued(endpoint, ask, async { Ok(self.api.post(profile, endpoint, object(body), None).await?.json) }).await
+    }
+
+    async fn queued(&self, endpoint: &str, ask: Option<Ask>, send: impl Future<Output = Result<Value>>) -> Result<Value> {
+        if endpoint == "player" {
+            return send.await;
+        }
+        let send = async {
+            let result = send.await;
+            if let Err(Error::RateLimited { retry_after_secs }) = &result {
+                self.gate.pause(retry_after_secs.map_or(LIMIT_PAUSE, Duration::from_secs));
+            }
+            result
+        };
+        self.gate.run(ask, send).await
     }
 
     /// YouTube подновляет cookie в ответах; без этого вход протухает раньше.
@@ -141,7 +219,10 @@ impl YtMusic {
             state.session.clone()
         };
         let Some(session) = session else { return };
+        // Запрос могут бросить, пока мы ждём очереди на запись: тогда пусть сохранит следующий.
+        let mut pending = Pending(Some(&self.state));
         let guard = self.store.clone().lock_owned().await;
+        pending.0 = None;
         if self.state().generation != generation {
             return;
         }
@@ -199,6 +280,48 @@ impl YtMusic {
 
     async fn browse_library(&self, section: LibrarySection, next: Option<&str>) -> Result<LibraryPage> {
         self.signed_in()?;
+        if section == LibrarySection::Tracks {
+            let (body, web_body, try_ll) = match next {
+                Some(next) => {
+                    let (ytm, web) = split_list_tokens(next)?;
+                    (json!({ "continuation": ytm }), web.map(|t| json!({ "continuation": t })), false)
+                }
+                None => (json!({ "browseId": "VLLM" }), Some(json!({ "browseId": "VLLM" })), true),
+            };
+            let (ytm_res, web_res) = if self.api.base == ORIGIN {
+                match web_body {
+                    Some(wbody) => {
+                        let (a, b) = tokio::join!(self.web("browse", body), self.personal(&WEB_SAFARI, "browse", wbody));
+                        (a, Some(b))
+                    }
+                    None => (self.web("browse", body).await, None),
+                }
+            } else {
+                (self.web("browse", body).await, None)
+            };
+            let mut page = parse::library_tracks(&ytm_res?)?;
+            if let Some(res) = web_res {
+                let mut web_next = None;
+                let mut got = false;
+                if let Ok(wjson) = res {
+                    let (plays, wnext) = parse::web_playlist_plays(&wjson);
+                    if !plays.is_empty() {
+                        apply_web_plays(&mut page.items, &plays);
+                        web_next = wnext;
+                        got = true;
+                    }
+                }
+                if !got && try_ll && page.items.iter().any(|t| t.plays.is_none())
+                    && let Ok(wjson) = self.personal(&WEB_SAFARI, "browse", json!({ "browseId": "VLLL" })).await
+                {
+                    let (plays, wnext) = parse::web_playlist_plays(&wjson);
+                    apply_web_plays(&mut page.items, &plays);
+                    web_next = wnext;
+                }
+                page.next = join_list_tokens(page.next, web_next);
+            }
+            return Ok(LibraryPage::Tracks(page));
+        }
         let body = match next {
             Some(next) => json!({ "continuation": list_token(next)? }),
             None => json!({ "browseId": match section {
@@ -245,6 +368,31 @@ fn list_token(next: &str) -> Result<&str> {
     next.strip_prefix(parse::NEXT_LIST).ok_or_else(|| Error::InvalidInput("неизвестное продолжение списка".into()))
 }
 
+fn split_list_tokens(next: &str) -> Result<(&str, Option<&str>)> {
+    let raw = list_token(next)?;
+    Ok(match raw.split_once('\n') {
+        Some((ytm, web)) => (ytm, Some(web)),
+        None => (raw, None),
+    })
+}
+
+fn join_list_tokens(ytm: Option<String>, web: Option<String>) -> Option<String> {
+    match (ytm, web) {
+        (Some(t), Some(w)) if t.starts_with(parse::NEXT_LIST) => Some(format!("{t}\n{w}")),
+        (t, _) => t,
+    }
+}
+
+fn apply_web_plays(tracks: &mut [Track], plays: &std::collections::HashMap<String, String>) {
+    for track in tracks {
+        if track.plays.is_none()
+            && let Some(count) = plays.get(&track.id.raw)
+        {
+            track.plays = Some(count.clone());
+        }
+    }
+}
+
 /// Артисты, затем альбомы, затем всё остальное, без повторов.
 fn arrange(albums: Vec<Collection>, mixed: Vec<Collection>) -> Vec<Collection> {
     let (artists, rest): (Vec<_>, Vec<_>) = mixed.into_iter().partition(|c| c.id.kind == Kind::Artist);
@@ -256,6 +404,10 @@ fn arrange(albums: Vec<Collection>, mixed: Vec<Collection>) -> Vec<Collection> {
 impl Service for YtMusic {
     fn info(&self) -> &ServiceInfo {
         &INFO
+    }
+
+    fn failures(&self) -> u64 {
+        self.gate.failures()
     }
 
     fn auth(&self) -> AuthState {
@@ -274,10 +426,28 @@ impl Service for YtMusic {
             *state = State { generation: state.generation + 1, session, saved: None, unsaved: false };
         }
         drop(guard);
-        Ok(self.auth())
+        let auth = self.auth();
+        // Номер посетителя нужен до первого трека. Берём его заранее, чтобы трек не ждал; в тестах не ходим.
+        if self.api.base == ORIGIN {
+            let api = self.api.clone();
+            tokio::spawn(async move {
+                if let Err(error) = stream::ensure_visitor(&api).await {
+                    tracing::debug!(%error, "номер посетителя YouTube пока не получен");
+                }
+            });
+        }
+        // Бесплатному тарифу скрипт плеера почти никогда не нужен.
+        if self.allow_browser && matches!(auth, AuthState::SignedIn { premium, .. } if premium != Some(false)) {
+            let (api, cipher) = (self.api.clone(), self.cipher.clone());
+            tokio::spawn(async move { cipher.warm_up(&api).await });
+        }
+        Ok(auth)
     }
 
     async fn login_start(&self) -> Result<LoginStep> {
+        if self.window.is_some() {
+            return Ok(auth::step_window());
+        }
         if self.allow_browser
             && let Some(browser) = browser::detect()
         {
@@ -288,6 +458,11 @@ impl Service for YtMusic {
 
     async fn login_submit(&self, step: &str, input: LoginInput) -> Result<LoginProgress> {
         match (step, input) {
+            (STEP_WINDOW, LoginInput::Continue) => {
+                let window = self.window.as_ref().ok_or(Error::Unsupported)?;
+                let cookies = window().await?.ok_or_else(|| Error::InvalidInput("Вход не завершён: окно закрылось раньше.".into()))?;
+                self.sign_in(&cookies).await.map(LoginProgress::Done)
+            }
             (STEP_BROWSER, LoginInput::Continue) => {
                 if let Some(browser) = browser::detect() {
                     Ok(LoginProgress::Next(Box::new(auth::step_browser_wait(browser.name))))
@@ -393,6 +568,32 @@ impl Service for YtMusic {
             }
             _ => id.raw.clone(),
         };
+        if id.kind == Kind::Playlist && self.api.base == ORIGIN {
+            let (ytm_res, web_res) = tokio::join!(
+                self.web("browse", json!({ "browseId": &browse })),
+                self.personal(&WEB_SAFARI, "browse", json!({ "browseId": &browse })),
+            );
+            let mut page = parse::collection_page(id, &ytm_res?)?;
+            let mut web_next = None;
+            let mut got = false;
+            if let Ok(wjson) = web_res {
+                let (plays, wnext) = parse::web_playlist_plays(&wjson);
+                if !plays.is_empty() {
+                    apply_web_plays(&mut page.tracks, &plays);
+                    web_next = wnext;
+                    got = true;
+                }
+            }
+            if !got && id.raw == LIKED && page.tracks.iter().any(|t| t.plays.is_none())
+                && let Ok(wjson) = self.personal(&WEB_SAFARI, "browse", json!({ "browseId": "VLLL" })).await
+            {
+                let (plays, wnext) = parse::web_playlist_plays(&wjson);
+                apply_web_plays(&mut page.tracks, &plays);
+                web_next = wnext;
+            }
+            page.next = join_list_tokens(page.next, web_next);
+            return Ok(page);
+        }
         let json = self.web("browse", json!({ "browseId": browse })).await?;
         parse::collection_page(id, &json)
     }
@@ -405,7 +606,23 @@ impl Service for YtMusic {
             let items = all.tracks.into_iter().filter(|t| !shown.contains(&t.id.raw.as_str())).collect();
             return Ok(Page { items, next: all.next });
         }
-        let json = self.web("browse", json!({ "continuation": list_token(next)? })).await?;
+        let (ytm_tok, web_tok) = split_list_tokens(next)?;
+        if id.kind == Kind::Playlist && self.api.base == ORIGIN
+            && let Some(wtok) = web_tok
+        {
+            let (ytm_res, web_res) = tokio::join!(
+                self.web("browse", json!({ "continuation": ytm_tok })),
+                self.personal(&WEB_SAFARI, "browse", json!({ "continuation": wtok })),
+            );
+            let mut page = parse::more_tracks(&ytm_res?)?;
+            if let Ok(wjson) = web_res {
+                let (plays, wnext) = parse::web_playlist_plays(&wjson);
+                apply_web_plays(&mut page.items, &plays);
+                page.next = join_list_tokens(page.next, wnext);
+            }
+            return Ok(page);
+        }
+        let json = self.web("browse", json!({ "continuation": ytm_tok })).await?;
         parse::more_tracks(&json)
     }
 
@@ -465,6 +682,29 @@ impl Service for YtMusic {
             return Ok(Some(lyrics));
         }
         Ok(parse::plain_lyrics(&self.anonymous(&WEB, "browse", body).await?))
+    }
+
+    async fn clip(&self, track: &Track, size: u32) -> Result<Option<Clip>> {
+        own(&track.id, &[Kind::Track])?;
+        // Готовую пару «песня — клип» YouTube показывает только вошедшим.
+        let raw = &track.id.raw;
+        let next = self.web("next", json!({ "videoId": raw, "playlistId": format!("RDAMVM{raw}") })).await?;
+        let Some(panel) = parse::panel(&next, raw) else { return Ok(None) };
+        let (video, segments) = if panel.moving {
+            (raw.clone(), Vec::new())
+        } else if let Some(pair) = panel.pair {
+            pair
+        } else {
+            let Some(artist) = track.artists.first() else { return Ok(None) };
+            let query = format!("{} {}", artist.name, track.title);
+            let found = parse::clips(&self.anonymous(&WEB, "search", json!({ "query": query, "params": ONLY_VIDEOS })).await?);
+            let length = track.duration_ms.or(panel.length_ms);
+            match found.into_iter().find(|clip| parse::same_recording(track, length, clip)) {
+                Some(clip) => (clip.id.raw, Vec::new()),
+                None => return Ok(None),
+            }
+        };
+        stream::picture(self, &video, size).await.map(|clip| Some(Clip { segments, ..clip }))
     }
 
     async fn radio(&self, seed: &MediaId) -> Result<Vec<Track>> {

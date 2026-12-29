@@ -118,6 +118,9 @@ pub struct Track {
     /// Когда трек добавлен в плейлист или любимые (Unix-время в секундах).
     #[serde(default)]
     pub added_at: Option<i64>,
+    /// Количество прослушиваний в сервисе, если он его отдаёт (например, «56 млн»).
+    #[serde(default)]
+    pub plays: Option<String>,
     pub artwork: Artwork,
     /// Ссылка на оригинал в сервисе.
     pub url: Option<String>,
@@ -140,7 +143,7 @@ pub struct Collection {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Shelf {
     pub title: String,
     pub items: Vec<Collection>,
@@ -162,14 +165,14 @@ impl Shelf {
 }
 
 /// Фильтр на главной (настроение, обзор, период).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeChip {
     pub title: String,
     pub token: String,
 }
 
 /// Главная с рекомендациями: фильтры, полки и токен следующей порции.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HomeFeed {
     pub chips: Vec<HomeChip>,
     pub shelves: Vec<Shelf>,
@@ -177,7 +180,7 @@ pub struct HomeFeed {
 }
 
 /// Страница альбома, плейлиста или исполнителя.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectionPage {
     pub info: Collection,
     pub tracks: Vec<Track>,
@@ -198,14 +201,14 @@ pub struct SearchResults {
     pub collections: Vec<Collection>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     /// `None`, если у текста нет времени.
     pub at_ms: Option<u64>,
     pub text: String,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lyrics {
     pub lines: Vec<LyricLine>,
     /// Откуда текст, показываем рядом с ним.

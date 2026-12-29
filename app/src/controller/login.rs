@@ -145,6 +145,7 @@ impl Controller {
                     return;
                 };
                 self.auth.insert(id, state.into());
+                self.pages.forget_service(id);
                 if self.active.as_deref() == Some(id) {
                     // Повторный вход в тот же сервис: всё перечитываем.
                     self.reset_data();
@@ -189,8 +190,12 @@ impl Controller {
             return;
         };
         self.auth.insert(id, Auth::Out);
+        self.pages.forget_service(id);
+        crate::covers::forget_saved();
+        crate::motion::forget_saved();
         self.prefs.last.remove(id);
         self.prefs.recents.remove(id);
+        self.forget_downloads(id);
         self.save();
         self.session.send(Command::Forget(id.to_owned()));
         if self.signed_in().is_empty() {

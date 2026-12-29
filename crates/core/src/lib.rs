@@ -3,7 +3,9 @@
 
 pub mod arrange;
 pub mod blocklist;
+pub mod downloads;
 pub mod error;
+pub mod gate;
 pub mod model;
 pub mod queue;
 pub mod secrets;

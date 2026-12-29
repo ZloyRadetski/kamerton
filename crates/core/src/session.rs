@@ -1,6 +1,6 @@
 //! Сессия: один активный сервис, его очередь и горячая смена.
 
-use crate::{Engine, EngineEvent, Error, MediaId, Queue, QueueItem, Repeat, Result, Service, Track};
+use crate::{Engine, EngineEvent, Error, MediaId, Queue, QueueItem, Repeat, Result, Service, Track, downloads::Store};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -40,6 +40,8 @@ pub enum Command {
     Toggle,
     Next,
     Previous,
+    /// Прошлый трек, даже если текущий играет давно.
+    PreviousTrack,
     Seek(u64),
     SetVolume(f32),
     SetShuffle(bool),
@@ -126,6 +128,8 @@ impl Default for Saved {
 pub struct Backend {
     pub service: Arc<dyn Service>,
     pub engine: Arc<dyn Engine>,
+    /// Скачанные треки, если сервис это умеет.
+    pub downloads: Option<Arc<Store>>,
 }
 
 #[derive(Clone)]
@@ -147,6 +151,9 @@ impl SessionHandle {
     }
     pub fn service(&self, id: &str) -> Option<Arc<dyn Service>> {
         self.services().find(|s| s.info().id == id).cloned()
+    }
+    pub fn downloads(&self, id: &str) -> Option<&Arc<Store>> {
+        self.backends.iter().find(|b| b.service.info().id == id)?.downloads.as_ref()
     }
     /// Сохранить состояние, остановить звук и дождаться этого.
     pub async fn shutdown(&self) {
@@ -463,10 +470,11 @@ impl Session {
                 let play = self.state.playing;
                 if self.slot().queue.advance(false).is_some() { self.load_or_show(play).await } else { Ok(()) }
             }
-            Command::Previous => {
+            Command::Previous | Command::PreviousTrack => {
                 self.failures = 0;
                 let play = self.state.playing;
-                if self.state.position_now() > RESTART_AFTER_MS || self.slot().queue.back().is_none() {
+                let restart = matches!(command, Command::Previous) && self.state.position_now() > RESTART_AFTER_MS;
+                if restart || self.slot().queue.back().is_none() {
                     return self.seek(0).await;
                 }
                 self.load_or_show(play).await

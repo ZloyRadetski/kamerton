@@ -1,5 +1,6 @@
 use crate::{Collection, CollectionPage, Error, HomeFeed, Lyrics, MediaId, Page, Result, SearchResults, Shelf, Track};
 use async_trait::async_trait;
+use std::time::SystemTime;
 use tokio::sync::broadcast;
 
 /// Что сервис умеет. Интерфейс прячет то, чего нет, и не проверяет имя сервиса.
@@ -11,6 +12,10 @@ pub struct Capabilities {
     pub lyrics: bool,
     pub radio: bool,
     pub related: bool,
+    /// Треки можно держать на диске и слушать без сети.
+    pub download: bool,
+    /// У треков бывают клипы: `Service::clip`.
+    pub clips: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +133,12 @@ pub trait Service: Send + Sync {
     /// Выйти и удалить все данные аккаунта.
     async fn logout(&self) -> Result<()>;
 
+    /// Сколько запросов к каталогу не удалось из-за сети или лимита. Страницу из нескольких запросов
+    /// сервис отдаёт и без части полок; по росту числа видно, что она неполная.
+    fn failures(&self) -> u64 {
+        0
+    }
+
     async fn home(&self) -> Result<Vec<Shelf>>;
     /// Главная с фильтрами рекомендаций и догрузкой полок вниз.
     async fn home_feed(&self, _chip: Option<&str>, _next: Option<&str>) -> Result<HomeFeed> {
@@ -160,12 +171,25 @@ pub trait Service: Send + Sync {
     async fn lyrics(&self, _track: &Track) -> Result<Option<Lyrics>> {
         Ok(None)
     }
+    /// Картинка клипа без звука: звук остаётся за движком. `None` — клипа нет или он не совпадает с записью.
+    /// `size` — желаемая меньшая сторона в точках.
+    async fn clip(&self, _track: &Track, _size: u32) -> Result<Option<Clip>> {
+        Ok(None)
+    }
     /// Подобрать похожие треки (радио по треку, исполнителю или списку).
     async fn radio(&self, _seed: &MediaId) -> Result<Vec<Track>> {
         Err(Error::Unsupported)
     }
     /// Похожие треки, альбомы, плейлисты и исполнители для выбранного трека.
     async fn related(&self, _track: &MediaId) -> Result<Vec<Shelf>> {
+        Err(Error::Unsupported)
+    }
+    /// Полки в конце страницы, которые стоят отдельных запросов и нужны, только если до них долистали.
+    /// Здесь лишь метка для `late_shelves`, в сеть ходить нельзя. `owner` — исполнитель самой страницы.
+    fn late(&self, _owner: Option<&MediaId>, _tracks: &[Track]) -> Option<String> {
+        None
+    }
+    async fn late_shelves(&self, _late: &str) -> Result<Vec<Shelf>> {
         Err(Error::Unsupported)
     }
 }
@@ -217,6 +241,8 @@ pub struct AudioStream {
     pub mime: String,
     pub content_length: Option<u64>,
     pub duration_ms: Option<u64>,
+    /// До какого времени адрес можно брать повторно. `None` — неизвестно.
+    pub expires: Option<SystemTime>,
 }
 
 /// Адрес может содержать личные метки, в журнал он не попадает.
@@ -226,9 +252,64 @@ impl std::fmt::Debug for AudioStream {
     }
 }
 
+/// Картинка клипа, которую показывают под звук трека.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Clip {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    /// Какие куски клипа каким местам трека соответствуют. Пусто — клип идёт секунда в секунду.
+    pub segments: Vec<Segment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Segment {
+    pub track_ms: u64,
+    pub clip_ms: u64,
+    pub length_ms: u64,
+}
+
+impl Clip {
+    /// Какое место клипа показывать на этой секунде трека. `None` — здесь клип с записью расходится.
+    pub fn at(&self, track_ms: u64) -> Option<u64> {
+        if self.segments.is_empty() {
+            return Some(track_ms);
+        }
+        let s = self.segments.iter().find(|s| (s.track_ms..s.track_ms.saturating_add(s.length_ms)).contains(&track_ms))?;
+        Some(s.clip_ms + (track_ms - s.track_ms))
+    }
+}
+
+/// Адрес, как и у звука, в журнал не попадает.
+impl std::fmt::Debug for Clip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Clip({}x{}, {} к/с)", self.width, self.height, self.fps)
+    }
+}
+
 /// Даёт нашему плееру адрес звука. Нужен сервисам, которые отдают поток.
 #[async_trait]
 pub trait StreamResolver: Send + Sync {
     /// Адреса живут недолго: плеер зовёт это перед игрой и ещё раз, если адрес перестал работать.
     async fn resolve(&self, track: &MediaId) -> Result<AudioStream>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_follows_the_map_of_the_track() {
+        let mut clip = Clip { url: String::new(), headers: Vec::new(), width: 640, height: 360, fps: 25, segments: Vec::new() };
+        assert_eq!(clip.at(5_000), Some(5_000), "без карты время общее");
+        // У клипа длинное вступление, а в середине вставка, которой в песне нет.
+        clip.segments = vec![
+            Segment { track_ms: 0, clip_ms: 12_000, length_ms: 60_000 },
+            Segment { track_ms: 61_000, clip_ms: 90_000, length_ms: 30_000 },
+        ];
+        assert_eq!((clip.at(0), clip.at(59_999)), (Some(12_000), Some(71_999)));
+        assert_eq!((clip.at(60_000), clip.at(61_500), clip.at(91_000)), (None, Some(90_500), None));
+    }
 }

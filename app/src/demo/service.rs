@@ -16,14 +16,15 @@ pub struct DemoService {
     info: ServiceInfo,
     mode: Mode,
     long: bool,
+    shelves: bool,
     account: Mutex<bool>,
     liked: Mutex<HashSet<MediaId>>,
 }
 
 impl DemoService {
-    pub fn new(info: ServiceInfo, mode: Mode, signed_in: bool, long: bool) -> Arc<Self> {
+    pub fn new(info: ServiceInfo, mode: Mode, signed_in: bool, long: bool, shelves: bool) -> Arc<Self> {
         let liked = [0, 2, 3].map(|i| content::track(info.id, i).id).into();
-        Arc::new(Self { info, mode, long, account: Mutex::new(signed_in), liked: Mutex::new(liked) })
+        Arc::new(Self { info, mode, long, shelves, account: Mutex::new(signed_in), liked: Mutex::new(liked) })
     }
 
     fn signed_in(&self) -> AuthState {
@@ -202,7 +203,8 @@ impl Service for DemoService {
                 HomeChip { title: "Энергия".into(), token: "p:energy".into() },
             ]
         };
-        Ok(HomeFeed { chips, shelves: content::home(self.info.id), next: None })
+        let shelves = if self.shelves { content::track_shelves(self.info.id) } else { content::home(self.info.id) };
+        Ok(HomeFeed { chips, shelves, next: None })
     }
 
     async fn search(&self, query: &str) -> Result<SearchResults> {

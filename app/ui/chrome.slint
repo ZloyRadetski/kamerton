@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
-import { Press, RoundButton, Cover, Heading } from "widgets.slint";
+import { Press, RoundButton, Cover, Heading, ScrollThumb } from "widgets.slint";
 import { Screen, PlaylistItem } from "types.slint";
 import { Strings } from "strings.slint";
 import { MiniPlayer } from "player.slint";
@@ -13,7 +13,22 @@ component SidebarRow inherits Rectangle {
     private property <bool> current: root.item.key == Player.source;
     private property <bool> starting: root.item.key == Player.starting;
     private property <bool> hot: row.hovered || row.has-focus || play-btn.hovered || play-btn.has-focus;
-    height: 50px;
+    // Закреплённая строка раскрывается, откреплённая складывается.
+    private property <float> grown: 1.0;
+    animate grown { duration: root.item.leaving ? 200ms : 300ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <bool> leaving: root.item.leaving;
+    changed leaving => { self.grown = self.leaving ? 0.0 : 1.0; }
+    private property <bool> fresh;
+    private property <float> arrived;
+    animate arrived { duration: 300ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> open: self.fresh ? min(self.arrived, self.grown) : self.grown;
+    init => {
+        self.fresh = self.item.fresh && Nav.is-stirred();
+        self.arrived = 1.0;
+    }
+    height: 50px * self.open;
+    opacity: self.open;
+    clip: self.open < 1.0;
     row := Press {
         x: 0;
         y: 0;
@@ -21,11 +36,13 @@ component SidebarRow inherits Rectangle {
         height: 48px;
         border-radius: 12px;
         background: root.opened ? Theme.raised : (root.hot ? #ffffff12 : transparent);
+        animate background { duration: 160ms; easing: ease-out; }
         flat: true;
+        has-context: true;
         label: root.item.title;
-        clicked => { Page.open-card(root.item.key); }
+        clicked => { art-cover.open(root.item.key); }
         context(x, y) => { Page.card-menu(root.item.key, x, y); }
-        Cover {
+        art-cover := Cover {
             x: 14px;
             y: 8px;
             width: 32px;
@@ -61,7 +78,9 @@ component SidebarRow inherits Rectangle {
         background: self.hovered ? Theme.accent : #000000a8;
         animate background { duration: 120ms; }
         flat: true;
+        has-context: true;
         enabled: root.hot || root.current || root.starting;
+        visible: self.enabled || self.opacity > 0.01;
         opacity: root.hot || root.current || root.starting ? 1.0 : 0.0;
         animate opacity { duration: 120ms; }
         ring: self.hovered ? #000000 : #ffffff;
@@ -89,19 +108,20 @@ component NavItem inherits Press {
     label: root.title;
     height: 44px;
     border-radius: 12px;
-    background: active ? Theme.raised : transparent;
     clicked => { Nav.go(root.target); }
     Icon {
         x: 14px;
         y: 12px;
         commands: root.icon;
         color: root.active ? Theme.accent : Theme.dim;
+        animate color { duration: 200ms; easing: ease-out; }
     }
     Text {
         x: 48px;
         width: parent.width - self.x - 8px;
         text: root.title;
         color: root.active ? Theme.text : Theme.dim;
+        animate color { duration: 200ms; easing: ease-out; }
         font-size: 16px;
         font-weight: 600;
         vertical-alignment: center;
@@ -110,7 +130,59 @@ component NavItem inherits Press {
     }
 }
 
+// Подзаголовок списка в боковой панели: появляется вместе с первой строкой.
+component SideHeading inherits Rectangle {
+    in property <bool> shown;
+    in property <string> text;
+    in property <length> gap: 22px;
+    private property <float> open: self.shown ? 1.0 : 0.0;
+    private property <length> space: self.gap;
+    height: self.open * (self.space + 28px);
+    opacity: self.open;
+    animate open, space { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    clip: true;
+    Heading {
+        x: 14px;
+        y: root.space;
+        height: 22px;
+        text: root.text;
+        visible: root.height > 0px;
+    }
+}
+
 export component NavRail inherits Rectangle {
+    // Подсветка раздела переезжает от пункта к пункту; к настройкам внизу она не едет, а проявляется там.
+    private property <bool> on-top: Nav.section == Screen.home || Nav.section == Screen.search || Nav.section == Screen.library;
+    private property <int> slot;
+    private property <Screen> section: Nav.section;
+    function place() {
+        if root.on-top {
+            root.slot = root.section == Screen.home ? 0 : root.section == Screen.search ? 1 : 2;
+        }
+    }
+    init => { root.place(); }
+    changed section => { root.place(); }
+    Rectangle {
+        x: 14px;
+        y: home-item.y + root.slot * (home-item.height + 2px);
+        width: home-item.width;
+        height: home-item.height;
+        border-radius: 12px;
+        background: Theme.raised;
+        opacity: root.on-top ? 1.0 : 0.0;
+        animate y { duration: 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        animate opacity { duration: 180ms; easing: ease-out; }
+    }
+    Rectangle {
+        x: 14px;
+        y: settings-item.y;
+        width: settings-item.width;
+        height: settings-item.height;
+        border-radius: 12px;
+        background: Theme.raised;
+        opacity: Nav.section == Screen.settings ? 1.0 : 0.0;
+        animate opacity { duration: 180ms; easing: ease-out; }
+    }
     Rectangle {
         x: parent.width - 1px;
         width: 1px;
@@ -131,38 +203,43 @@ export component NavRail inherits Rectangle {
             font-size: 18px;
         }
         Rectangle { height: 20px; }
-        NavItem { title: Strings.nav-home; icon: Icons.home; target: Screen.home; }
+        home-item := NavItem { title: Strings.nav-home; icon: Icons.home; target: Screen.home; }
         NavItem { title: Strings.nav-search; icon: Icons.search; target: Screen.search; }
         if Nav.has-library: NavItem { title: Strings.nav-library; icon: Icons.library; target: Screen.library; }
         Rectangle {
             vertical-stretch: 1;
             min-height: 0;
             clip: true;
-            Flickable {
-                width: parent.width;
-                height: parent.height;
-                content-height: side-list.preferred-height;
-                side-list := VerticalLayout {
+            side-hover := TouchArea {
+                side-view := Flickable {
                     width: parent.width;
-                    alignment: start;
-                    if Sidebar.pins.length > 0: VerticalLayout {
-                        padding-top: 22px;
-                        padding-bottom: 6px;
-                        padding-left: 14px;
-                        Heading { text: Strings.nav-pinned; }
+                    height: parent.height;
+                    content-height: side-list.preferred-height;
+                    side-list := VerticalLayout {
+                        width: parent.width;
+                        alignment: start;
+                        SideHeading { shown: Sidebar.pins.length > 0; text: Strings.nav-pinned; }
+                        for pin in Sidebar.pins: SidebarRow { item: pin; }
+                        SideHeading {
+                            shown: Sidebar.playlists.length > 0;
+                            text: Strings.nav-playlists;
+                            gap: Sidebar.pins.length > 0 ? 14px : 22px;
+                        }
+                        for playlist in Sidebar.playlists: SidebarRow { item: playlist; }
                     }
-                    for pin in Sidebar.pins: SidebarRow { item: pin; }
-                    if Sidebar.playlists.length > 0: VerticalLayout {
-                        padding-top: Sidebar.pins.length > 0 ? 14px : 22px;
-                        padding-bottom: 6px;
-                        padding-left: 14px;
-                        Heading { text: Strings.nav-playlists; }
-                    }
-                    for playlist in Sidebar.playlists: SidebarRow { item: playlist; }
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    y: 0;
+                    offset: side-view.content-y;
+                    content-length: side-view.content-height;
+                    draggable: Nav.wide;
+                    near: side-hover.has-hover;
+                    scroll-to(y) => { side-view.content-y = y; }
                 }
             }
         }
-        NavItem { title: Strings.nav-settings; icon: Icons.settings; target: Screen.settings; }
+        settings-item := NavItem { title: Strings.nav-settings; icon: Icons.settings; target: Screen.settings; }
     }
 }
 
@@ -171,8 +248,10 @@ component Tab inherits RoundButton {
     private property <bool> active: Nav.section == root.target;
     size: 48px;
     icon-size: 22px;
-    background: active ? Theme.light : Theme.raised;
+    // Свой круг рисует панель: он переезжает между кнопками.
+    background: transparent;
     icon-color: active ? #000000 : #ffffff;
+    animate icon-color { duration: 200ms; easing: ease-out; }
     ring: active ? #000000 : #ffffff;
     clicked => { Nav.go(root.target); }
 }
@@ -180,6 +259,9 @@ component Tab inherits RoundButton {
 // Низ телефона: мини-плеер и четыре кнопки.
 export component BottomBar inherits Rectangle {
     in property <bool> hide-cover;
+    callback pull-open(length);
+    callback drop-open(length, float);
+    callback cancel-open();
     background: Theme.panel;
     border-top-left-radius: 28px;
     border-top-right-radius: 28px;
@@ -189,16 +271,54 @@ export component BottomBar inherits Rectangle {
         padding-left: 16px;
         padding-right: 16px;
         spacing: 10px;
-        if Player.has-track: MiniPlayer { hide-cover: root.hide-cover; }
-        HorizontalLayout {
-            padding-left: 14px;
-            padding-right: 14px;
+        if Player.has-track: MiniPlayer {
+            hide-cover: root.hide-cover;
+            can-expand: true;
+            pull-open(pull) => { root.pull-open(pull); }
+            drop-open(pull, speed) => { root.drop-open(pull, speed); }
+            cancel-open => { root.cancel-open(); }
+        }
+        Rectangle {
+            private property <int> count: Nav.has-library ? 4 : 3;
+            private property <length> step: (self.width - 28px - 48px) / (self.count - 1);
+            // На странице плейлиста ни один раздел не горит: круг гаснет там, где стоял.
+            private property <int> active: Nav.section == Screen.home ? 0
+                : Nav.section == Screen.search ? 1
+                : Nav.section == Screen.library ? 2
+                : Nav.section == Screen.settings ? self.count - 1
+                : -1;
+            private property <int> place;
+            function follow() {
+                if self.active >= 0 { self.place = self.active; }
+            }
+            init => { self.follow(); }
+            changed active => { self.follow(); }
             height: 48px;
-            alignment: space-between;
-            Tab { icon: Icons.home; target: Screen.home; label: Strings.nav-home; }
-            Tab { icon: Icons.search; target: Screen.search; label: Strings.nav-search; }
-            if Nav.has-library: Tab { icon: Icons.library; target: Screen.library; label: Strings.nav-library; }
-            Tab { icon: Icons.settings; target: Screen.settings; label: Strings.nav-settings; }
+            for i in self.count: Rectangle {
+                x: 14px + i * parent.step;
+                y: 0;
+                width: 48px;
+                height: 48px;
+                border-radius: 24px;
+                background: Theme.raised;
+            }
+            // Кнопки стоят по ширине окна, поэтому едет номер места, а не сама координата.
+            Rectangle {
+                private property <float> slot: parent.place;
+                opacity: parent.active >= 0 ? 1.0 : 0.0;
+                animate opacity { duration: 180ms; easing: ease-out; }
+                animate slot { duration: 340ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+                x: 14px + self.slot * parent.step;
+                y: 0;
+                width: 48px;
+                height: 48px;
+                border-radius: 24px;
+                background: Theme.light;
+            }
+            Tab { x: 14px; y: 0; icon: Icons.home; target: Screen.home; label: Strings.nav-home; }
+            Tab { x: 14px + parent.step; y: 0; icon: Icons.search; target: Screen.search; label: Strings.nav-search; }
+            if Nav.has-library: Tab { x: 14px + 2 * parent.step; y: 0; icon: Icons.library; target: Screen.library; label: Strings.nav-library; }
+            Tab { x: 14px + (parent.count - 1) * parent.step; y: 0; icon: Icons.settings; target: Screen.settings; label: Strings.nav-settings; }
         }
     }
 }

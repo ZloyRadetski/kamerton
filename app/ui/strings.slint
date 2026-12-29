@@ -36,8 +36,12 @@ export global Strings {
     in property <string> list-sort-album;
     in property <string> list-sort-added;
     in property <string> list-sort-duration;
+    in property <string> list-sort-plays;
     in property <string> list-sort-recent;
     in property <string> list-sort-author;
+    in property <string> list-col-artist;
+    in property <string> list-columns;
+    in property <string> list-columns-reset;
     in property <string> list-loading-more;
 
     // Actions & Menus
@@ -71,6 +75,7 @@ export global Strings {
     in property <string> player-expand-lyrics;
     in property <string> player-collapse;
     in property <string> player-expand;
+    in property <string> player-save;
     in property <string> player-add-liked;
     in property <string> player-remove-liked;
     in property <string> player-seek;
@@ -95,8 +100,11 @@ export global Strings {
     in property <string> settings-tint-info;
     in property <string> settings-words-title;
     in property <string> settings-words-info;
-    in property <string> settings-netease-title;
-    in property <string> settings-netease-info;
+    in property <string> settings-clips-title;
+    in property <string> settings-clips-info;
+    in property <string> settings-motion-title;
+    in property <string> settings-motion-info;
+    in property <string> settings-lyrics-providers;
     in property <string> settings-language-title;
     in property <string> settings-language-auto;
     in property <string> settings-language-ru;
@@ -180,6 +188,37 @@ export global Strings {
     pure callback fmt-login-step(int, string, int, int) -> string;
     pure callback fmt-pasted(int, int) -> string;
     pure callback fmt-rate-wait(int, string) -> string;
+
+    // Downloads
+    in property <string> library-tab-downloads;
+    in property <string> action-download;
+    in property <string> action-undownload;
+    in property <string> action-finish-download;
+    in property <string> downloads-discard;
+    in property <string> action-cancel-download;
+    in property <string> action-retry-download;
+    in property <string> action-cancel;
+    in property <string> downloads-open;
+    in property <string> downloads-pause;
+    in property <string> downloads-resume;
+    in property <string> downloads-retry;
+    in property <string> downloads-clear;
+    in property <string> downloads-clear-confirm;
+    in property <string> downloads-state-queued;
+    in property <string> downloads-state-done;
+    in property <string> downloads-state-failed;
+    in property <string> settings-downloads;
+    in property <string> settings-downloads-title;
+    in property <string> settings-downloads-info;
+    in property <string> settings-downloads-auto-title;
+    in property <string> settings-downloads-auto-info;
+    in property <string> settings-downloads-count;
+    in property <string> settings-downloads-limit;
+    in property <string> settings-downloads-folder;
+    in property <string> settings-downloads-folder-default;
+    in property <string> settings-downloads-choose;
+    in property <string> settings-downloads-reset;
+    in property <string> settings-downloads-used;
 
     public pure function listen-card(title: string) -> string {
         root.fmt-listen-card(root.generation, title)

@@ -14,9 +14,11 @@ pub const PAIRED: &str = "spotify.paired";
 pub const EXPIRED: &str = "spotify.soloist_expired";
 /// Сессия Soloist не восстановилась: вход должен снова предложить подключение.
 pub const REPAIR: &str = "spotify.soloist_repair";
+/// До какой секунды Unix Spotify просил не приходить.
+pub const BLOCKED: &str = "spotify.blocked_until";
 
 /// Всё, что удаляет выход.
-pub const ALL: [&str; 8] = [CLIENT_ID, TOKENS, ACCOUNT, SOLOIST_PATH, SOLOIST_KEY, PAIRED, EXPIRED, REPAIR];
+pub const ALL: [&str; 9] = [CLIENT_ID, TOKENS, ACCOUNT, SOLOIST_PATH, SOLOIST_KEY, PAIRED, EXPIRED, REPAIR, BLOCKED];
 
 #[derive(Clone)]
 pub struct Store(Arc<dyn SecretStore>);

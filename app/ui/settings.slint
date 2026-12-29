@@ -3,7 +3,7 @@ import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
 import { Press, RoundButton, PillButton, Slider, Switch, Heading, Label } from "widgets.slint";
 import { Strings } from "strings.slint";
-import { Nav, Settings, Devices, Player } from "state.slint";
+import { Nav, Settings, Devices, Player, Downloads } from "state.slint";
 
 component Card inherits Rectangle {
     background: Theme.panel;
@@ -61,6 +61,69 @@ component Option inherits Press {
         VerticalLayout {
             alignment: center;
             Switch { on: root.on; }
+        }
+    }
+}
+
+component LyricsProviderItem inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> info;
+    in property <bool> on;
+    in property <bool> can-up;
+    in property <bool> can-down;
+    callback toggle();
+    callback move(int);
+    padding-left: 6px;
+    padding-right: 8px;
+    spacing: 2px;
+    height: max(60px, prov-layout.preferred-height);
+    Press {
+        horizontal-stretch: 1;
+        height: root.height;
+        border-radius: 14px;
+        label: root.title;
+        accessible-role: switch;
+        accessible-checkable: true;
+        accessible-checked: root.on;
+        clicked => { root.toggle(); }
+        prov-layout := HorizontalLayout {
+            padding-left: 8px;
+            padding-right: 10px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            Line {
+                title: root.title;
+                info: root.info;
+            }
+            VerticalLayout {
+                alignment: center;
+                Switch { on: root.on; }
+            }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        RoundButton {
+            size: 32px;
+            icon-size: 18px;
+            icon: Icons.chevron-up;
+            icon-color: root.can-up ? Theme.dim : Theme.faded.with-alpha(0.35);
+            enabled: root.can-up;
+            label: Strings.action-move-up;
+            clicked => { root.move(-1); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        RoundButton {
+            size: 32px;
+            icon-size: 18px;
+            icon: Icons.chevron-down;
+            icon-color: root.can-down ? Theme.dim : Theme.faded.with-alpha(0.35);
+            enabled: root.can-down;
+            label: Strings.action-move-down;
+            clicked => { root.move(1); }
         }
     }
 }
@@ -123,6 +186,51 @@ component SegmentedChoice inherits VerticalLayout {
                     accessible-role: none;
                 }
             }
+        }
+    }
+}
+
+component SmallButton inherits PillButton {
+    height: 44px;
+    font-size: 14px;
+    pad-left: 18px;
+    pad-right: 18px;
+    border-width: 2px;
+    border-color: Theme.faded;
+}
+
+// Строка настроек с кнопкой справа.
+component Action inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> info;
+    in property <string> button;
+    in property <string> extra;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback extra-clicked();
+    padding: 10px;
+    padding-left: 14px;
+    padding-right: 14px;
+    spacing: 8px;
+    min-height: 66px;
+    Line {
+        title: root.title;
+        info: root.info;
+    }
+    if root.extra != "": VerticalLayout {
+        alignment: center;
+        SmallButton {
+            text: root.extra;
+            enabled: root.enabled;
+            clicked => { root.extra-clicked(); }
+        }
+    }
+    VerticalLayout {
+        alignment: center;
+        SmallButton {
+            text: root.button;
+            enabled: root.enabled;
+            clicked => { root.clicked(); }
         }
     }
 }
@@ -222,17 +330,53 @@ export component SettingsView inherits ScrollView {
                         on: Settings.tint;
                         clicked => { Settings.toggle-tint(); }
                     }
+                    Option {
+                        title: Strings.queue-autoplay;
+                        info: Strings.queue-autoplay-info;
+                        on: Settings.autoplay;
+                        clicked => { Settings.toggle-autoplay(); }
+                    }
+                    if Settings.has-clips: Option {
+                        title: Strings.settings-clips-title;
+                        info: Strings.settings-clips-info;
+                        on: Settings.clips;
+                        clicked => { Settings.toggle-clips(); }
+                    }
+                    if Settings.has-clips: Option {
+                        title: Strings.settings-motion-title;
+                        info: Strings.settings-motion-info;
+                        on: Settings.motion;
+                        clicked => { Settings.toggle-motion(); }
+                    }
                     if Settings.has-lyrics: Option {
                         title: Strings.settings-words-title;
                         info: Strings.settings-words-info;
                         on: Settings.words;
                         clicked => { Settings.toggle-words(); }
                     }
-                    if Settings.has-lyrics && Settings.words: Option {
-                        title: Strings.settings-netease-title;
-                        info: Strings.settings-netease-info;
-                        on: Settings.netease;
-                        clicked => { Settings.toggle-netease(); }
+                    if Settings.has-lyrics && Settings.words && Settings.lyrics-providers.length > 0: VerticalLayout {
+                        padding-top: 4px;
+                        padding-bottom: 4px;
+                        spacing: 2px;
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            padding-top: 6px;
+                            padding-bottom: 4px;
+                            Label {
+                                text: Strings.settings-lyrics-providers;
+                                font-size: 13px;
+                            }
+                        }
+                        for provider[i] in Settings.lyrics-providers: LyricsProviderItem {
+                            title: provider.name;
+                            info: provider.info;
+                            on: provider.enabled;
+                            can-up: i > 0;
+                            can-down: i + 1 < Settings.lyrics-providers.length;
+                            toggle => { Settings.toggle-lyrics-provider(provider.id); }
+                            move(delta) => { Settings.move-lyrics-provider(provider.id, delta); }
+                        }
                     }
                     SegmentedChoice {
                         title: Strings.settings-language-title;
@@ -253,6 +397,52 @@ export component SettingsView inherits ScrollView {
                         ];
                         selected: Settings.close-action;
                         pick(v) => { Settings.set-close-action(v); }
+                    }
+                }
+                if Downloads.available: VerticalLayout {
+                    padding-top: 20px;
+                    spacing: 10px;
+                    Heading { text: Strings.settings-downloads; }
+                    Card {
+                        Option {
+                            title: Strings.settings-downloads-title;
+                            info: Strings.settings-downloads-info;
+                            on: Downloads.enabled;
+                            clicked => { Downloads.toggle(); }
+                        }
+                        if Downloads.enabled: Option {
+                            title: Strings.settings-downloads-auto-title;
+                            info: Strings.settings-downloads-auto-info;
+                            on: Downloads.auto;
+                            clicked => { Downloads.toggle-auto(); }
+                        }
+                        if Downloads.enabled && Downloads.auto: SegmentedChoice {
+                            title: Strings.settings-downloads-count;
+                            options: ["25", "50", "100"];
+                            selected: Downloads.count;
+                            pick(v) => { Downloads.set-count(v); }
+                        }
+                        if Downloads.enabled: SegmentedChoice {
+                            title: Strings.settings-downloads-limit;
+                            options: Downloads.limits;
+                            selected: Downloads.limit;
+                            pick(v) => { Downloads.set-limit(v); }
+                        }
+                        if Downloads.enabled && Downloads.can-folder: Action {
+                            title: Strings.settings-downloads-folder;
+                            info: Downloads.folder != "" ? Downloads.folder : Strings.settings-downloads-folder-default;
+                            button: Strings.settings-downloads-choose;
+                            extra: Downloads.folder != "" ? Strings.settings-downloads-reset : "";
+                            enabled: !Downloads.moving;
+                            clicked => { Downloads.choose-folder(); }
+                            extra-clicked => { Downloads.reset-folder(); }
+                        }
+                        if Downloads.any: Action {
+                            title: Strings.settings-downloads-used;
+                            info: Downloads.size;
+                            button: Downloads.confirm-clear ? Strings.downloads-clear-confirm : Strings.downloads-clear;
+                            clicked => { Downloads.clear(); }
+                        }
                     }
                 }
                 Rectangle { height: 20px; }

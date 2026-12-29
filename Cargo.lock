@@ -2317,8 +2317,6 @@ dependencies = [
 [[package]]
 name = "i-slint-core"
 version = "1.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8764dedbc051cd5813c320dfe91e0c5be99169f171e1385c6fc183ae7e1b90ba"
 dependencies = [
  "accesskit",
  "bitflags 2.13.3",
@@ -2889,7 +2887,10 @@ name = "kamerton"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "i-slint-backend-testing",
+ "i-slint-core",
  "image",
+ "jni 0.22.5",
  "kamerton-core",
  "kamerton-player",
  "kamerton-spotify",
@@ -2904,6 +2905,7 @@ dependencies = [
  "slint-build",
  "tokio",
  "tracing",
+ "webpki-root-certs",
  "zbus",
 ]
 
@@ -2934,6 +2936,7 @@ dependencies = [
  "symphonia",
  "tokio",
  "tracing",
+ "webpki-root-certs",
 ]
 
 [[package]]

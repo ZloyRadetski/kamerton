@@ -241,6 +241,7 @@ pub(crate) mod tests {
             album_id: None,
             duration_ms: Some(180_000),
             added_at: None,
+            plays: None,
             artwork: Artwork::default(),
             url: None,
         }

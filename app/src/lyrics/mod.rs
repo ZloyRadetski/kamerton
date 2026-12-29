@@ -1,9 +1,11 @@
-//! Тексты для сервисов, которые сами их не отдают: открытая база LRCLIB, за ней NetEase.
+//! Внешние источники текстов: LRCLIB, Karalyr, KuGou, NetEase.
 //! Наружу уходят только название, исполнитель, альбом и длина трека.
 
+mod karalyr;
+mod kugou;
 mod netease;
 
-use crate::controller::LyricsFinder;
+use crate::controller::{LyricsFinder, prefs::LyricsProvider};
 use kamerton_core::{Error, LyricLine, Lyrics, Result, Track};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
@@ -12,6 +14,8 @@ const HOST: &str = "https://lrclib.net/api";
 const SOURCE: &str = "LRCLIB";
 /// Насколько может отличаться длина записи, чтобы строки не разъехались с музыкой.
 const DRIFT_SECS: f64 = 3.0;
+/// Пометки другой версии песни: её текст может не совпасть по времени.
+const VERSIONS: [&str; 10] = ["live", "remix", "cover", "acoustic", "karaoke", "instrumental", "demo", "концерт", "ремикс", "кавер"];
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -23,11 +27,11 @@ struct Record {
     synced_lyrics: Option<String>,
 }
 
-fn client() -> Option<reqwest::Client> {
+pub(crate) fn client() -> Option<reqwest::Client> {
     // Повторная установка ничего не меняет.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    reqwest::Client::builder()
+    crate::http()
         .user_agent(concat!("music-player/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(15))
         .build()
@@ -36,17 +40,15 @@ fn client() -> Option<reqwest::Client> {
 
 pub fn finder() -> Option<LyricsFinder> {
     let client = client()?;
-    Some(Arc::new(move |track, netease| {
+    Some(Arc::new(move |track, provider| {
         let client = client.clone();
         Box::pin(async move {
-            let first = find(&client, &track).await;
-            if !netease || matches!(&first, Ok(Some(l)) if timed(l)) {
-                return first;
-            }
-            let second = netease::find(&client, &track).await;
-            match (first, second) {
-                (Err(_), Some(second)) => Ok(Some(second)),
-                (first, second) => Ok(better(first?, second)),
+            match provider {
+                LyricsProvider::Service => Ok(None),
+                LyricsProvider::Lrclib => find(&client, &track).await,
+                LyricsProvider::Karalyr => karalyr::find(&client, &track).await,
+                LyricsProvider::Kugou => Ok(kugou::find(&client, &track).await),
+                LyricsProvider::Netease => Ok(netease::find(&client, &track).await),
             }
         })
     }))
@@ -57,11 +59,22 @@ pub fn timed(lyrics: &Lyrics) -> bool {
 }
 
 /// Второй текст берём, только если первого нет или у второго есть время строк, а у первого нет.
-fn better(first: Option<Lyrics>, second: Option<Lyrics>) -> Option<Lyrics> {
+pub(super) fn better(first: Option<Lyrics>, second: Option<Lyrics>) -> Option<Lyrics> {
     match (first, second) {
         (Some(first), Some(second)) if !timed(&first) && timed(&second) => Some(second),
         (first, second) => first.or(second),
     }
+}
+
+/// Только буквы и цифры в нижнем регистре: знаки и пробелы везде расставляют по-разному.
+pub(crate) fn plain(text: &str) -> String {
+    text.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+pub(crate) fn versions(title: &str) -> Vec<&'static str> {
+    // Пометка бывает только в хвосте: песня может и сама называться «Live and Let Die».
+    let tail = title[clean_title(title).len()..].to_lowercase();
+    VERSIONS.into_iter().filter(|v| tail.contains(v)).collect()
 }
 
 async fn find(client: &reqwest::Client, track: &Track) -> Result<Option<Lyrics>> {
@@ -100,7 +113,7 @@ async fn get<T: serde::de::DeserializeOwned>(client: &reqwest::Client, method: &
 }
 
 /// «Song - 2011 Remaster» и «Song (feat. X)» в базе обычно записаны как «Song».
-fn clean_title(title: &str) -> &str {
+pub(crate) fn clean_title(title: &str) -> &str {
     let end = [" - ", " (", " ["].iter().filter_map(|mark| title.find(mark)).min().unwrap_or(title.len());
     let short = title[..end].trim();
     if short.is_empty() { title } else { short }
@@ -140,12 +153,33 @@ fn synced(text: &str) -> Vec<LyricLine> {
             times.push(at);
             rest = tail.trim_start();
         }
-        if !rest.is_empty() {
-            lines.extend(times.into_iter().map(|at| LyricLine { at_ms: Some(at), text: rest.into() }));
+        let cleaned = strip_word_tags(rest);
+        if !cleaned.is_empty() {
+            lines.extend(times.into_iter().map(|at| LyricLine { at_ms: Some(at), text: cleaned.clone() }));
         }
     }
     lines.sort_by_key(|l| l.at_ms);
     lines
+}
+
+/// Убирает пословные метки расширенного LRC вида `<00:12.34>` (например, из Karalyr).
+fn strip_word_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('>')
+            && time(&after[..end]).is_some()
+        {
+            rest = &after[end + 1..];
+            continue;
+        }
+        out.push('<');
+        rest = after;
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn time(mark: &str) -> Option<u64> {
@@ -218,10 +252,11 @@ mod tests {
             album_id: None,
             duration_ms: Some(354_320),
             added_at: None,
+            plays: None,
             artwork: Artwork::default(),
             url: None,
         };
-        let lyrics = finder().unwrap()(track, false).await.unwrap().unwrap();
+        let lyrics = finder().unwrap()(track, LyricsProvider::Lrclib).await.unwrap().unwrap();
         assert!(lyrics.lines.len() > 20 && lyrics.lines.iter().all(|l| l.at_ms.is_some()));
     }
 }

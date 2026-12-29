@@ -6,18 +6,31 @@ use crate::YtMusic;
 use crate::cipher::{Build, Player};
 use crate::innertube::{ANDROID_VR, Api, IOS, IOS_PRODUCER, Profile, TV, TV_SIMPLY, VISIONOS, WEB, WEB_SAFARI, network};
 use crate::parse::{array, text};
-use kamerton_core::{AudioStream, AuthState, Error, Result, Service};
+use kamerton_core::{AudioStream, AuthState, Clip, Error, Result, Service};
 use reqwest::Url;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::Ordering::Relaxed},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{task::JoinSet, time::Instant};
 
 /// Где проверять ссылку, если длину файла не сказали.
 const PROBE_AT: u64 = 2 << 20;
+/// Столько переадресаций подряд проходим, проверяя ссылку.
+const REDIRECTS: usize = 3;
 /// Сколько ждать прямых клиентов в каждом круге. Отказы «вы не бот» и «слишком много запросов» относятся к соединению,
-/// поэтому перед повтором открываем новое. Обычный ответ приходит за доли секунды, а с отказом YouTube тянет
-/// до 10 секунд, поэтому сначала ждём мало. Всё вместе должно уложиться в 30 секунд, которые даёт плеер.
+/// а на неудачном соединении YouTube может молчать до 10 секунд. Обычный ответ приходит за доли секунды.
+/// Всё вместе должно уложиться в 30 секунд, которые даёт плеер.
 const WAITS: [Duration; 4] =
-    [Duration::from_millis(1200), Duration::from_millis(1200), Duration::from_millis(2500), Duration::from_millis(5000)];
+    [Duration::from_millis(2500), Duration::from_millis(2500), Duration::from_millis(2500), Duration::from_millis(5000)];
+/// Молчит дольше — не ждём, а пробуем рядом следующего на новом соединении.
+const HEDGE: Duration = Duration::from_millis(500);
+/// Больше запросов сразу не держим, чтобы не злить YouTube.
+const AT_ONCE: usize = 3;
+const VISITOR_WAITS: [Duration; 2] = [Duration::from_millis(1200), Duration::from_millis(5000)];
+/// Адрес перестаём использовать заранее: трек ещё должен успеть доиграть.
+const SPARE: Duration = Duration::from_secs(15 * 60);
 /// Столько явных «слишком много запросов» терпим, прежде чем считать блокировку настоящей.
 const LIMITED: usize = 3;
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 400 });
@@ -51,6 +64,20 @@ const PREMIUM: [Plan; 3] = [personal(&WEB, Build::Web), personal(&TV, Build::Tv)
 /// На бесплатном тарифе вход нужен, только когда анонимно не вышло (например, возрастное ограничение).
 const FREE: [Plan; 3] = [personal(&TV, Build::Tv), personal(&TV_SIMPLY, Build::Tv), personal(&WEB, Build::Web)];
 
+/// Что берём из ответа плеера.
+#[derive(Clone, Copy)]
+enum Want {
+    Sound,
+    /// Картинка без звука, меньшая сторона не больше этой.
+    Picture(u32),
+}
+
+/// Рабочий адрес и какой это был формат.
+struct Opened {
+    stream: AudioStream,
+    format: Value,
+}
+
 /// Почему клиент не дал поток.
 struct Refusal {
     error: Error,
@@ -64,131 +91,277 @@ impl From<Error> for Refusal {
     }
 }
 
-pub(crate) async fn resolve(service: &YtMusic, video: &str) -> Result<AudioStream> {
-    let free = matches!(service.auth(), AuthState::SignedIn { premium: Some(false), .. });
-    let (before, after): (&'static [Plan], &'static [Plan]) = match service.auth() {
-        AuthState::SignedIn { premium: Some(false), .. } => (&[], &FREE),
-        AuthState::SignedIn { .. } => (&PREMIUM, &[]),
-        AuthState::SignedOut => (&[], &[]),
-    };
-    let direct = WAITS.iter().enumerate().flat_map(|(round, wait)| DIRECT.map(|plan| (round, plan, Some(*wait))));
-    let once = |plans: &'static [Plan]| plans.iter().map(|plan| (0, *plan, None));
-    // Клиенты, которым повтор не поможет.
-    let mut hopeless = vec![];
-    let mut limited = 0;
-    let mut failure = None;
-    for (round, plan, wait) in once(before).chain(direct).chain(once(after)).chain(once(&FALLBACK)) {
-        if round > 0 {
-            if hopeless.contains(&plan.profile.name) {
-                continue;
-            }
-            tokio::time::sleep(PAUSE).await;
-        }
-        if !plan.signed_in {
-            ensure_visitor(service).await?;
-        }
-        let work = attempt(service, plan, video);
-        let result = match wait {
-            Some(wait) => tokio::time::timeout(wait, work).await.unwrap_or_else(|_| {
-                Err(Refusal { error: Error::Unavailable("YouTube слишком долго отвечает".into()), again: true })
-            }),
-            None => work.await,
-        };
-        let error = match result {
-            Ok(stream) => return Ok(stream),
-            Err(Refusal { error, again }) => {
-                let limit = matches!(error, Error::RateLimited { retry_after_secs: None });
-                limited += usize::from(limit);
-                if again {
-                    service.api.reconnect();
-                } else if !limit {
-                    hopeless.push(plan.profile.name);
-                }
-                error
-            }
-        };
+/// Что известно после неудачных попыток.
+struct Tries {
+    want: Want,
+    free: bool,
+    limited: usize,
+    failure: Option<Error>,
+}
+
+impl Tries {
+    /// Учесть отказ. `Err` — пробовать дальше незачем.
+    fn refused(&mut self, plan: Plan, error: Error) -> Result<()> {
+        let client = plan.profile.name;
+        self.limited += usize::from(matches!(error, Error::RateLimited { retry_after_secs: None }));
         match error {
-            Error::RateLimited { retry_after_secs: None } if limited < LIMITED => {
-                tracing::debug!(client = plan.profile.name, "слишком много запросов, пробуем следующий");
-                failure.get_or_insert(error);
+            Error::RateLimited { retry_after_secs: None } if self.limited < LIMITED => {
+                tracing::debug!(client, "слишком много запросов, пробуем следующий");
+                self.failure.get_or_insert(error);
             }
             // Дело не в клиенте: следующий не поможет, а лишний запрос только навредит.
             Error::Offline | Error::RateLimited { .. } => return Err(error),
             // На платном тарифе протухший вход сообщаем сразу, на бесплатном — играем через анонимного клиента.
-            Error::AuthRequired if plan.profile.name == WEB.name && !free => return Err(Error::AuthRequired),
-            Error::AuthRequired => {
-                tracing::debug!(client = plan.profile.name, "клиент потребовал вход, пробуем следующий");
-            }
+            Error::AuthRequired if client == WEB.name && !self.free => return Err(Error::AuthRequired),
+            Error::AuthRequired => tracing::debug!(client, "клиент потребовал вход, пробуем следующий"),
             error => {
-                tracing::debug!(client = plan.profile.name, %error, "клиент не дал поток");
-                if plan.signed_in || failure.is_none() {
-                    failure = Some(error);
+                tracing::debug!(client, %error, "клиент не дал поток");
+                if plan.signed_in || self.failure.is_none() {
+                    self.failure = Some(error);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Клиенты по очереди, каждый по одному разу.
+    async fn each(
+        &mut self,
+        service: &YtMusic,
+        plans: &[Plan],
+        video: &str,
+        media: Option<&reqwest::Client>,
+    ) -> Result<Option<Opened>> {
+        for &plan in plans {
+            if !plan.signed_in {
+                ensure_visitor(&service.api).await?;
+            }
+            match attempt(service, plan, video, self.want, media).await {
+                Ok(stream) => return Ok(Some(stream)),
+                Err(Refusal { error, again }) => {
+                    if again {
+                        service.api.reconnect();
+                    }
+                    self.refused(plan, error)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Прямые клиенты наперегонки: побеждает первый, кто дал рабочий адрес. Его соединение оставляем для следующих треков.
+    async fn race(&mut self, service: &YtMusic, video: &str) -> Result<Option<Opened>> {
+        ensure_visitor(&service.api).await?;
+        let want = self.want;
+        let lead = service.lead.load(Relaxed);
+        let mut queue = (0..WAITS.len()).flat_map(|round| (0..DIRECT.len()).map(move |i| (round, (lead + i) % DIRECT.len()))).peekable();
+        // Клиенты, которым повтор не поможет.
+        let mut hopeless = vec![];
+        let mut running = JoinSet::new();
+        let mut stale = false;
+        let mut due = Instant::now();
+        loop {
+            while queue.next_if(|(round, i)| *round > 0 && hopeless.contains(i)).is_some() {}
+            let more = queue.peek().is_some();
+            if !more && running.is_empty() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                Some(done) = running.join_next(), if !running.is_empty() => {
+                    let (i, api, result): (usize, Arc<Api>, std::result::Result<Opened, Refusal>) =
+                        done.map_err(|_| Error::Other("запрос адреса прервался".into()))?;
+                    let Refusal { error, again } = match result {
+                        Ok(stream) => {
+                            service.lead.store(i, Relaxed);
+                            service.api.adopt(&api);
+                            return Ok(Some(stream));
+                        }
+                        Err(refusal) => refusal,
+                    };
+                    stale |= again;
+                    if !again && !matches!(error, Error::RateLimited { retry_after_secs: None } | Error::Offline) {
+                        hopeless.push(i);
+                    }
+                    // Оборвалось одно соединение, но другие ещё живы.
+                    if !(error == Error::Offline && !running.is_empty()) {
+                        self.refused(DIRECT[i], error)?;
+                    }
+                    let pause = if queue.peek().is_some_and(|(round, _)| *round > 0) { PAUSE } else { Duration::ZERO };
+                    due = due.min(Instant::now() + pause);
+                }
+                () = tokio::time::sleep_until(due), if more && running.len() < AT_ONCE => {
+                    let Some((round, i)) = queue.next() else { continue };
+                    let api = if stale || !running.is_empty() { Arc::new(service.api.fork()?) } else { service.api.clone() };
+                    // Только первая попытка: после отказа или рядом с молчащей проверяем на новом соединении.
+                    let media = service.media.get().filter(|_| !stale && running.is_empty()).cloned();
+                    let video = video.to_owned();
+                    running.spawn(async move {
+                        let result = tokio::time::timeout(WAITS[round], direct(&api, DIRECT[i].profile, &video, want, media.as_ref())).await.unwrap_or_else(|_| {
+                            Err(Refusal { error: Error::Unavailable("YouTube слишком долго отвечает".into()), again: true })
+                        });
+                        (i, api, result)
+                    });
+                    due = Instant::now() + HEDGE;
+                }
+            }
+        }
+        if stale {
+            service.api.reconnect();
+        }
+        Ok(None)
+    }
+}
+
+pub(crate) async fn resolve(service: &YtMusic, video: &str) -> Result<AudioStream> {
+    let free = matches!(service.auth(), AuthState::SignedIn { premium: Some(false), .. });
+    let (before, after): (&[Plan], &[Plan]) = match service.auth() {
+        AuthState::SignedIn { premium: Some(false), .. } => (&[], &FREE),
+        AuthState::SignedIn { .. } => (&PREMIUM, &[]),
+        AuthState::SignedOut => (&[], &[]),
+    };
+    let mut tries = Tries { want: Want::Sound, free, limited: 0, failure: None };
+    if let Some(found) = tries.each(service, before, video, service.media.get()).await? {
+        return Ok(found.stream);
+    }
+    if let Some(found) = tries.race(service, video).await? {
+        return Ok(found.stream);
+    }
+    for plans in [after, &FALLBACK] {
+        if let Some(found) = tries.each(service, plans, video, None).await? {
+            return Ok(found.stream);
         }
     }
     // Все попытки впустую: возможно, YouTube невзлюбил именно этот номер посетителя.
     service.api.forget_visitor();
-    Err(failure.unwrap_or_else(|| Error::Unavailable("YouTube не дал звук этого трека".into())))
+    Err(tries.failure.unwrap_or_else(|| Error::Unavailable("YouTube не дал звук этого трека".into())))
 }
 
-async fn attempt(service: &YtMusic, plan: Plan, video: &str) -> std::result::Result<AudioStream, Refusal> {
+/// Картинка видео без звука.
+pub(crate) async fn picture(service: &YtMusic, video: &str, size: u32) -> Result<Clip> {
+    let mut tries = Tries { want: Want::Picture(size), free: true, limited: 0, failure: None };
+    // Звук важнее: сначала анонимные клиенты, а вход тратим, только если без него клип не показывают.
+    let mut opened = tries.race(service, video).await?;
+    if opened.is_none() && matches!(service.auth(), AuthState::SignedIn { .. }) {
+        opened = tries.each(service, &FREE, video, None).await?;
+    }
+    let Some(Opened { stream, format }) = opened else {
+        return Err(tries.failure.unwrap_or_else(|| Error::Unavailable("YouTube не дал картинку клипа".into())));
+    };
+    let number = |key: &str| format[key].as_u64().and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
+    let (Some(width), Some(height)) = (number("width"), number("height")) else {
+        return Err(Error::ServiceChanged("размер картинки клипа".into()));
+    };
+    Ok(Clip { url: stream.url, headers: stream.headers, width, height, fps: number("fps").unwrap_or(30), segments: Vec::new() })
+}
+
+fn question(video: &str) -> Value {
+    json!({ "videoId": video, "contentCheckOk": true, "racyCheckOk": true })
+}
+
+async fn attempt(
+    service: &YtMusic,
+    plan: Plan,
+    video: &str,
+    want: Want,
+    media: Option<&reqwest::Client>,
+) -> std::result::Result<Opened, Refusal> {
     let api = &service.api;
     let profile = plan.profile;
-    let mut body = json!({ "videoId": video, "contentCheckOk": true, "racyCheckOk": true });
-    let player = match plan.build {
-        Some(build) => {
-            let player = service.cipher.player(api, build).await?;
-            body["playbackContext"] =
-                json!({ "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS", "signatureTimestamp": player.sts } });
-            Some(player)
-        }
-        None => None,
-    };
+    let Some(build) = plan.build else { return direct(api, profile, video, want, media).await };
+    let player = service.cipher.player(api, build).await?;
+    let mut body = question(video);
+    body["playbackContext"] =
+        json!({ "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS", "signatureTimestamp": player.sts } });
     let response =
         if plan.signed_in { service.personal(profile, "player", body).await? } else { service.anonymous(profile, "player", body).await? };
-    check_playable(&response).map_err(|error| Refusal { again: !plan.signed_in && suspects_bot(&response), error })?;
+    let format = accept(&response, video, want, true, plan.signed_in)?;
+    let url = open_url(service, &player, format).await?;
+    deliver(api, profile, &response, format, url, media).await
+}
+
+/// Клиент с готовыми адресами: без входа и без скрипта плеера.
+async fn direct(
+    api: &Api,
+    profile: &Profile,
+    video: &str,
+    want: Want,
+    media: Option<&reqwest::Client>,
+) -> std::result::Result<Opened, Refusal> {
+    let response = api.post(profile, "player", crate::object(question(video)), None).await?.json;
+    let format = accept(&response, video, want, false, false)?;
+    let url = format["url"].as_str().unwrap_or_default().to_owned();
+    deliver(api, profile, &response, format, url, media).await
+}
+
+/// Можно ли играть этот ответ и что из него брать.
+fn accept<'a>(response: &'a Value, video: &str, want: Want, ciphered: bool, signed_in: bool) -> std::result::Result<&'a Value, Refusal> {
+    check_playable(response).map_err(|error| Refusal { again: !signed_in && suspects_bot(response), error })?;
     if response["videoDetails"]["videoId"].as_str().is_some_and(|id| id != video) {
         return Err(Error::Unavailable("YouTube подменил трек".into()).into());
     }
     let streaming = &response["streamingData"];
-    let format = pick(streaming, player.is_some()).ok_or_else(|| {
+    let found = match want {
+        Want::Sound => pick(streaming, ciphered),
+        Want::Picture(size) => pick_picture(streaming, ciphered, size),
+    };
+    found.ok_or_else(|| {
         Error::Unavailable(if streaming["serverAbrStreamingUrl"].is_string() {
             "YouTube отдал трек только в своём закрытом формате (SABR)".into()
+        } else if matches!(want, Want::Picture(_)) {
+            "у клипа нет картинки в H.264".into()
         } else {
             "у трека нет звука в AAC".into()
         })
-    })?;
-    let url = match &player {
-        Some(player) => open_url(service, player, format).await?,
-        None => format["url"].as_str().unwrap_or_default().to_owned(),
-    };
+        .into()
+    })
+}
+
+async fn deliver(
+    api: &Api,
+    profile: &Profile,
+    response: &Value,
+    format: &Value,
+    url: String,
+    media: Option<&reqwest::Client>,
+) -> std::result::Result<Opened, Refusal> {
     let content_length = format["contentLength"].as_str().and_then(|v| v.parse().ok());
     let duration_ms = format["approxDurationMs"]
         .as_str()
         .and_then(|v| v.parse().ok())
         .or_else(|| response["videoDetails"]["lengthSeconds"].as_str()?.parse::<u64>().ok().map(|s| s * 1000));
 
-    probe(api, profile, &url, content_length).await?;
-    Ok(AudioStream {
+    let http = media.cloned().unwrap_or_else(|| api.http());
+    let url = probe(&http, profile, url, content_length).await?;
+    let stream = AudioStream {
+        expires: expires(&url),
         url,
         headers: vec![("User-Agent".into(), profile.user_agent.into())],
         mime: format["mimeType"].as_str().unwrap_or("audio/mp4").to_owned(),
         content_length,
         duration_ms,
-    })
+    };
+    Ok(Opened { stream, format: format.clone() })
+}
+
+/// До какого времени адрес годится: YouTube пишет это в нём самом.
+fn expires(url: &str) -> Option<SystemTime> {
+    let url = Url::parse(url).ok()?;
+    let secs = url.query_pairs().find(|(key, _)| key == "expire")?.1.parse().ok()?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))?.checked_sub(SPARE)
 }
 
 /// Без номера посетителя YouTube почти всегда считает нас ботом. Обычно номер уже есть: его дала главная страница.
-async fn ensure_visitor(service: &YtMusic) -> Result<()> {
-    if service.api.has_visitor() {
+pub(crate) async fn ensure_visitor(api: &Api) -> Result<()> {
+    if api.has_visitor() {
         return Ok(());
     }
-    let ask = || service.anonymous(&WEB, "browse", json!({ "browseId": "FEmusic_home" }));
-    let mut reply = tokio::time::timeout(WAITS[2], ask()).await;
+    // Мимо общей очереди: от номера зависит звук.
+    let ask = || api.post(&WEB, "browse", crate::object(json!({ "browseId": "FEmusic_home" })), None);
+    let mut reply = tokio::time::timeout(VISITOR_WAITS[0], ask()).await;
     if reply.is_err() {
-        service.api.reconnect();
-        reply = tokio::time::timeout(WAITS[3], ask()).await;
+        api.reconnect();
+        reply = tokio::time::timeout(VISITOR_WAITS[1], ask()).await;
     }
     match reply {
         Ok(Err(error @ (Error::Offline | Error::RateLimited { .. }))) => Err(error),
@@ -262,11 +435,7 @@ fn check_playable(response: &Value) -> Result<()> {
 /// Лучший AAC только со звуком (обычный предпочтительнее DRC); если такого нет — маленький mp4 с видео.
 /// Зашифрованные адреса годятся, только если есть чем их открыть.
 fn pick(streaming: &Value, ciphered: bool) -> Option<&Value> {
-    let usable = |f: &&Value| {
-        (f["url"].is_string() || ciphered && cipher(f).is_some())
-            && f["drmFamilies"].is_null()
-            && f["audioTrack"]["audioIsDefault"] != false
-    };
+    let usable = |f: &&Value| usable(f, ciphered) && f["audioTrack"]["audioIsDefault"] != false;
     let audio = array(&streaming["adaptiveFormats"])
         .iter()
         .filter(usable)
@@ -275,28 +444,62 @@ fn pick(streaming: &Value, ciphered: bool) -> Option<&Value> {
     audio.or_else(|| array(&streaming["formats"]).iter().filter(usable).find(|f| f["itag"] == 18))
 }
 
+fn usable(f: &Value, ciphered: bool) -> bool {
+    (f["url"].is_string() || ciphered && cipher(f).is_some()) && f["drmFamilies"].is_null()
+}
+
+/// H.264 без звука: самая крупная картинка, что не больше нужной, иначе самая мелкая. 60 кадров в секунду клипу ни к чему.
+fn pick_picture(streaming: &Value, ciphered: bool, size: u32) -> Option<&Value> {
+    let side = |f: &Value| f["width"].as_u64().unwrap_or(0).min(f["height"].as_u64().unwrap_or(0));
+    let mut found: Vec<_> = array(&streaming["adaptiveFormats"])
+        .iter()
+        .filter(|f| usable(f, ciphered) && side(f) > 0 && f["fps"].as_u64().is_none_or(|fps| fps <= 30))
+        .filter(|f| f["mimeType"].as_str().is_some_and(|m| m.starts_with("video/mp4") && m.contains("avc1")))
+        .collect();
+    found.sort_by_key(|f| side(f));
+    found.iter().rev().find(|f| side(f) <= size.into()).or(found.first()).copied()
+}
+
 /// Без PO-токена YouTube может отдать только начало, дальше 403. Граница плавает чуть за первым мегабайтом,
 /// поэтому спрашиваем самый конец файла.
-async fn probe(api: &Api, profile: &Profile, url: &str, length: Option<u64>) -> std::result::Result<(), Refusal> {
+///
+/// Сервер с файлом часто переадресует на другой. Клиент плеера идёт туда сам, а клиент API переадресации
+/// не выполняет, поэтому для него идём по ним вручную. Возвращает конечный адрес: плееру лишний шаг не нужен.
+async fn probe(http: &reqwest::Client, profile: &Profile, mut url: String, length: Option<u64>) -> std::result::Result<String, Refusal> {
     let at = length.map_or(PROBE_AT, |length| length.saturating_sub(2));
-    let response = api
-        .http()
-        .get(url)
-        .header("User-Agent", profile.user_agent)
-        .header("Range", format!("bytes={at}-{}", at + 1))
-        .send()
-        .await
-        .map_err(network)?;
-    match response.status().as_u16() {
-        200 | 206 => Ok(()),
-        429 => Err(Error::RateLimited { retry_after_secs: None }.into()),
-        // Файл короче, а длину не сказали.
-        416 => Ok(()),
-        _ => Err(Refusal {
-            error: Error::Unavailable("YouTube отдаёт только начало трека: без защитного токена целиком его не скачать".into()),
-            again: true,
-        }),
+    let mut redirects = 0;
+    loop {
+        let response = http
+            .get(&url)
+            .header("User-Agent", profile.user_agent)
+            .header("Range", format!("bytes={at}-{}", at + 1))
+            .send()
+            .await
+            .map_err(network)?;
+        match response.status().as_u16() {
+            // 416: файл короче, а длину не сказали.
+            status @ (200 | 206 | 416) => {
+                let url = response.url().to_string();
+                // Дочитываем пару байт: только тогда соединение вернётся в запас и достанется плееру.
+                if status == 206 {
+                    let _ = response.bytes().await;
+                }
+                return Ok(url);
+            }
+            429 => return Err(Error::RateLimited { retry_after_secs: None }.into()),
+            301 | 302 | 303 | 307 | 308 if redirects < REDIRECTS => {
+                let next = response.headers().get("location").and_then(|v| v.to_str().ok());
+                let Some(next) = next.and_then(|next| response.url().join(next).ok()) else { break };
+                url = next.into();
+                redirects += 1;
+            }
+            _ => break,
+        }
     }
+    Err(Refusal {
+        error: Error::Unavailable("YouTube отдаёт только начало трека: без защитного токена целиком его не скачать".into()),
+        again: true,
+    })
 }
 
 #[cfg(test)]
@@ -317,6 +520,27 @@ mod tests {
         let muxed = json!({"formats":[{"itag":18,"mimeType":"video/mp4","url":"e"}]});
         assert_eq!(pick(&muxed, false).unwrap()["url"], "e");
         assert!(pick(&json!({}), true).is_none());
+    }
+
+    #[test]
+    fn picks_picture_by_size() {
+        let f = |itag: u32, mime: &str, w: u32, h: u32, fps: u32| json!({"itag":itag,"mimeType":mime,"width":w,"height":h,"fps":fps,"url":"u"});
+        let avc = "video/mp4; codecs=\"avc1.4d401f\"";
+        let data = json!({"adaptiveFormats":[
+            f(137, avc, 1920, 1080, 25), f(298, avc, 1280, 720, 50), f(136, avc, 1280, 720, 25), f(134, avc, 640, 360, 25),
+            f(398, "video/mp4; codecs=\"av01.0.05M.08\"", 854, 480, 25), {"itag":140,"mimeType":"audio/mp4; codecs=\"mp4a.40.2\"","url":"a"}
+        ]});
+        assert_eq!(pick_picture(&data, false, 720).unwrap()["itag"], 136);
+        assert_eq!(pick_picture(&data, false, 480).unwrap()["itag"], 134);
+        assert_eq!(pick_picture(&data, false, 144).unwrap()["itag"], 134, "меньше нет — берём самую мелкую");
+        assert!(pick_picture(&json!({}), false, 720).is_none());
+    }
+
+    #[test]
+    fn address_knows_its_term() {
+        let at = UNIX_EPOCH + Duration::from_secs(1_800_000_000) - SPARE;
+        assert_eq!(expires("https://x/videoplayback?a=1&expire=1800000000&b=2"), Some(at));
+        assert_eq!(expires("https://x/videoplayback?a=1"), None);
     }
 
     #[test]

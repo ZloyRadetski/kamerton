@@ -2,10 +2,10 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
-import { Press, RoundButton, PillButton, Cover, Label, Input, Switch } from "widgets.slint";
-import { ErrorFix } from "types.slint";
+import { Press, RoundButton, PillButton, Cover, Label, Input, Switch, ScrollThumb } from "widgets.slint";
+import { ErrorFix, LoadState } from "types.slint";
 import { Strings } from "strings.slint";
-import { Nav, Menu, SortMenu, Toast, ClosePrompt } from "state.slint";
+import { Nav, Page, Menu, SortMenu, TrackColumns, Toast, ClosePrompt, Downloads } from "state.slint";
 
 component Item inherits Press {
     in property <string> title;
@@ -54,6 +54,11 @@ component MenuItems inherits VerticalLayout {
         icon-color: Menu.pinned ? Theme.accent : #ffffff;
         clicked => { Menu.toggle-pin(); }
     }
+    if Menu.is-card && Menu.can-download: Item {
+        title: Menu.unfinished ? Strings.action-finish-download : Menu.kept ? Strings.action-undownload : Strings.action-download;
+        icon: Menu.kept && !Menu.unfinished ? Icons.trash : Icons.download;
+        clicked => { Menu.download(); }
+    }
     if Menu.is-card && Menu.can-pin-up: Item {
         title: Strings.action-move-up;
         icon: Icons.up;
@@ -68,7 +73,7 @@ component MenuItems inherits VerticalLayout {
         title: Menu.open-label;
         icon: Icons.external;
         clicked => {
-            Platform.open-url(Menu.url);
+            Nav.open-link(Menu.url);
             Menu.close();
         }
     }
@@ -92,7 +97,7 @@ component MenuItems inherits VerticalLayout {
         icon: Icons.spark;
         clicked => { Menu.related(); }
     }
-    if !Menu.is-card && !Menu.picking && Menu.can-like: Item {
+    if !Menu.is-card && (!Menu.picking || Menu.saving) && Menu.can-like: Item {
         title: Menu.liked ? Strings.action-unlike : Strings.action-like;
         icon: Icons.heart;
         filled: Menu.liked;
@@ -103,6 +108,21 @@ component MenuItems inherits VerticalLayout {
         title: Strings.action-to-playlist;
         icon: Icons.plus;
         clicked => { Menu.choose-playlist(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-download: Item {
+        title: Strings.action-download;
+        icon: Icons.download;
+        clicked => { Menu.download(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.load == LoadState.failed: Item {
+        title: Strings.action-retry-download;
+        icon: Icons.download;
+        clicked => { Menu.retry-download(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.load != LoadState.none: Item {
+        title: Menu.load == LoadState.queued || Menu.load == LoadState.active ? Strings.action-cancel-download : Strings.action-undownload;
+        icon: Menu.load == LoadState.queued || Menu.load == LoadState.active ? Icons.close : Icons.trash;
+        clicked => { Menu.undownload(); }
     }
     if !Menu.is-card && !Menu.picking && Menu.can-album: Item {
         title: Strings.action-to-album;
@@ -130,7 +150,7 @@ component MenuItems inherits VerticalLayout {
         title: Menu.open-label;
         icon: Icons.external;
         clicked => {
-            Platform.open-url(Menu.url);
+            Nav.open-link(Menu.url);
             Menu.close();
         }
     }
@@ -182,33 +202,54 @@ component MenuItems inherits VerticalLayout {
         text: Strings.menu-no-playlists;
         horizontal-alignment: center;
     }
-    if Menu.picking && Menu.playlists.length > 0: ListView {
+    if Menu.picking && Menu.playlists.length > 0: picker-hover := TouchArea {
         height: min(Nav.wide ? 6 : 4, Menu.playlists.length) * 48px;
-        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
-        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-        for playlist in Menu.playlists: Item {
-            title: playlist.title;
-            icon: Icons.plus;
-            clicked => { Menu.add-to(playlist.key); }
+        picker := ListView {
+            width: parent.width;
+            height: parent.height;
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            for playlist in Menu.playlists: Item {
+                title: playlist.title;
+                icon: Icons.plus;
+                clicked => { Menu.add-to(playlist.key); }
+            }
+        }
+        ScrollThumb {
+            x: parent.width - self.width;
+            y: 0;
+            offset: picker.content-y;
+            content-length: picker.content-height;
+            draggable: Nav.wide;
+            near: picker-hover.has-hover;
+            scroll-to(y) => { picker.content-y = y; }
         }
     }
 }
 
 export component TrackMenu inherits Rectangle {
+    // 0 — спрятано, 1 — открыто.
+    in property <float> t: 1.0;
+    // Полоса системных жестов: панель заходит под неё, содержимое — нет.
+    in property <length> strip;
     // Затемнение: нажатие мимо закрывает меню.
-    background: Nav.wide ? transparent : #000000a6;
+    background: Nav.wide ? transparent : #000000.with-alpha(0.65 * root.t);
     TouchArea {
+        enabled: Menu.open;
         clicked => { Menu.close(); }
         scroll-event(event) => { accept }
     }
     if !Nav.wide: Rectangle {
-        y: parent.height - self.height;
-        height: sheet.preferred-height;
+        y: parent.height - self.height * root.t;
+        height: sheet.preferred-height + root.strip;
+        animate height { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
         background: Theme.panel;
         border-top-left-radius: 28px;
         border-top-right-radius: 28px;
         TouchArea { }
         sheet := VerticalLayout {
+            y: 0;
+            height: self.preferred-height;
             padding: 16px;
             HorizontalLayout {
                 spacing: 12px;
@@ -248,9 +289,13 @@ export component TrackMenu inherits Rectangle {
     if Nav.wide: Rectangle {
         x: max(8px, min(root.width - self.width - 8px, Menu.anchor-x - self.width));
         // Если снизу не помещается, открываемся вверх.
-        y: Menu.anchor-y + self.height + 8px > root.height ? max(8px, Menu.anchor-y - self.height) : Menu.anchor-y;
+        private property <bool> up: Menu.anchor-y + popup.preferred-height + 8px > root.height;
+        y: (self.up ? max(8px, Menu.anchor-y - self.height) : Menu.anchor-y) + (1.0 - root.t) * (self.up ? 12px : -12px);
+        opacity: root.t;
         width: 260px;
         height: popup.preferred-height;
+        animate height { duration: 220ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+        clip: true;
         background: Theme.raised;
         border-radius: 18px;
         TouchArea { }
@@ -284,7 +329,7 @@ component SortOption inherits Press {
     if root.active: Text {
         x: parent.width - 34px;
         width: 24px;
-        text: SortMenu.reversed ? "↓" : "↑";
+        text: ((root.key == 4 || root.key == 6) ? !SortMenu.reversed : SortMenu.reversed) ? "↓" : "↑";
         color: Theme.accent;
         font-size: 16px;
         font-weight: 700;
@@ -301,25 +346,34 @@ component SortOptions inherits VerticalLayout {
     if !SortMenu.collections && SortMenu.has-album: SortOption { key: 3; title: Strings.list-sort-album; }
     if !SortMenu.collections && SortMenu.has-added: SortOption { key: 4; title: Strings.list-sort-added; }
     if !SortMenu.collections: SortOption { key: 5; title: Strings.list-sort-duration; }
+    if !SortMenu.collections && SortMenu.has-plays: SortOption { key: 6; title: Strings.list-sort-plays; }
     if SortMenu.collections: SortOption { key: 0; title: Strings.list-sort-recent; }
     if SortMenu.collections: SortOption { key: 1; title: Strings.list-sort-title; }
     if SortMenu.collections && SortMenu.has-author: SortOption { key: 2; title: Strings.list-sort-author; }
 }
 
 export component SortDropdown inherits Rectangle {
-    background: Nav.wide ? transparent : #000000a6;
+    // 0 — спрятано, 1 — открыто.
+    in property <float> t: 1.0;
+    // Полоса системных жестов: панель заходит под неё, содержимое — нет.
+    in property <length> strip;
+    background: Nav.wide ? transparent : #000000.with-alpha(0.65 * root.t);
     TouchArea {
+        enabled: SortMenu.open;
         clicked => { SortMenu.close(); }
         scroll-event(event) => { accept }
     }
     if !Nav.wide: Rectangle {
-        y: parent.height - self.height;
-        height: sheet.preferred-height;
+        y: parent.height - self.height * root.t;
+        height: sheet.preferred-height + root.strip;
+        animate height { duration: 240ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
         background: Theme.panel;
         border-top-left-radius: 28px;
         border-top-right-radius: 28px;
         TouchArea { }
         sheet := VerticalLayout {
+            y: 0;
+            height: self.preferred-height;
             padding: 16px;
             spacing: 4px;
             SortOptions { }
@@ -327,7 +381,9 @@ export component SortDropdown inherits Rectangle {
     }
     if Nav.wide: Rectangle {
         x: max(8px, min(root.width - self.width - 8px, SortMenu.anchor-x - self.width));
-        y: SortMenu.anchor-y + self.height + 8px > root.height ? max(8px, SortMenu.anchor-y - self.height - 52px) : SortMenu.anchor-y;
+        private property <bool> up: SortMenu.anchor-y + self.height + 8px > root.height;
+        y: (self.up ? max(8px, SortMenu.anchor-y - self.height - 52px) : SortMenu.anchor-y) + (1.0 - root.t) * (self.up ? 12px : -12px);
+        opacity: root.t;
         width: 220px;
         height: popup.preferred-height;
         background: Theme.raised;
@@ -340,7 +396,105 @@ export component SortDropdown inherits Rectangle {
     }
 }
 
+component ColumnToggleItem inherits Press {
+    in property <int> col-id;
+    in property <string> title;
+    in property <bool> checked;
+    label: root.title;
+    height: 42px;
+    border-radius: 12px;
+    clicked => { TrackColumns.toggle(root.col-id); }
+    Rectangle {
+        x: 12px;
+        y: (parent.height - self.height) / 2;
+        width: 20px;
+        height: 20px;
+        border-radius: 6px;
+        background: root.checked ? Theme.accent : transparent;
+        border-width: root.checked ? 0px : 1.5px;
+        border-color: Theme.faded;
+        if root.checked: Icon {
+            x: 3px;
+            y: 3px;
+            size: 14px;
+            weight: 2.8;
+            commands: Icons.check;
+            color: #000000;
+        }
+    }
+    Text {
+        x: 42px;
+        width: parent.width - 52px;
+        text: root.title;
+        color: root.checked ? Theme.text : Theme.dim;
+        font-size: 14px;
+        font-weight: root.checked ? 600 : 500;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+export component ColumnsDropdown inherits Rectangle {
+    in property <float> t: 1.0;
+    background: transparent;
+    TouchArea {
+        enabled: TrackColumns.menu-open;
+        clicked => { TrackColumns.close-menu(); }
+        scroll-event(event) => { accept }
+    }
+    Rectangle {
+        x: max(8px, min(root.width - self.width - 8px, TrackColumns.anchor-x - self.width));
+        private property <bool> up: TrackColumns.anchor-y + self.height + 8px > root.height;
+        y: (self.up ? max(8px, TrackColumns.anchor-y - self.height - 40px) : TrackColumns.anchor-y) + (1.0 - root.t) * (self.up ? 12px : -12px);
+        opacity: root.t;
+        width: 224px;
+        height: popup.preferred-height;
+        background: Theme.raised;
+        border-radius: 18px;
+        TouchArea { }
+        popup := VerticalLayout {
+            padding: 6px;
+            spacing: 2px;
+            ColumnToggleItem { col-id: 1; title: Strings.list-col-artist; checked: TrackColumns.show-artist; }
+            if !Page.hide-album: ColumnToggleItem { col-id: 2; title: Strings.list-sort-album; checked: TrackColumns.show-album; }
+            ColumnToggleItem { col-id: 3; title: Strings.list-sort-added; checked: TrackColumns.show-added; }
+            ColumnToggleItem { col-id: 4; title: Strings.list-sort-duration; checked: TrackColumns.show-duration; }
+            ColumnToggleItem { col-id: 5; title: Strings.list-sort-plays; checked: TrackColumns.show-plays; }
+            Rectangle {
+                height: 9px;
+                Rectangle {
+                    x: 10px;
+                    y: 4px;
+                    width: parent.width - 20px;
+                    height: 1px;
+                    background: Theme.line;
+                }
+            }
+            Press {
+                height: 40px;
+                border-radius: 12px;
+                label: Strings.list-columns-reset;
+                clicked => { TrackColumns.reset(); }
+                Text {
+                    x: 14px;
+                    width: parent.width - 28px;
+                    text: Strings.list-columns-reset;
+                    color: Theme.dim;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}
+
 export component ToastView inherits Rectangle {
+    in property <float> t: 1.0;
+    opacity: root.t;
     in property <length> limit: 440px;
     private property <bool> has-action: Toast.can-undo || (Toast.fix != ErrorFix.none && Toast.fix != ErrorFix.back);
     height: max(44px, content.preferred-height);
@@ -386,15 +540,18 @@ export component ToastView inherits Rectangle {
 }
 
 export component CloseDialog inherits Rectangle {
+    in property <float> t: 1.0;
     private property <bool> remember: true;
-    background: #000000a6;
+    background: #000000.with-alpha(0.65 * root.t);
     TouchArea {
+        enabled: ClosePrompt.open;
         clicked => { ClosePrompt.cancel(); }
         scroll-event(event) => { accept }
     }
     Rectangle {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + (1.0 - root.t) * 24px;
+        opacity: root.t;
         width: min(400px, parent.width - 32px);
         height: box.preferred-height;
         background: Theme.panel;
@@ -472,6 +629,69 @@ export component CloseDialog inherits Rectangle {
                     background: Theme.raised;
                     clicked => { ClosePrompt.quit(root.remember); }
                 }
+            }
+        }
+    }
+}
+
+// Вопрос перед скачиванием: предупреждение о правилах или размер списка.
+export component DownloadDialog inherits Rectangle {
+    in property <float> t: 1.0;
+    background: #000000.with-alpha(0.65 * root.t);
+    TouchArea {
+        enabled: Downloads.prompt;
+        clicked => { Downloads.answer(false); }
+        scroll-event(event) => { accept }
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2 + (1.0 - root.t) * 24px;
+        opacity: root.t;
+        width: min(420px, parent.width - 32px);
+        height: box.preferred-height;
+        background: Theme.panel;
+        border-radius: 24px;
+        TouchArea { }
+        box := VerticalLayout {
+            padding: 22px;
+            spacing: 14px;
+            Text {
+                text: Downloads.prompt-title;
+                color: Theme.text;
+                font-size: 22px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Downloads.prompt-text;
+                color: Theme.soft;
+                font-size: 15px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                padding-top: 4px;
+                spacing: 8px;
+                PillButton {
+                    horizontal-stretch: 1;
+                    height: 46px;
+                    text: Downloads.prompt-action;
+                    ink: #000000;
+                    background: #ffffff;
+                    clicked => { Downloads.answer(true); }
+                }
+                PillButton {
+                    horizontal-stretch: 1;
+                    height: 46px;
+                    text: Strings.action-cancel;
+                    background: Theme.raised;
+                    clicked => { Downloads.answer(false); }
+                }
+            }
+            if Downloads.prompt-discard: PillButton {
+                height: 46px;
+                text: Strings.downloads-discard;
+                background: Theme.raised;
+                clicked => { Downloads.discard(); }
             }
         }
     }

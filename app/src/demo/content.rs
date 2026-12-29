@@ -78,6 +78,7 @@ pub fn track(service: &str, index: usize) -> Track {
         album_id: Some(MediaId::new(service, Kind::Album, "Выше тона")),
         duration_ms: Some(seconds * 1000),
         added_at: Some(now - days_ago * 86_400),
+        plays: (service == "ytmusic").then(|| format!("{} млн", 12 + (index * 7) % 90)),
         artwork: art(cover),
         url: Some(format!("https://example.org/{service}/{index}")),
     }
@@ -151,6 +152,14 @@ pub fn home(service: &str) -> Vec<Shelf> {
     ]
 }
 
+/// Полки треков разной длины: проверить раскладку.
+pub fn track_shelves(service: &str) -> Vec<Shelf> {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 18]
+        .iter()
+        .map(|&n| Shelf::tracks(format!("{n}"), tracks_from(service, 0).into_iter().cycle().take(n).collect()))
+        .collect()
+}
+
 pub fn playlists(service: &str) -> Vec<Collection> {
     let list: [(&str, u32, &str); 6] = if service == "spotify" {
         [
@@ -207,4 +216,37 @@ pub fn artist_albums(service: &str, name: &str) -> Vec<Collection> {
     } else {
         Vec::new()
     }
+}
+
+/// Загрузки во всех состояниях. Файлы пустые внутри, но нужного размера.
+pub fn downloads(dir: &std::path::Path) -> std::sync::Arc<kamerton_core::downloads::Store> {
+    use kamerton_core::downloads::{Outcome, Owner, Store};
+    let store = Store::open(dir);
+    store.configure(|c| c.enabled = true);
+    store.set_ready(true);
+    let add = |index: usize, percent: u64, outcome: Option<Outcome>| {
+        let track = track(super::YTMUSIC, index);
+        store.add([track], Owner::Manual);
+        let Some(job) = store.claim() else { return };
+        let len = track_bytes(&job.track);
+        let got = len * percent / 100;
+        if let Ok(file) = std::fs::File::create(&job.part) {
+            let _ = file.set_len(got);
+        }
+        store.progress(&job.track.id, got, Some(len));
+        if let Some(outcome) = outcome {
+            store.release(&job.track.id, outcome, "audio/mp4", None);
+        }
+    };
+    for index in [0, 2, 3, 5] {
+        add(index, 100, Some(Outcome::Done));
+    }
+    add(6, 10, Some(Outcome::Failed));
+    add(1, 42, None);
+    store.add([track(super::YTMUSIC, 4)], Owner::Manual);
+    store
+}
+
+fn track_bytes(track: &Track) -> u64 {
+    track.duration_ms.unwrap_or(200_000) * 32
 }

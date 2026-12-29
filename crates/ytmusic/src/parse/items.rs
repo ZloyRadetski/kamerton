@@ -98,12 +98,21 @@ pub(crate) fn track_count(text: &str) -> Option<u32> {
     })
 }
 
+/// Извлекает компактное число прослушиваний/просмотров: «56 млн прослушиваний» → «56 млн», «1.2B plays» → «1.2B».
+pub(crate) fn play_count(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let lower = trimmed.to_lowercase();
+    let end = ["прослушиван", "просмотр", " play", " view"].iter().filter_map(|w| lower.find(w)).min()?;
+    let value = trimmed[..end].trim();
+    (!value.is_empty() && value.chars().next().is_some_and(|c| c.is_ascii_digit())).then(|| value.to_owned())
+}
+
 /// Служебные куски подзаголовка, которые не являются именем исполнителя.
 fn is_noise(group: &str) -> bool {
     let lower = group.to_lowercase();
     matches!(lower.trim(), "композиция" | "видео" | "трек" | "song" | "video")
         || duration_ms(&lower).is_some()
-        || ["прослушиван", "просмотр", " plays", " views"].iter().any(|w| lower.contains(w))
+        || play_count(group).is_some()
         || lower.trim().parse::<u16>().is_ok()
 }
 
@@ -158,6 +167,13 @@ pub(crate) fn list_item(row: &Value) -> Option<Item> {
     let album = all.iter().find(|r| is_album_link(r));
     let fixed = text(&row["fixedColumns"][0]["musicResponsiveListItemFixedColumnRenderer"]["text"]);
     let duration = duration_ms(&fixed).or_else(|| all.iter().find_map(|r| duration_ms(r["text"].as_str()?)));
+    let plays = (1..array(&row["flexColumns"]).len())
+        .flat_map(|n| groups(array(&column(row, n)["runs"])))
+        .find_map(|g| play_count(&group_text(g)));
+    let added_at = row["playlistItemData"]["voteSortValue"]
+        .as_i64()
+        .or_else(|| row["playlistItemData"]["voteSortValue"].as_str()?.parse().ok())
+        .filter(|&ts| (1_104_537_600..=4_102_444_800).contains(&ts));
 
     Some(Item::Track(Track {
         id: mid(Kind::Track, video),
@@ -166,7 +182,8 @@ pub(crate) fn list_item(row: &Value) -> Option<Item> {
         album: album.and_then(|r| r["text"].as_str()).map(str::to_owned),
         album_id: album.and_then(|r| browse_id(r)).map(|raw| mid(Kind::Album, raw)),
         duration_ms: duration,
-        added_at: None,
+        added_at,
+        plays,
         artwork: artwork(&row["thumbnail"]),
         url: Some(format!("{ORIGIN}/watch?v={video}")),
     }))
@@ -234,6 +251,7 @@ pub(crate) fn tile(tile: &Value) -> Option<Item> {
         .find(|g| g.iter().any(is_artist_link))
         .or_else(|| sub_groups.iter().find(|g| !g.iter().any(is_album_link) && !is_noise(&group_text(g))));
     let album = runs.iter().find(|r| is_album_link(r));
+    let plays = sub_groups.iter().find_map(|g| play_count(&group_text(g)));
     Some(Item::Track(Track {
         id: mid(Kind::Track, video),
         title,
@@ -242,6 +260,7 @@ pub(crate) fn tile(tile: &Value) -> Option<Item> {
         album_id: album.and_then(|r| browse_id(r)).map(|raw| mid(Kind::Album, raw)),
         duration_ms: None,
         added_at: None,
+        plays,
         artwork: art,
         url: Some(format!("{ORIGIN}/watch?v={video}")),
     }))

@@ -50,6 +50,14 @@ impl Language {
 
 /// Определить язык системы по переменным окружения; если неизвестен — английский.
 pub fn system_locale() -> Locale {
+    #[cfg(target_os = "android")]
+    return if crate::android::language() == "ru" { Locale::Ru } else { Locale::En };
+    #[cfg(not(target_os = "android"))]
+    environment_locale()
+}
+
+#[cfg(not(target_os = "android"))]
+fn environment_locale() -> Locale {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var)
             && !val.is_empty()

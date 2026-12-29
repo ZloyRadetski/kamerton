@@ -335,6 +335,7 @@ fn split(text: &str, size: usize) -> Vec<&str> {
 
 pub(crate) const STEP_BROWSER: &str = "browser";
 pub(crate) const STEP_BROWSER_WAIT: &str = "browser_wait";
+pub(crate) const STEP_WINDOW: &str = "window";
 pub(crate) const STEP_OPEN: &str = "open";
 pub(crate) const STEP_COOKIE: &str = "cookie";
 
@@ -379,6 +380,23 @@ pub(crate) fn step_browser_wait(name: &str) -> LoginStep {
         note: Some("Если окно закрылось раньше времени, нажми кнопку ниже, чтобы открыть его снова.".into()),
         action: "Открыть окно заново".into(),
         waits: true,
+    }
+}
+
+pub(crate) fn step_window() -> LoginStep {
+    LoginStep {
+        id: STEP_WINDOW,
+        number: 1,
+        total: 1,
+        title: "Войди в YouTube Music".into(),
+        text: "Откроется страница входа Google. Войди в аккаунт — окно закроется само.".into(),
+        instructions: Vec::new(),
+        link: None,
+        code: None,
+        field: None,
+        note: Some("Пароль вводится на странице Google, Kamerton его не видит. Сам вход хранится на телефоне в зашифрованном виде.".into()),
+        action: "Войти".into(),
+        waits: false,
     }
 }
 

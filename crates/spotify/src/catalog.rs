@@ -4,12 +4,12 @@ use crate::api::Api;
 use kamerton_core::{
     ArtistRef, Artwork, ArtworkSize, Collection, CollectionPage, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection, MediaId,
     Page, Result, SearchResults, Shelf, Track,
+    gate::Group,
 };
 use reqwest::Method;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use tokio::task::JoinSet;
 
 /// Наибольшие `limit`, которые принимает Spotify.
 const SEARCH_LIMIT: &str = "10";
@@ -184,6 +184,7 @@ fn track(dto: TrackDto, album: Option<(&MediaId, &str, &Artwork)>) -> Option<Tra
         album_id,
         duration_ms: dto.duration_ms,
         added_at: None,
+        plays: None,
         artwork: art,
     })
 }
@@ -357,6 +358,24 @@ fn collaborators_from(tracks: &[Track], exclude: &HashSet<String>, limit: usize)
     out
 }
 
+/// Метка для полки «с кем записывался»: сами карточки запрашивает `collaborators_shelf`.
+pub fn collaborators(owner: Option<&MediaId>, tracks: &[Track]) -> Option<String> {
+    let own = owner.map(|id| id.raw.clone()).into_iter().collect();
+    let ids: Vec<String> = collaborators_from(tracks, &own, 6).into_iter().map(|(raw, _)| raw).collect();
+    (!ids.is_empty()).then(|| ids.join(","))
+}
+
+/// Что нужно нижним полкам главной. Лежит в метке продолжения, чтобы не спрашивать верх заново.
+#[derive(Serialize, Deserialize)]
+struct HomeTail {
+    /// По кому искать находки.
+    names: Vec<String>,
+    /// Чьи новинки показать.
+    artists: Vec<String>,
+    /// Эти треки уже знакомы.
+    known: Vec<String>,
+}
+
 /// Наиболее частые имена исполнителей в наборе треков (для радио по плейлисту/альбому).
 fn top_artist_names(tracks: &[Track], limit: usize) -> Vec<String> {
     let mut counts: HashMap<String, (usize, String)> = HashMap::new();
@@ -394,54 +413,43 @@ impl Api {
     }
 
     async fn resolve_tracks(&self, raws: &[String], limit: usize) -> Vec<Track> {
-        let mut set = JoinSet::new();
-        for (pos, raw) in raws.iter().filter(|r| valid(r)).take(limit).cloned().enumerate() {
+        let mut set = Group::default();
+        for raw in raws.iter().filter(|r| valid(r)).take(limit).cloned() {
             let api = self.clone();
             set.spawn(async move {
-                let t = api
+                api
                     .get(&format!("/tracks/{raw}"), &[])
                     .await
                     .ok()
                     .and_then(|v| serde_json::from_value::<TrackDto>(v).ok())
-                    .and_then(|dto| track(dto, None));
-                (pos, t)
+                    .and_then(|dto| track(dto, None))
             });
         }
-        let mut found = Vec::new();
-        while let Some(Ok((pos, Some(t)))) = set.join_next().await {
-            found.push((pos, t));
-        }
-        found.sort_by_key(|(pos, _)| *pos);
-        found.into_iter().map(|(_, t)| t).collect()
+        set.all().await.into_iter().flatten().collect()
     }
 
     async fn resolve_artists(&self, raws: &[String], limit: usize) -> Vec<Collection> {
-        let mut set = JoinSet::new();
-        for (pos, raw) in raws.iter().filter(|r| valid(r)).take(limit).cloned().enumerate() {
+        let mut set = Group::default();
+        for raw in raws.iter().filter(|r| valid(r)).take(limit).cloned() {
             let api = self.clone();
             set.spawn(async move {
-                let c = api
+                api
                     .get(&format!("/artists/{raw}"), &[])
                     .await
                     .ok()
                     .and_then(|v| serde_json::from_value::<Artist>(v).ok())
-                    .and_then(artist_card);
-                (pos, c)
+                    .and_then(artist_card)
             });
         }
-        let mut found = Vec::new();
-        while let Some(Ok((pos, Some(c)))) = set.join_next().await {
-            found.push((pos, c));
-        }
-        found.sort_by_key(|(pos, _)| *pos);
-        found.into_iter().map(|(_, c)| c).collect()
+        set.all().await.into_iter().flatten().collect()
     }
 
     async fn artist_releases(&self, artist_ids: Vec<String>) -> Vec<Collection> {
         if let Some(cached) = self.cached_releases() {
             return cached;
         }
-        let mut set = JoinSet::new();
+        let account = self.account();
+        let mut set = Group::default();
         for raw in artist_ids.into_iter().filter(|r| valid(r)).take(6) {
             let api = self.clone();
             set.spawn(async move {
@@ -462,9 +470,10 @@ impl Api {
                     .collect::<Vec<_>>()
             });
         }
+        let batches = set.all().await;
         let mut seen = HashSet::new();
         let mut dated = Vec::new();
-        while let Some(Ok(batch)) = set.join_next().await {
+        for batch in batches {
             for (date, card) in batch {
                 if seen.insert(card.id.clone()) {
                     dated.push((date, card));
@@ -473,7 +482,7 @@ impl Api {
         }
         dated.sort_by(|a, b| b.0.cmp(&a.0));
         let items: Vec<Collection> = dated.into_iter().take(12).map(|(_, c)| c).collect();
-        if !items.is_empty() {
+        if !items.is_empty() && account == self.account() {
             self.store_releases(items.clone());
         }
         items
@@ -503,8 +512,9 @@ impl Api {
     /// Главная с персональными рекомендациями из личного Web API:
     /// микс из частых треков и совместных исполнителей, новинки подписок, недавнее и топ.
     pub async fn home_feed(&self, chip: Option<&str>, next: Option<&str>) -> Result<HomeFeed> {
-        if next.is_some() {
-            return Ok(HomeFeed::default());
+        if let Some(next) = next {
+            let tail = serde_json::from_str(next).map_err(|_| Error::ServiceChanged("непонятное продолжение главной".into()))?;
+            return Ok(HomeFeed { shelves: self.home_tail(tail).await, ..HomeFeed::default() });
         }
         let range = match chip {
             Some("period:medium") => "medium_term",
@@ -584,37 +594,13 @@ impl Api {
                 .collect()
         };
 
-        let discovery_fut = async {
-            let mut set = JoinSet::new();
-            for name in discovery_names {
-                let api = self.clone();
-                set.spawn(async move { api.tracks_by_artist(&name).await });
-            }
-            let mut buckets = Vec::new();
-            while let Some(Ok(list)) = set.join_next().await {
-                if !list.is_empty() {
-                    buckets.push(list);
-                }
-            }
-            buckets
+        let tail = HomeTail {
+            names: discovery_names,
+            artists: release_artists,
+            known: all_known_tracks.into_iter().map(|t| t.id.raw).collect::<HashSet<_>>().into_iter().collect(),
         };
-        let (discovery_buckets, new_releases) = tokio::join!(discovery_fut, self.artist_releases(release_artists));
 
-        // В «Микс из твоей музыки» первыми идут свежие находки (не из недавних), вперемешку с топом.
-        let recent_ids: HashSet<MediaId> = recent_tracks.iter().map(|t| t.id.clone()).collect();
-        let mut buckets: Vec<Vec<Track>> = discovery_buckets
-            .into_iter()
-            .map(|b| {
-                let (fresh, seen): (Vec<_>, Vec<_>) = b.into_iter().partition(|t| !recent_ids.contains(&t.id));
-                fresh.into_iter().chain(seen).collect()
-            })
-            .collect();
-        if !top_tracks.is_empty() {
-            buckets.push(top_tracks);
-        }
-        if !recent_tracks.is_empty() {
-            buckets.push(recent_tracks);
-        }
+        let buckets: Vec<Vec<Track>> = [top_tracks, recent_tracks].into_iter().filter(|list| !list.is_empty()).collect();
         let mix = interleave_tracks(buckets, &HashSet::new(), 14);
 
         let mut shelves = Vec::new();
@@ -623,9 +609,6 @@ impl Api {
         }
         if !mix.is_empty() {
             shelves.push(Shelf::tracks("@shelf-mix", mix));
-        }
-        if !new_releases.is_empty() {
-            shelves.push(Shelf::collections("@shelf-new-releases", new_releases));
         }
         if !top_artists.is_empty() {
             shelves.push(Shelf::collections("@shelf-top-artists", top_artists));
@@ -647,7 +630,38 @@ impl Api {
         } else {
             Vec::new()
         };
-        Ok(HomeFeed { chips, shelves, next: None })
+        let next = (!tail.names.is_empty() || !tail.artists.is_empty()).then(|| serde_json::to_string(&tail).ok()).flatten();
+        Ok(HomeFeed { chips, shelves, next })
+    }
+
+    /// Нижние полки главной: на них уходит до девяти запросов, поэтому они грузятся, когда до них долистали.
+    async fn home_tail(&self, tail: HomeTail) -> Vec<Shelf> {
+        let finds = async {
+            let mut set = Group::default();
+            for name in tail.names {
+                let api = self.clone();
+                set.spawn(async move { api.tracks_by_artist(&name).await });
+            }
+            set.all().await
+        };
+        let (finds, releases) = tokio::join!(finds, self.artist_releases(tail.artists));
+        let known: HashSet<MediaId> = tail.known.into_iter().map(|raw| MediaId::new("spotify", Kind::Track, raw)).collect();
+        let finds = interleave_tracks(finds.into_iter().filter(|list| !list.is_empty()).collect(), &known, 14);
+        let mut shelves = Vec::new();
+        if !releases.is_empty() {
+            shelves.push(Shelf::collections("@shelf-new-releases", releases));
+        }
+        if !finds.is_empty() {
+            shelves.push(Shelf::tracks("@shelf-discovery", finds));
+        }
+        shelves
+    }
+
+    /// Полка с теми, с кем записывался исполнитель. `ids` — метка из `collaborators`.
+    pub async fn collaborators_shelf(&self, ids: &str) -> Result<Vec<Shelf>> {
+        let ids: Vec<String> = ids.split(',').map(str::to_owned).collect();
+        let cards = self.resolve_artists(&ids, 6).await;
+        Ok(if cards.is_empty() { Vec::new() } else { vec![Shelf::collections("@shelf-collaborators", cards)] })
     }
 
     pub async fn open(&self, id: &MediaId) -> Result<CollectionPage> {
@@ -722,16 +736,6 @@ impl Api {
         let mut shelves = Vec::new();
         if !albums.is_empty() {
             shelves.push(Shelf::collections("@shelf-albums-singles", albums));
-        }
-        // Похожие и совместные исполнители из треков артиста.
-        let mut self_set = HashSet::new();
-        self_set.insert(id.raw.clone());
-        let collab_ids: Vec<String> = collaborators_from(&tracks, &self_set, 6).into_iter().map(|(raw, _)| raw).collect();
-        if !collab_ids.is_empty() {
-            let collabs = self.resolve_artists(&collab_ids, 6).await;
-            if !collabs.is_empty() {
-                shelves.push(Shelf::collections("@shelf-collaborators", collabs));
-            }
         }
         Ok(CollectionPage { info, tracks, next: None, shelves })
     }
@@ -881,12 +885,12 @@ impl Api {
 
         let mut artist_buckets = Vec::new();
         if !artist_names.is_empty() {
-            let mut set = JoinSet::new();
+            let mut set = Group::default();
             for name in artist_names.into_iter().take(3) {
                 let api = self.clone();
                 set.spawn(async move { api.tracks_by_artist(&name).await });
             }
-            while let Some(Ok(list)) = set.join_next().await {
+            for list in set.all().await {
                 if !list.is_empty() {
                     artist_buckets.push(list);
                 }
@@ -919,18 +923,12 @@ impl Api {
 
         let soloist_fut = self.resolve_tracks(soloist_ids, 8);
         let search_tracks_fut = async {
-            let mut set = JoinSet::new();
+            let mut set = Group::default();
             for name in artist_names {
                 let api = self.clone();
                 set.spawn(async move { api.tracks_by_artist(&name).await });
             }
-            let mut buckets = Vec::new();
-            while let Some(Ok(list)) = set.join_next().await {
-                if !list.is_empty() {
-                    buckets.push(list);
-                }
-            }
-            buckets
+            set.all().await.into_iter().filter(|list| !list.is_empty()).collect::<Vec<_>>()
         };
         let albums_fut = async {
             let Some(aid) = primary_id.as_deref() else {
@@ -969,19 +967,9 @@ impl Api {
         exclude.insert(track_id.clone());
         let similar_tracks = interleave_tracks(buckets, &exclude, 16);
 
-        let mut primary_set = HashSet::new();
-        if let Some(aid) = primary_id {
-            primary_set.insert(aid);
-        }
-        let collab_ids: Vec<String> = collaborators_from(&similar_tracks, &primary_set, 6).into_iter().map(|(raw, _)| raw).collect();
-        let collabs = if collab_ids.is_empty() { Vec::new() } else { self.resolve_artists(&collab_ids, 6).await };
-
         let mut shelves = Vec::new();
         if !similar_tracks.is_empty() {
             shelves.push(Shelf::tracks("@shelf-similar-tracks", similar_tracks));
-        }
-        if !collabs.is_empty() {
-            shelves.push(Shelf::collections("@shelf-collaborators", collabs));
         }
         if !albums.is_empty() {
             shelves.push(Shelf::collections("@shelf-albums-singles", albums));

@@ -1,5 +1,36 @@
 // Всё состояние приходит из контроллера, все действия уходят в него.
-import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, ChipItem, LyricsState, LoginFieldKind, ArtistLink } from "types.slint";
+import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, LyricsProviderRow, ChipItem, LyricsState, LoginFieldKind, ArtistLink, LoadState, Turn, ColLayout } from "types.slint";
+
+// Обложка нажатой карточки летит на своё место в шапке открытой страницы.
+export global Flight {
+    out property <length> x;
+    out property <length> y;
+    out property <length> width;
+    out property <length> height;
+    out property <length> radius;
+    out property <int> cover;
+    out property <bool> active;
+    private property <int> key: -1;
+    private property <duration> at;
+    public function take(key: int, x: length, y: length, width: length, height: length, radius: length, cover: int) {
+        root.key = key;
+        root.x = x;
+        root.y = y;
+        root.width = width;
+        root.height = height;
+        root.radius = radius;
+        root.cover = cover;
+        root.at = animation-tick();
+    }
+    // Открылась ли именно та карточка, на которую нажали.
+    public function start(opened: int) {
+        root.active = opened >= 0 && opened == root.key && animation-tick() - root.at < 1500ms;
+        root.key = -1;
+    }
+    public function stop() {
+        root.active = false;
+    }
+}
 
 export global Nav {
     in property <Screen> screen: Screen.home;
@@ -16,11 +47,62 @@ export global Nav {
     in property <bool> can-go-back;
     in property <string> service-name;
     in property <string> context;
+    // Смена страницы: `turn-t` идёт от 0 до 1 с замедлением, `turn-fade` — проявление.
+    out property <Turn> turn;
+    out property <bool> turning;
+    out property <duration> turn-clock: root.turning ? animation-tick() : 0ms;
+    private property <bool> turn-first;
+    private property <duration> turn-from;
+    private property <float> turn-linear: !root.turning ? 1.0
+        : root.turn-first ? 0.0
+        : clamp((root.turn-clock - root.turn-from) / 360ms, 0.0, 1.0);
+    out property <float> turn-t: 1.0 - pow(1.0 - root.turn-linear, 4.0);
+    // Не совсем с нуля: полностью прозрачное не рисуется, и тяжёлый первый кадр пришёлся бы на начало движения.
+    out property <float> turn-fade: 0.01 + 0.99 * min(1.0, root.turn-linear * 2.0);
+    // Когда в последний раз переставляли карточки: старые строки при прокрутке не оживают снова.
+    private property <duration> stirred: -10s;
+    public function begin-turn(kind: Turn) {
+        root.turn = kind;
+        root.turn-first = true;
+        root.turning = true;
+        if kind == Turn.forward {
+            Flight.start(root.opened-card);
+        } else {
+            Flight.stop();
+        }
+    }
+    // Отсчёт идёт со второго кадра: первый строит страницу и бывает долгим.
+    public function tick-turn() {
+        if !root.turning { return; }
+        if root.turn-first {
+            root.turn-from = animation-tick();
+            root.turn-first = false;
+        } else if root.turn-linear >= 1.0 {
+            root.turning = false;
+        }
+    }
+    public function stir() {
+        root.stirred = animation-tick();
+    }
+    public function is-stirred() -> bool {
+        return animation-tick() - root.stirred < 400ms;
+    }
     callback go(Screen);
     callback back();
     callback open-player(bool);
     callback toggle-lyrics-size();
     callback resized(length, length);
+    // На телефоне Slint сам ссылки не открывает.
+    callback open-external(string);
+    // Короткий тактильный отклик на телефоне (долгое нажатие).
+    callback haptic();
+    public function open-link(url: string) {
+        if Platform.os == OperatingSystemType.android {
+            root.open-external(url);
+        } else {
+            Platform.open-url(url);
+        }
+    }
 }
 
 export global Page {
@@ -29,8 +111,12 @@ export global Page {
     // Растёт, когда список надо показать с другого места.
     in property <bool> can-clear;
     in property <bool> can-radio;
-    in property <bool> autoplay;
     in property <bool> page-blocked;
+    in property <bool> can-download;
+    // Открытый список хранится на диске целиком.
+    in property <bool> kept;
+    in property <bool> unfinished;
+    callback download();
     in property <int> scroll-request;
     in property <length> scroll-target;
     in property <ErrorKind> error-kind;
@@ -40,6 +126,7 @@ export global Page {
     in-out property <int> drag-from: -1;
     in-out property <int> drag-to: -1;
     in property <int> queue-len;
+    in property <bool> hide-album;
     callback fix(ErrorFix);
     callback scrolled(length);
     // Номер строки и куда: альбом — -1, исполнители — с нуля.
@@ -55,8 +142,7 @@ export global Page {
     callback page-radio();
     // Заблокировать / разблокировать исполнителя на его странице.
     callback block-page-artist();
-    callback toggle-autoplay();
-    // 0 — как в сервисе, 1 — название, 2 — исполнитель, 3 — альбом, 4 — добавлен, 5 — длительность.
+    // 0 — как в сервисе, 1 — название, 2 — исполнитель, 3 — альбом, 4 — добавлен, 5 — длительность, 6 — прослушивания.
     callback sort(int);
     callback open-card(int);
     callback play-card(int);
@@ -113,6 +199,8 @@ export global Player {
     in property <bool> recommended;
     in property <bool> liked;
     in property <bool> can-like;
+    // В любимые или хотя бы в плейлист.
+    in property <bool> can-save;
     in property <bool> shuffle;
     in property <int> repeat;
     in property <float> progress;
@@ -123,9 +211,15 @@ export global Player {
     in property <int> line: -1;
     in property <LyricsState> lyrics-state;
     in property <string> lyrics-source;
+    // Растёт, когда приходит другой текст.
+    in property <int> lyrics-stamp;
     callback toggle();
     callback next();
     callback previous();
+    // Именно прошлый трек, а не начало текущего.
+    callback previous-track();
+    // Куда сохранить: правый верхний угол кнопки.
+    callback save(length, length);
     callback seek(float);
     callback seek-by(int);
     callback like();
@@ -133,6 +227,59 @@ export global Player {
     callback cycle-repeat();
     callback set-volume(float);
     callback line-clicked(int);
+}
+
+// Смена трека: старый уезжает, новый приезжает на его место. Что играло до этого, помним здесь.
+export global Swap {
+    out property <bool> running;
+    out property <string> title;
+    out property <string> artist;
+    out property <int> cover;
+    // Откуда едет новый: 1 — справа (следующий), -1 — слева (прошлый).
+    out property <int> side: 1;
+    // Когда началась последняя смена.
+    out property <duration> at: -10s;
+    out property <duration> clock: root.running ? animation-tick() : 0ms;
+    private property <float> progress;
+    private property <bool> first;
+    private property <duration> from;
+    private property <float> linear: !root.running ? 1.0
+        : root.first ? 0.0 : clamp((root.clock - root.from) / 580ms, 0.0, 1.0);
+    out property <float> t: 1.0 - pow(1.0 - root.linear, 3.0);
+    // Старые надписи успевают погаснуть раньше, чем проступят новые.
+    out property <float> gone: max(0.0, 1.0 - root.linear * 4.0);
+    out property <float> come: 0.01 + 0.99 * clamp(root.linear * 2.5 - 0.3, 0.0, 1.0);
+    // Полоса перемотки не прыгает, а стекает к началу нового трека.
+    out property <float> shown-progress: Player.progress + (root.progress - Player.progress) * (1.0 - root.t);
+    // Зовётся до того, как в Player попадёт новый трек.
+    public function begin(back: bool) {
+        root.title = Player.title;
+        root.artist = Player.artist;
+        root.cover = Player.cover;
+        root.progress = Player.progress;
+        root.side = back ? -1 : 1;
+        root.at = animation-tick();
+        root.first = true;
+        root.running = true;
+    }
+    // Как у страниц: отсчёт идёт со второго кадра.
+    public function tick() {
+        if !root.running { return; }
+        if root.first {
+            root.from = animation-tick();
+            root.first = false;
+        } else if root.linear >= 1.0 {
+            root.running = false;
+        }
+    }
+}
+
+// Клип или анимированная обложка поверх обычной.
+export global Video {
+    in property <image> frame;
+    in property <bool> on;
+    // Клип показываем целиком, обложку — на всю рамку.
+    in property <bool> whole;
 }
 
 export global Sidebar {
@@ -145,8 +292,12 @@ export global Settings {
     in property <[ServiceRow]> unconnected;
     in property <[ServiceRow]> accounts;
     in property <bool> tint: true;
+    in property <bool> autoplay: true;
     in property <bool> words: true;
-    in property <bool> netease: true;
+    in property <bool> has-clips;
+    in property <bool> clips: true;
+    in property <bool> motion: true;
+    in property <[LyricsProviderRow]> lyrics-providers;
     in property <bool> has-lyrics: true;
     // 0 — auto, 1 — ru, 2 — en.
     in property <int> language;
@@ -161,8 +312,12 @@ export global Settings {
     callback connect(string);
     callback logout(string);
     callback toggle-tint();
+    callback toggle-autoplay();
     callback toggle-words();
-    callback toggle-netease();
+    callback toggle-clips();
+    callback toggle-motion();
+    callback toggle-lyrics-provider(string);
+    callback move-lyrics-provider(string, int);
     callback toggle-block-featured();
     callback unblock(string);
     callback set-language(int);
@@ -174,6 +329,7 @@ export global SortMenu {
     in property <bool> collections;
     in property <bool> has-album;
     in property <bool> has-added;
+    in property <bool> has-plays;
     in property <bool> has-author;
     in property <int> active;
     in property <bool> reversed;
@@ -182,6 +338,309 @@ export global SortMenu {
     callback open-at(length, length);
     callback pick(int);
     callback close();
+}
+
+// Настройки видимости и ширины колонок треков на ПК.
+export global TrackColumns {
+    in-out property <bool> show-artist: true;
+    in-out property <bool> show-album: true;
+    in-out property <bool> show-added: false;
+    in-out property <bool> show-duration: true;
+    in-out property <bool> show-plays: true;
+
+    in-out property <float> w-title: 300.0;
+    in-out property <float> w-artist: 180.0;
+    in-out property <float> w-album: 180.0;
+    in-out property <float> w-added: 115.0;
+    in-out property <float> w-duration: 76.0;
+    in-out property <float> w-plays: 136.0;
+
+    in property <bool> menu-open;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+
+    // Снимок состояния на момент начала перетаскивания разделителя.
+    private property <float> snap-c0;
+    private property <float> snap-c1;
+    private property <float> snap-c2;
+    private property <float> snap-c3;
+    private property <float> snap-c4;
+    private property <float> snap-c5;
+    private property <float> snap-w0;
+    private property <float> snap-w1;
+    private property <float> snap-w2;
+    private property <float> snap-w3;
+    private property <float> snap-w4;
+    private property <float> snap-w5;
+    private property <float> snap-vis-w;
+
+    callback open-menu(length, length);
+    callback close-menu();
+    // 1 — исполнитель, 2 — альбом, 3 — добавлен, 4 — время, 5 — прослушивания.
+    callback toggle(int);
+    callback reset();
+    callback save-widths(float, float, float, float, float, float);
+
+    public pure function layout(table-w: length, hide-album: bool) -> ColLayout {
+        let tw = max(1.0, table-w / 1px);
+        let v1 = root.show-artist;
+        let v2 = root.show-album && !hide-album;
+        let v3 = root.show-added;
+        let v4 = root.show-duration;
+        let v5 = root.show-plays;
+
+        let m0 = 130.0;
+        let m1 = v1 ? 80.0 : 0.0;
+        let m2 = v2 ? 80.0 : 0.0;
+        let m3 = v3 ? 76.0 : 0.0;
+        let m4 = v4 ? 64.0 : 0.0;
+        let m5 = v5 ? 76.0 : 0.0;
+        let m-sum = m0 + m1 + m2 + m3 + m4 + m5;
+
+        let u0 = max(1.0, root.w-title);
+        let u1 = v1 ? max(1.0, root.w-artist) : 0.0;
+        let u2 = v2 ? max(1.0, root.w-album) : 0.0;
+        let u3 = v3 ? max(1.0, root.w-added) : 0.0;
+        let u4 = v4 ? max(1.0, root.w-duration) : 0.0;
+        let u5 = v5 ? max(1.0, root.w-plays) : 0.0;
+        let u-sum = u0 + u1 + u2 + u3 + u4 + u5;
+
+        let p0 = tw * u0 / u-sum;
+        let p1 = v1 ? tw * u1 / u-sum : 0.0;
+        let p2 = v2 ? tw * u2 / u-sum : 0.0;
+        let p3 = v3 ? tw * u3 / u-sum : 0.0;
+        let p4 = v4 ? tw * u4 / u-sum : 0.0;
+        let p5 = v5 ? tw * u5 / u-sum : 0.0;
+
+        let pin0 = p0 < m0;
+        let pin1 = v1 && p1 < m1;
+        let pin2 = v2 && p2 < m2;
+        let pin3 = v3 && p3 < m3;
+        let pin4 = v4 && p4 < m4;
+        let pin5 = v5 && p5 < m5;
+        let pm1 = (pin0 ? m0 : 0.0) + (pin1 ? m1 : 0.0) + (pin2 ? m2 : 0.0) + (pin3 ? m3 : 0.0) + (pin4 ? m4 : 0.0) + (pin5 ? m5 : 0.0);
+        let rw1 = max(0.0, tw - pm1);
+        let ru1 = (pin0 ? 0.0 : u0) + (pin1 ? 0.0 : u1) + (pin2 ? 0.0 : u2) + (pin3 ? 0.0 : u3) + (pin4 ? 0.0 : u4) + (pin5 ? 0.0 : u5);
+        let q0 = pin0 ? m0 : (ru1 > 0.0 ? rw1 * u0 / ru1 : m0);
+        let q1 = !v1 ? 0.0 : pin1 ? m1 : (ru1 > 0.0 ? rw1 * u1 / ru1 : m1);
+        let q2 = !v2 ? 0.0 : pin2 ? m2 : (ru1 > 0.0 ? rw1 * u2 / ru1 : m2);
+        let q3 = !v3 ? 0.0 : pin3 ? m3 : (ru1 > 0.0 ? rw1 * u3 / ru1 : m3);
+        let q4 = !v4 ? 0.0 : pin4 ? m4 : (ru1 > 0.0 ? rw1 * u4 / ru1 : m4);
+        let q5 = !v5 ? 0.0 : pin5 ? m5 : (ru1 > 0.0 ? rw1 * u5 / ru1 : m5);
+
+        let k0 = pin0 || q0 < m0;
+        let k1 = pin1 || (v1 && q1 < m1);
+        let k2 = pin2 || (v2 && q2 < m2);
+        let k3 = pin3 || (v3 && q3 < m3);
+        let k4 = pin4 || (v4 && q4 < m4);
+        let k5 = pin5 || (v5 && q5 < m5);
+        let pm2 = (k0 ? m0 : 0.0) + (k1 ? m1 : 0.0) + (k2 ? m2 : 0.0) + (k3 ? m3 : 0.0) + (k4 ? m4 : 0.0) + (k5 ? m5 : 0.0);
+        let rw2 = max(0.0, tw - pm2);
+        let ru2 = (k0 ? 0.0 : u0) + (k1 ? 0.0 : u1) + (k2 ? 0.0 : u2) + (k3 ? 0.0 : u3) + (k4 ? 0.0 : u4) + (k5 ? 0.0 : u5);
+
+        let tight = tw <= m-sum;
+        let sc = tw / max(1.0, m-sum);
+        let c1 = tight ? m1 * sc : (!v1 ? 0.0 : k1 ? m1 : (ru2 > 0.0 ? rw2 * u1 / ru2 : m1));
+        let c2 = tight ? m2 * sc : (!v2 ? 0.0 : k2 ? m2 : (ru2 > 0.0 ? rw2 * u2 / ru2 : m2));
+        let c3 = tight ? m3 * sc : (!v3 ? 0.0 : k3 ? m3 : (ru2 > 0.0 ? rw2 * u3 / ru2 : m3));
+        let c4 = tight ? m4 * sc : (!v4 ? 0.0 : k4 ? m4 : (ru2 > 0.0 ? rw2 * u4 / ru2 : m4));
+        let c5 = tight ? m5 * sc : (!v5 ? 0.0 : k5 ? m5 : (ru2 > 0.0 ? rw2 * u5 / ru2 : m5));
+        let c0 = max(0.0, tw - c1 - c2 - c3 - c4 - c5);
+
+        let x1 = c0;
+        let x2 = x1 + c1;
+        let x3 = x2 + c2;
+        let x4 = x3 + c3;
+        let x5 = x4 + c4;
+
+        return {
+            title-w: c0 * 1px,
+            artist-x: x1 * 1px,
+            artist-w: c1 * 1px,
+            album-x: x2 * 1px,
+            album-w: c2 * 1px,
+            added-x: x3 * 1px,
+            added-w: c3 * 1px,
+            duration-x: x4 * 1px,
+            duration-w: c4 * 1px,
+            plays-x: x5 * 1px,
+            plays-w: c5 * 1px,
+        };
+    }
+
+    public function begin-drag(table-w: length, hide-album: bool) {
+        let lay = root.layout(table-w, hide-album);
+        let v1 = root.show-artist;
+        let v2 = root.show-album && !hide-album;
+        let v3 = root.show-added;
+        let v4 = root.show-duration;
+        let v5 = root.show-plays;
+        root.snap-c0 = lay.title-w / 1px;
+        root.snap-c1 = lay.artist-w / 1px;
+        root.snap-c2 = lay.album-w / 1px;
+        root.snap-c3 = lay.added-w / 1px;
+        root.snap-c4 = lay.duration-w / 1px;
+        root.snap-c5 = lay.plays-w / 1px;
+        root.snap-w0 = root.w-title;
+        root.snap-w1 = root.w-artist;
+        root.snap-w2 = root.w-album;
+        root.snap-w3 = root.w-added;
+        root.snap-w4 = root.w-duration;
+        root.snap-w5 = root.w-plays;
+        root.snap-vis-w = root.w-title
+            + (v1 ? root.w-artist : 0.0)
+            + (v2 ? root.w-album : 0.0)
+            + (v3 ? root.w-added : 0.0)
+            + (v4 ? root.w-duration : 0.0)
+            + (v5 ? root.w-plays : 0.0);
+    }
+
+    public function drag-by(left-col: int, dx: length, table-w: length, hide-album: bool) {
+        let tw = max(1.0, table-w / 1px);
+        let v1 = root.show-artist;
+        let v2 = root.show-album && !hide-album;
+        let v3 = root.show-added;
+        let v4 = root.show-duration;
+        let v5 = root.show-plays;
+
+        let raw-m0 = 130.0;
+        let raw-m1 = v1 ? 80.0 : 0.0;
+        let raw-m2 = v2 ? 80.0 : 0.0;
+        let raw-m3 = v3 ? 76.0 : 0.0;
+        let raw-m4 = v4 ? 64.0 : 0.0;
+        let raw-m5 = v5 ? 76.0 : 0.0;
+        let raw-sum = raw-m0 + raw-m1 + raw-m2 + raw-m3 + raw-m4 + raw-m5;
+        let m-scale = tw < raw-sum ? tw / max(1.0, raw-sum) : 1.0;
+        let m0 = raw-m0 * m-scale;
+        let m1 = raw-m1 * m-scale;
+        let m2 = raw-m2 * m-scale;
+        let m3 = raw-m3 * m-scale;
+        let m4 = raw-m4 * m-scale;
+        let m5 = raw-m5 * m-scale;
+
+        let s0 = root.snap-c0;
+        let s1 = root.snap-c1;
+        let s2 = root.snap-c2;
+        let s3 = root.snap-c3;
+        let s4 = root.snap-c4;
+        let s5 = root.snap-c5;
+        let d = dx / 1px;
+
+        let right-col = (left-col < 1 && v1) ? 1
+            : (left-col < 2 && v2) ? 2
+            : (left-col < 3 && v3) ? 3
+            : (left-col < 4 && v4) ? 4
+            : (left-col < 5 && v5) ? 5
+            : -1;
+        if right-col < 0 { return; }
+
+        let factor = root.snap-vis-w / tw;
+        if d >= 0.0 {
+            let t1 = left-col < 1 ? min(d, max(0.0, s1 - m1)) : 0.0;
+            let r1 = d - t1;
+            let t2 = left-col < 2 ? min(r1, max(0.0, s2 - m2)) : 0.0;
+            let r2 = r1 - t2;
+            let t3 = left-col < 3 ? min(r2, max(0.0, s3 - m3)) : 0.0;
+            let r3 = r2 - t3;
+            let t4 = left-col < 4 ? min(r3, max(0.0, s4 - m4)) : 0.0;
+            let r4 = r3 - t4;
+            let t5 = left-col < 5 ? min(r4, max(0.0, s5 - m5)) : 0.0;
+            let moved = t1 + t2 + t3 + t4 + t5;
+
+            let n0 = s0 + (left-col == 0 ? moved : 0.0);
+            let n1 = s1 + (left-col == 1 ? moved : -t1);
+            let n2 = s2 + (left-col == 2 ? moved : -t2);
+            let n3 = s3 + (left-col == 3 ? moved : -t3);
+            let n4 = s4 + (left-col == 4 ? moved : -t4);
+            let n5 = s5 - t5;
+
+            root.w-title = max(10.0, n0 * factor);
+            if v1 { root.w-artist = max(10.0, n1 * factor); }
+            if v2 { root.w-album = max(10.0, n2 * factor); }
+            if v3 { root.w-added = max(10.0, n3 * factor); }
+            if v4 { root.w-duration = max(10.0, n4 * factor); }
+            if v5 { root.w-plays = max(10.0, n5 * factor); }
+        } else {
+            let need = -d;
+            let u4 = left-col >= 4 ? min(need, max(0.0, s4 - m4)) : 0.0;
+            let q4 = need - u4;
+            let u3 = left-col >= 3 ? min(q4, max(0.0, s3 - m3)) : 0.0;
+            let q3 = q4 - u3;
+            let u2 = left-col >= 2 ? min(q3, max(0.0, s2 - m2)) : 0.0;
+            let q2 = q3 - u2;
+            let u1 = left-col >= 1 ? min(q2, max(0.0, s1 - m1)) : 0.0;
+            let q1 = q2 - u1;
+            let u0 = min(q1, max(0.0, s0 - m0));
+            let moved = u4 + u3 + u2 + u1 + u0;
+
+            let n0 = s0 - u0;
+            let n1 = s1 + (right-col == 1 ? moved : -u1);
+            let n2 = s2 + (right-col == 2 ? moved : -u2);
+            let n3 = s3 + (right-col == 3 ? moved : -u3);
+            let n4 = s4 + (right-col == 4 ? moved : -u4);
+            let n5 = s5 + (right-col == 5 ? moved : 0.0);
+
+            root.w-title = max(10.0, n0 * factor);
+            if v1 { root.w-artist = max(10.0, n1 * factor); }
+            if v2 { root.w-album = max(10.0, n2 * factor); }
+            if v3 { root.w-added = max(10.0, n3 * factor); }
+            if v4 { root.w-duration = max(10.0, n4 * factor); }
+            if v5 { root.w-plays = max(10.0, n5 * factor); }
+        }
+    }
+
+    public function finish-drag() {
+        root.save-widths(root.w-title, root.w-artist, root.w-album, root.w-added, root.w-duration, root.w-plays);
+    }
+
+    public function cancel-drag() {
+        root.w-title = root.snap-w0;
+        root.w-artist = root.snap-w1;
+        root.w-album = root.snap-w2;
+        root.w-added = root.snap-w3;
+        root.w-duration = root.snap-w4;
+        root.w-plays = root.snap-w5;
+    }
+}
+
+// Загрузки активного сервиса: настройки, сводка и открытый вопрос.
+export global Downloads {
+    in property <bool> available;
+    in property <bool> tab;
+    in property <bool> enabled;
+    in property <bool> auto;
+    in property <int> count;
+    in property <int> limit;
+    in property <[string]> limits;
+    in property <bool> paused;
+    in property <bool> waiting;
+    in property <bool> failed;
+    in property <bool> any;
+    in property <bool> stuck;
+    in property <bool> moving;
+    in property <string> title;
+    in property <string> size;
+    in property <float> used;
+    in property <string> note;
+    in property <string> folder;
+    in property <bool> can-folder;
+    in property <bool> confirm-clear;
+    in property <bool> prompt;
+    in property <string> prompt-title;
+    in property <string> prompt-text;
+    in property <string> prompt-action;
+    in property <bool> prompt-discard;
+    callback toggle();
+    callback pause();
+    callback retry();
+    callback clear();
+    callback toggle-auto();
+    callback set-count(int);
+    callback set-limit(int);
+    callback choose-folder();
+    callback reset-folder();
+    callback answer(bool);
+    callback discard();
 }
 
 export global ClosePrompt {
@@ -245,8 +704,17 @@ export global Menu {
     in property <string> url;
     in property <string> open-label;
     in property <bool> picking;
+    // Открыто кнопкой «Сохранить»: над плейлистами нужны и любимые.
+    in property <bool> saving;
     in property <bool> loading;
     in property <[PlaylistItem]> playlists;
+    in property <bool> can-download;
+    in property <LoadState> load;
+    in property <bool> kept;
+    in property <bool> unfinished;
+    callback download();
+    callback undownload();
+    callback retry-download();
     callback close();
     callback play-next();
     callback enqueue();
@@ -266,6 +734,7 @@ export global Menu {
 }
 
 export global Toast {
+    in property <bool> open;
     in property <string> text;
     in property <ErrorKind> error-kind;
     in property <bool> is-error;

@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/player", "crates/ytmusic", "crates/spotify", "app"]
+exclude = ["vendor"]
+
+# Копия Slint 1.19.1 с правками для касаний, см. vendor/README.md.
+[patch.crates-io]
+i-slint-core = { path = "vendor/i-slint-core" }
 
 [workspace.package]
 version = "0.1.0"

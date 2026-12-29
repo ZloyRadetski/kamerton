@@ -1,73 +1,234 @@
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
-import { Press, RoundButton, PillButton, Cover, Slider, Label, LinkText, ArtistLinks } from "widgets.slint";
+import { Press, RoundButton, PillButton, Cover, Slider, Label, LinkText, ArtistLinks, ScrollThumb } from "widgets.slint";
 import { LyricsState, Screen } from "types.slint";
 import { Strings } from "strings.slint";
-import { Nav, Player } from "state.slint";
+import { Nav, Player, Swap, Video } from "state.slint";
+
+// Обложка играющего трека: новая наезжает на старую внутри той же рамки.
+component TrackCover inherits Rectangle {
+    in property <length> radius;
+    in property <length> art-size: self.width;
+    // Без движения: мини-плеер уже перелистнули пальцем.
+    in property <bool> still;
+    // Большая обложка, на которой идёт клип или анимация.
+    in property <bool> live;
+    private property <bool> moving: Swap.running && !root.still;
+    border-radius: root.radius;
+    clip: true;
+    if root.moving: Cover {
+        x: -0.3 * Swap.side * Swap.t * root.width;
+        width: root.width;
+        height: root.height;
+        art-size: root.art-size;
+        cover: Swap.cover;
+        Rectangle {
+            background: #000000;
+            opacity: 0.45 * Swap.t;
+        }
+    }
+    Cover {
+        x: root.moving ? Swap.side * (1.0 - Swap.t) * root.width : 0px;
+        width: root.width;
+        height: root.height;
+        art-size: root.art-size;
+        cover: Player.cover;
+    }
+    Rectangle {
+        width: root.width;
+        height: root.height;
+        opacity: root.live && Video.on ? 1.0 : 0.0;
+        visible: self.opacity > 0.0;
+        animate opacity { duration: root.live && Video.on ? 400ms : 180ms; easing: ease-out; }
+        background: Video.whole ? #000000a6 : transparent;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: Video.frame;
+            image-fit: Video.whole ? ImageFit.contain : ImageFit.cover;
+            accessible-role: none;
+        }
+    }
+}
 
 component Lyrics inherits Rectangle {
     in property <length> font-size;
     in property <length> line-height;
+    in property <bool> interactive: true;
+    // Виден ли плеер: при открытии строки тоже появляются по очереди.
+    in property <bool> seen: true;
     private property <bool> synced: Player.lyrics-state == LyricsState.synced;
-    private property <length> target;
+    private property <length> target-y;
+    private property <length> target-h: root.line-height;
+    private property <bool> can-up: view.content-y < -2px;
+    private property <bool> can-down: view.content-height > view.height + 2px
+        && -view.content-y < view.content-height - view.height - 2px;
+    private property <length> fade-top: clamp(view.height * 0.18, 16px, 28px);
+    private property <length> fade-bottom: clamp(view.height * 0.24, 20px, 36px);
     clip: true;
-    // Высота кратна строке, чтобы снизу не торчала половина.
-    view := Flickable {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: root.synced ? max(root.line-height, floor(parent.height / root.line-height) * root.line-height) : parent.height;
-        content-width: self.width;
-        content-height: max(self.height, column.preferred-height);
-        animate content-y { duration: 240ms; easing: ease-out; }
-        column := VerticalLayout {
-            alignment: start;
-            width: view.width;
-            for text[i] in Player.lyrics: Rectangle {
-                private property <bool> current: root.synced && i == Player.line;
-                private property <length> at: self.current ? self.y : -1px;
-                changed at => {
-                    if self.at >= 0 { root.target = self.at; }
-                }
-                init => {
-                    if self.current { root.target = self.y; }
-                }
-                min-height: root.line-height;
-                VerticalLayout {
-                    alignment: center;
-                    padding-top: 4px;
-                    padding-bottom: 4px;
-                    Text {
-                        text: text;
-                        color: current ? Theme.text : root.synced ? Theme.faded : Theme.soft;
-                        font-size: root.font-size;
-                        font-weight: 700;
-                        letter-spacing: self.font-size * -0.01;
-                        wrap: word-wrap;
-                    }
-                }
-                if root.synced: TouchArea {
-                    mouse-cursor: pointer;
-                    clicked => { Player.line-clicked(i); }
-                }
-            }
-            if Player.lyrics-state == LyricsState.synced || Player.lyrics-state == LyricsState.plain: Label {
-                height: self.preferred-height + 16px;
-                text: Player.lyrics-source;
-                color: Theme.faded;
-                font-size: 12px;
-            }
+
+    // Строки появляются одна за другой, сверху вниз, начиная с первой видимой.
+    private property <bool> revealing;
+    private property <bool> reveal-first;
+    private property <duration> reveal-from;
+    private property <length> reveal-top;
+    private property <duration> reveal-clock: root.revealing ? animation-tick() : 0ms;
+    private property <duration> revealed: !root.revealing ? 10s
+        : root.reveal-first ? 0ms : root.reveal-clock - root.reveal-from;
+    // Пока ничего ещё не проступило, список встаёт на место без прокрутки.
+    private property <bool> placing: root.revealed < 60ms;
+    function reveal() {
+        if Player.lyrics.length == 0 {
+            root.revealing = false;
+            return;
+        }
+        root.reveal-first = true;
+        root.revealing = true;
+        root.settle();
+    }
+    function settle() {
+        root.reveal-top = root.synced ? root.offset : 0px;
+        view.content-y = -root.reveal-top;
+    }
+    changed reveal-clock => {
+        if !root.revealing { return; }
+        if root.reveal-first {
+            root.reveal-from = animation-tick();
+            root.reveal-first = false;
+            root.settle();
+        } else if root.revealed > 1200ms {
+            root.revealing = false;
         }
     }
-    // Прокрутка кратна строке; подпись источника внизу сама по себе прокрутку не включает.
-    property <length> end: ceil(max(0px, view.content-height - view.height - 32px) / self.line-height) * self.line-height;
-    property <length> offset: max(0px, min(self.target - self.line-height, self.end));
+    init => { root.reveal(); }
+    property <int> stamp: Player.lyrics-stamp;
+    changed stamp => { root.reveal(); }
+    changed seen => {
+        if root.seen { root.reveal(); }
+    }
+
+    lyrics-hover := TouchArea {
+        view := Flickable {
+            interactive: root.interactive;
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: max(self.height, column.preferred-height);
+            animate content-y { duration: lyrics-thumb.pressed || root.placing ? 0ms : 520ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            column := VerticalLayout {
+                alignment: start;
+                width: view.width;
+                for text[i] in Player.lyrics: Rectangle {
+                    private property <bool> current: root.synced && i == Player.line;
+                    private property <bool> past: root.synced && Player.line >= 0 && i < Player.line;
+                    private property <length> at: self.current ? self.y : -1px;
+                    private property <length> span: self.current ? self.height : -1px;
+                    changed at => {
+                        if self.at >= 0 {
+                            root.target-y = self.at;
+                            root.target-h = self.height;
+                        }
+                    }
+                    changed span => {
+                        if self.span >= 0 { root.target-h = self.span; }
+                    }
+                    init => {
+                        if self.current {
+                            root.target-y = self.y;
+                            root.target-h = self.height;
+                        }
+                    }
+                    // Перенесённая строка занимает две высоты: words стоит со своим y, сам он ряд не раздвинет.
+                    min-height: max(root.line-height, words.preferred-height);
+                    private property <float> order: !root.revealing ? 0.0
+                        : clamp((self.y + self.height - root.reveal-top) / root.line-height - 1.0, 0.0, 14.0);
+                    private property <float> born: 1.0 - pow(1.0 - clamp((root.revealed - self.order * 50ms) / 440ms, 0.0, 1.0), 3.0);
+                    // Строка подрастает, когда до неё дошла песня; на перенос слов это не влияет.
+                    private property <float> grow: self.current || !root.synced ? 1.0 : 0.94;
+                    animate grow { duration: 420ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                    words := VerticalLayout {
+                        y: (1.0 - born) * 22px;
+                        width: parent.width;
+                        height: parent.height;
+                        opacity: born;
+                        transform-origin: { x: 0px, y: self.height / 2 };
+                        transform-scale: grow;
+                        alignment: center;
+                        padding-top: root.font-size <= 16px ? 3px : 4px;
+                        padding-bottom: root.font-size <= 16px ? 3px : 4px;
+                        Text {
+                            text: text;
+                            color: current ? Theme.text
+                                : past ? Theme.faded.with-alpha(0.62)
+                                : root.synced ? Theme.faded : Theme.soft;
+                            animate color { duration: 360ms; easing: ease-out; }
+                            font-size: root.font-size;
+                            font-weight: 700;
+                            letter-spacing: self.font-size * -0.01;
+                            wrap: word-wrap;
+                        }
+                    }
+                    if root.synced: TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { Player.line-clicked(i); }
+                    }
+                }
+                if Player.lyrics-state == LyricsState.synced || Player.lyrics-state == LyricsState.plain: Label {
+                    height: self.preferred-height + 16px;
+                    opacity: clamp((root.revealed - 500ms) / 440ms, 0.0, 1.0);
+                    text: Player.lyrics-source;
+                    color: Theme.faded;
+                    font-size: 12px;
+                }
+            }
+        }
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: root.fade-top;
+            background: @linear-gradient(180deg, Theme.panel 0%, Theme.panel.with-alpha(0.0) 100%);
+            opacity: root.can-up ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; }
+        }
+        Rectangle {
+            x: 0;
+            y: parent.height - self.height;
+            width: parent.width;
+            height: root.fade-bottom;
+            background: @linear-gradient(180deg, Theme.panel.with-alpha(0.0) 0%, Theme.panel 100%);
+            opacity: root.can-down ? 1.0 : 0.0;
+            animate opacity { duration: 150ms; }
+        }
+        lyrics-thumb := ScrollThumb {
+            x: parent.width - self.width;
+            y: 0;
+            offset: view.content-y;
+            content-length: view.content-height;
+            draggable: Nav.wide;
+            near: lyrics-hover.has-hover;
+            height: view.height;
+            quiet: root.synced;
+            scroll-to(y) => { view.content-y = y; }
+        }
+    }
+    // Активная строка держится в чистой зоне с учётом её реальной высоты при переносе.
+    property <length> max-scroll: max(0px, view.content-height - view.height);
+    property <length> offset: Player.line < 0
+        ? 0px
+        : clamp(self.target-y + self.target-h / 2 - view.height * 0.45, 0px, self.max-scroll);
     changed offset => {
-        if self.synced { view.content-y = -self.offset; }
+        if self.synced {
+            if self.placing { self.reveal-top = self.offset; }
+            view.content-y = -self.offset;
+        }
     }
     property <string> track: Player.id;
     changed track => {
-        self.target = 0px;
+        self.target-y = 0px;
+        self.target-h = root.line-height;
         view.content-y = 0px;
     }
     if Player.lyrics-state == LyricsState.missing: Label {
@@ -85,7 +246,13 @@ export component ControlBox inherits Rectangle {
     in property <length> title-size: 23px;
     in property <length> lyrics-size: 18px;
     in property <length> lyrics-row: 38px;
-    in property <bool> with-thumb;
+    // 0–1: насколько название отодвинуто под миниатюру, которую рисует владелец коробки.
+    in property <float> thumb;
+    in property <bool> lyrics-interactive: true;
+    in property <bool> seen: true;
+    out property <length> head-height: head.height;
+    out property <length> lyrics-y: transport.y + transport.height;
+    out property <bool> seeking: seek.sliding;
     in property <bool> expandable: true;
     in property <bool> expanded;
     // Снизу в боковой панели под коробкой лежат кнопки очереди и устройств.
@@ -93,6 +260,9 @@ export component ControlBox inherits Rectangle {
     // Место в шапке под кнопку, которую ставит владелец коробки.
     in property <length> reserved;
     private property <bool> words: Player.lyrics-state != LyricsState.hidden;
+    // Место под пометку «Рекомендация»: раздвигается плавно вместе со сменой трека.
+    out property <length> chip: Player.recommended ? 24px : 0px;
+    animate chip { duration: 340ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     background: Theme.panel;
     border-radius: 20px;
     clip: true;
@@ -101,18 +271,33 @@ export component ControlBox inherits Rectangle {
         x: 16px;
         y: 16px;
         width: parent.width - 32px;
-        height: max(root.with-thumb ? 52px : 0px, root.title-size * 1.28 + 20px + (Player.recommended ? 24px : 0px));
-        if root.with-thumb: Cover {
-            x: 0;
-            y: (parent.height - self.height) / 2;
-            width: 52px;
-            height: 52px;
-            radius: 12px;
-            cover: Player.cover;
+        height: max(52px * root.thumb, root.title-size * 1.28 + 20px + root.chip);
+        if Swap.running: VerticalLayout {
+            x: 64px * root.thumb - Swap.side * Swap.t * 28px;
+            width: names.width;
+            alignment: center;
+            spacing: 2px;
+            opacity: Swap.gone;
+            Text {
+                text: Swap.title;
+                color: Theme.text;
+                font-size: round((root.title-size - (root.title-size - 19px) * root.thumb) / 1px) * 1px;
+                font-weight: 700;
+                letter-spacing: self.font-size * -0.025;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Label {
+                text: Swap.artist;
+                font-size: 15px;
+                font-weight: 400;
+                accessible-role: none;
+            }
         }
-        VerticalLayout {
-            x: root.with-thumb ? 64px : 0px;
-            width: parent.width - self.x - buttons.preferred-width - root.reserved - 12px;
+        names := VerticalLayout {
+            x: 64px * root.thumb + Swap.side * (1.0 - Swap.t) * 28px;
+            opacity: Swap.come;
+            width: parent.width - 64px * root.thumb - buttons.preferred-width - root.reserved - 12px;
             alignment: center;
             spacing: 2px;
             if Player.recommended: HorizontalLayout {
@@ -151,7 +336,8 @@ export component ControlBox inherits Rectangle {
                     text: Player.title;
                     enabled: Player.album;
                     ink: Theme.text;
-                    font-size: root.with-thumb ? 19px : root.title-size;
+                    // Целые размеры: при поднятии текста заголовок не перерастеризуется каждый кадр.
+                    font-size: round((root.title-size - (root.title-size - 19px) * root.thumb) / 1px) * 1px;
                     font-weight: 700;
                     letter-spacing: self.font-size * -0.025;
                     clicked => { Player.link(-1); }
@@ -199,7 +385,7 @@ export component ControlBox inherits Rectangle {
         y: head.y + head.height + 14px;
         width: parent.width - 32px;
         label: Strings.player-seek;
-        value: Player.progress;
+        value: Swap.shown-progress;
         changed(v) => { Player.seek(v); }
     }
     times := Rectangle {
@@ -308,115 +494,234 @@ export component ControlBox inherits Rectangle {
         height: parent.height - self.y - root.footer - 4px;
         font-size: root.lyrics-size;
         line-height: root.lyrics-row;
+        interactive: root.lyrics-interactive;
+        seen: root.seen;
     }
     @children
 }
 
+// Экран плеера на телефоне. Пальцем вниз сворачивается в мини-плеер, пальцем вверх
+// обложка поднимается и уступает место тексту: на сколько нужно или совсем.
 export component PhonePlayer inherits Rectangle {
     in property <bool> open: true;
-    private property <float> t: root.open ? 1.0 : 0.0;
-    animate t { duration: 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
-    out property <bool> shown: root.open || root.t > 0.005;
+    // Интерактивное разворачивание свайпом вверх с мини-плеера.
+    in property <bool> opening;
+    in property <length> open-pull;
+    in property <bool> open-commit;
+    out property <bool> shown: root.open || root.opening || root.open-commit || root.t > 0.005;
+    out property <bool> opaque: root.open && !root.opening && root.t >= 0.999;
     private property <bool> expanded: Nav.lyrics-expanded;
+    private property <bool> words: Player.lyrics-state != LyricsState.hidden;
+
+    // Жест.
+    private property <bool> dragging;
+    private property <length> grab-y;
+    private property <float> grab-rest;
+    private property <length> last-y;
+    private property <duration> last-at;
+    // Скорость пальца, точек в миллисекунду.
+    private property <float> speed;
+    // На сколько плеер стянут вниз.
+    private property <length> pull;
+    // Где остановлена обложка: 0 — целиком, 1 — миниатюра в шапке, текст на весь экран.
+    private property <float> rest;
+
+    private property <float> t: root.open
+        ? max(0.0, 1.0 - root.pull / (root.height * 0.7))
+        : root.open-commit ? 1.0
+        : root.opening ? clamp(root.open-pull / (root.height * 0.7), 0.0, 1.0) : 0.0;
+    animate t { duration: root.dragging || root.opening ? 0ms : 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> lift: root.words ? root.rest : 0.0;
+    animate lift { duration: root.dragging ? 0ms : 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+
     private property <length> art: max(0px, min(self.width - 24px, self.height - 60px - 24px - 270px));
-    private property <length> box-y: root.expanded || root.art < 80px ? 60px : 60px + root.art + 12px;
+    // На низком экране обложке места нет вовсе.
+    private property <bool> low: root.art < 80px;
+    private property <length> travel: root.art + 12px;
+    private property <float> k: root.low ? 1.0 : root.lift;
+    private property <length> box-y: 60px + root.travel * (1 - root.k);
+
+    // Обложка: сначала сжимается, потом встаёт в шапку коробки.
+    private property <length> size: max(52px, root.art - root.travel * root.k);
+    private property <float> docked-from: (root.art - 52px) / root.travel;
+    private property <float> docked: clamp((root.k - root.docked-from) / (1 - root.docked-from), 0.0, 1.0);
+    private property <float> aside: clamp((root.k - 0.5) / 0.4, 0.0, 1.0);
+    private property <length> centre-x: (self.width - root.size) / 2;
+    private property <length> to-x: root.centre-x + (28px - root.centre-x) * root.aside;
+    private property <length> to-y: 60px + (16px + (box.head-height - 52px) / 2) * root.docked;
+    private property <length> to-radius: 12px + 8px * clamp((root.size - 52px) / max(1px, root.art - 52px), 0.0, 1.0);
     private property <length> from-x: 16px;
     private property <length> from-y: self.height - 122px;
-    private property <length> to-x: (self.width - root.art) / 2;
     clip: true;
 
-    Rectangle {
+    function follow(y: length) {
+        if !root.dragging {
+            root.dragging = true;
+            root.grab-y = y;
+            root.grab-rest = root.low || !root.words ? 0.0 : root.rest;
+            root.last-y = y;
+            root.last-at = animation-tick();
+            root.speed = 0.0;
+            return;
+        }
+        if animation-tick() > root.last-at {
+            root.speed = root.speed * 0.3 + 0.7 * ((y - root.last-y) / 1px) / ((animation-tick() - root.last-at) / 1ms);
+            root.last-y = y;
+            root.last-at = animation-tick();
+        }
+        if root.words && !root.low {
+            root.rest = clamp(root.grab-rest - (y - root.grab-y) / root.travel, 0.0, 1.0);
+        }
+        // Поднятую обложку жест сначала возвращает на место, закрывает уже следующий.
+        root.pull = root.grab-rest <= 0.0 ? max(0px, y - root.grab-y) : 0px;
+    }
+
+    function drop() {
+        if !root.dragging { return; }
+        root.dragging = false;
+        // Палец остановился и только потом отпустил: взмаха не было.
+        if animation-tick() - root.last-at > 80ms { root.speed = 0.0; }
+        if root.pull > 0px {
+            if (root.pull > 90px && root.speed > -0.3) || (root.pull > 20px && root.speed > 0.5) {
+                Nav.open-player(false);
+            } else {
+                root.pull = 0px;
+            }
+            return;
+        }
+        if root.low || !root.words { return; }
+        root.rest = root.speed < -0.4 ? 1.0
+            : root.speed > 0.4 ? 0.0
+            : root.rest > 0.75 ? 1.0
+            : root.rest < 0.15 ? 0.0 : root.rest;
+        if (root.rest >= 1.0) != root.expanded { Nav.toggle-lyrics-size(); }
+    }
+
+    function abandon() {
+        root.dragging = false;
+        root.pull = 0px;
+        root.rest = root.expanded ? 1.0 : root.rest < 0.5 ? 0.0 : min(root.rest, 0.75);
+    }
+
+    init => { root.rest = root.expanded ? 1.0 : 0.0; }
+    changed expanded => {
+        if root.expanded {
+            root.rest = 1.0;
+        } else if root.rest >= 1.0 {
+            root.rest = 0.0;
+        }
+    }
+    changed open => { root.pull = 0px; }
+    changed shown => {
+        if !root.shown && !root.expanded { root.rest = 0.0; }
+    }
+
+    gesture := SwipeGestureHandler {
+        // Полный текст листается сам: там плеер двигают за всё, что выше строк.
+        private property <bool> free: !box.seeking
+            && !((root.low || root.rest >= 1.0) && self.pressed-position.y > box.y + box.lyrics-y);
         visible: root.shown;
+        enabled: root.open;
         width: 100%;
         height: 100%;
-        background: Theme.bg;
-        opacity: root.t;
+        handle-swipe-up: self.free && root.words && !root.low;
+        handle-swipe-down: self.free;
+        moved => {
+            if self.swiping { root.follow(self.current-position.y); }
+        }
+        swiped => { root.drop(); }
+        cancelled => { root.abandon(); }
+
+        // TouchArea отдельно от фона с opacity: так Skia не выделяет offscreen-слой на весь экран.
         TouchArea { enabled: root.open; }
-    }
-
-    // Верхняя панель плавно проявляется при раскрытии.
-    Rectangle {
-        visible: root.shown;
-        x: 0;
-        y: -14px * (1 - root.t);
-        width: parent.width;
-        height: 60px;
-        opacity: root.t;
-        RoundButton {
-            x: 12px;
-            y: 8px;
-            icon: Icons.chevron-down;
-            icon-size: 22px;
-            background: Theme.panel;
-            label: Strings.player-collapse;
-            clicked => { Nav.open-player(false); }
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.bg;
+            opacity: root.t;
         }
-        VerticalLayout {
-            x: 64px;
-            y: 0;
-            width: root.expanded ? parent.width - 128px : parent.width - self.x - 116px;
+
+        // Верхняя панель плавно проявляется при раскрытии.
+        Rectangle {
+            x: 0;
+            y: -14px * (1 - root.t);
+            width: parent.width;
             height: 60px;
-            alignment: center;
-            Text {
-                height: 20px;
-                text: Nav.context;
-                color: Theme.text;
-                font-size: 15px;
-                font-weight: 600;
-                overflow: elide;
-                horizontal-alignment: root.expanded ? center : left;
+            opacity: root.t;
+            RoundButton {
+                x: 12px;
+                y: 8px;
+                icon: Icons.chevron-down;
+                icon-size: 22px;
+                background: Theme.panel;
+                label: Strings.player-collapse;
+                clicked => { Nav.open-player(false); }
             }
-            Text {
-                height: 16px;
-                text: Nav.service-name;
-                color: Theme.text;
-                font-size: 13px;
-                font-weight: 500;
-                overflow: elide;
-                horizontal-alignment: root.expanded ? center : left;
+            VerticalLayout {
+                x: 64px;
+                y: 0;
+                width: parent.width - self.x - 116px;
+                height: 60px;
+                alignment: center;
+                Text {
+                    height: 20px;
+                    text: Nav.context;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    height: 16px;
+                    text: Nav.service-name;
+                    color: Theme.text;
+                    font-size: 13px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+            }
+            RoundButton {
+                x: parent.width - 108px;
+                y: 8px;
+                icon: Icons.queue;
+                background: Theme.panel;
+                label: Strings.nav-queue;
+                clicked => { Nav.go(Screen.queue); }
+            }
+            RoundButton {
+                x: parent.width - 56px;
+                y: 8px;
+                icon: Icons.devices;
+                background: Theme.panel;
+                label: Strings.nav-devices;
+                clicked => { Nav.go(Screen.devices); }
             }
         }
-        if !root.expanded: RoundButton {
-            x: parent.width - 108px;
-            y: 8px;
-            icon: Icons.queue;
-            background: Theme.panel;
-            label: Strings.nav-queue;
-            clicked => { Nav.go(Screen.queue); }
-        }
-        RoundButton {
-            x: parent.width - 56px;
-            y: 8px;
-            icon: Icons.devices;
-            background: Theme.panel;
-            label: Strings.nav-devices;
-            clicked => { Nav.go(Screen.devices); }
-        }
-    }
 
-    // Обложка плавно вырастает из миниатюры мини-плеера снизу слева в центр экрана.
-    if !root.expanded && root.art >= 80px: Cover {
-        visible: root.shown;
-        x: root.from-x + (root.to-x - root.from-x) * root.t;
-        y: root.from-y + (60px - root.from-y) * root.t;
-        width: 52px + (root.art - 52px) * root.t;
-        height: 52px + (root.art - 52px) * root.t;
-        radius: 18px + 2px * root.t;
-        art-size: root.art;
-        cover: Player.cover;
-    }
+        box := ControlBox {
+            x: 12px;
+            y: root.box-y + (parent.height - root.box-y) * (1 - root.t);
+            width: parent.width - 24px;
+            height: parent.height - root.box-y - 12px;
+            thumb: clamp((root.k - 0.6) / 0.3, 0.0, 1.0);
+            expanded: root.expanded;
+            // Целые размеры: иначе каждый кадр рисовал бы новые буквы.
+            lyrics-size: round((18px + 3px * root.lift) / 1px) * 1px;
+            lyrics-row: 38px + 20px * root.lift;
+            seen: root.shown;
+            lyrics-interactive: root.low || root.rest >= 1.0;
+        }
 
-    ControlBox {
-        visible: root.shown;
-        x: 12px;
-        y: root.box-y + (parent.height - root.box-y) * (1 - root.t);
-        width: parent.width - 24px;
-        height: parent.height - root.box-y - 12px;
-        opacity: root.t;
-        with-thumb: root.expanded;
-        expanded: root.expanded;
-        lyrics-size: root.expanded ? 21px : 18px;
-        lyrics-row: root.expanded ? 58px : 38px;
+        // Обложка вырастает из миниатюры мини-плеера и туда же возвращается.
+        TrackCover {
+            x: root.from-x + (root.to-x - root.from-x) * root.t;
+            y: root.from-y + (root.to-y - root.from-y) * root.t;
+            width: 52px + (root.size - 52px) * root.t;
+            height: self.width;
+            radius: 18px + (root.to-radius - 18px) * root.t;
+            art-size: root.k >= 1.0 ? 52px : root.art;
+            live: root.shown && root.k < 1.0;
+        }
     }
 }
 
@@ -425,6 +730,7 @@ export component DesktopPlayer inherits Rectangle {
     private property <float> t: root.open ? 1.0 : 0.0;
     animate t { duration: 340ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
     out property <bool> shown: root.open || root.t > 0.005;
+    out property <bool> opaque: root.open && root.t >= 0.999;
     private property <length> art: max(0px, min(self.height - 32px, self.width - 32px - 12px - 360px));
     // Исходное положение и размер миниатюры: боковой плеер справа или нижняя полоса.
     private property <length> side-art: max(80px, min(372px, self.height - 416px));
@@ -434,17 +740,20 @@ export component DesktopPlayer inherits Rectangle {
     private property <length> to-y: (self.height - root.art) / 2;
     clip: true;
 
+    TouchArea {
+        visible: root.shown;
+        enabled: root.open;
+    }
     Rectangle {
         visible: root.shown;
         width: 100%;
         height: 100%;
         background: Theme.bg;
         opacity: root.t;
-        TouchArea { enabled: root.open; }
     }
 
     // Обложка перелетает и увеличивается из миниатюры бокового или нижнего плеера.
-    Cover {
+    TrackCover {
         visible: root.shown;
         x: root.from-x + (16px - root.from-x) * root.t;
         y: root.from-y + (root.to-y - root.from-y) * root.t;
@@ -452,7 +761,7 @@ export component DesktopPlayer inherits Rectangle {
         height: root.from-size + (root.art - root.from-size) * root.t;
         radius: (Nav.side-player ? 20px : 18px) + (Nav.side-player ? 0px : 2px) * root.t;
         art-size: root.art;
-        cover: Player.cover;
+        live: root.shown;
     }
 
     ControlBox {
@@ -462,6 +771,7 @@ export component DesktopPlayer inherits Rectangle {
         width: parent.width - (16px + root.art + 12px) - 16px;
         height: parent.height - 32px;
         opacity: root.t;
+        seen: root.shown;
         title-size: 30px;
         lyrics-size: 27px;
         lyrics-row: 58px;
@@ -478,26 +788,28 @@ export component SidePlayer inherits Rectangle {
         width: 1px;
         background: Theme.line;
     }
-    if root.art >= 80px: Cover {
+    if root.art >= 80px: TrackCover {
         visible: !root.hide-cover;
         x: (parent.width - self.width) / 2;
         y: 12px;
         width: root.art;
         height: root.art;
         radius: 20px;
-        cover: Player.cover;
+        live: true;
     }
-    ControlBox {
+    box := ControlBox {
         x: 12px;
         y: root.art >= 80px ? 12px + root.art + 12px : 12px;
         width: parent.width - 24px;
         height: parent.height - self.y - 12px;
         footer: 56px + 8px;
+        lyrics-size: 16px;
+        lyrics-row: 30px;
         expandable: false;
         reserved: 56px;
         RoundButton {
             x: parent.width - 16px - 44px - (Player.can-like ? 56px : 0px);
-            y: 16px + (50px + (Player.recommended ? 24px : 0px) - 44px) / 2;
+            y: 16px + (50px + box.chip - 44px) / 2;
             icon: Icons.expand;
             background: Theme.raised;
             label: Strings.player-expand;
@@ -527,70 +839,224 @@ export component SidePlayer inherits Rectangle {
     }
 }
 
-// Мини-плеер: открывает полный, справа пауза.
+// Мини-плеер: нажатие или жест вверх открывают полный, пальцем вбок — другой трек, справа сохранение и пауза.
 export component MiniPlayer inherits Rectangle {
     in property <bool> hide-cover;
+    in property <bool> can-expand;
+    callback pull-open(length);
+    callback drop-open(length, float);
+    callback cancel-open();
+    private property <length> shift;
+    // Без плавности: палец ведёт сам, а новый трек ставится за край мгновенно.
+    private property <bool> instant;
+    // Куда уезжает старый трек: -1 — следующий, 1 — предыдущий, 0 — никуда.
+    private property <int> leaving;
+    // Жест разворачивания вверх.
+    private property <bool> pulling;
+    private property <length> grab-y;
+    private property <length> last-y;
+    private property <duration> last-at;
+    private property <float> speed;
+    private property <length> up-pull;
+    // Трек сменили пальцем здесь же: старый уже уехал, второй раз не двигаем.
+    private property <duration> flicked: -20s;
+    private property <bool> still: Swap.at >= root.flicked && Swap.at - root.flicked < 1500ms;
+    private property <bool> moving: Swap.running && !root.still;
     height: 52px;
-    Press {
-        x: 0;
-        width: parent.width - 64px;
-        border-radius: 14px;
-        label: Strings.open-player-track(Player.title);
-        clicked => { Nav.open-player(true); }
-        Cover {
-            visible: !root.hide-cover;
-            x: 0;
-            width: 52px;
-            height: 52px;
-            radius: 18px;
-            cover: Player.cover;
+    animate shift { duration: root.instant ? 0ms : 160ms; easing: ease-out; }
+
+    function follow-up(y: length) {
+        if !root.pulling {
+            root.pulling = true;
+            root.grab-y = y;
+            root.last-y = y;
+            root.last-at = animation-tick();
+            root.speed = 0.0;
+            root.up-pull = 0px;
+            root.pull-open(0px);
+            return;
         }
-        VerticalLayout {
-            x: 64px;
-            width: parent.width - self.x;
-            alignment: center;
-            HorizontalLayout {
-                height: 20px;
-                alignment: start;
-                spacing: 5px;
-                if Player.recommended: VerticalLayout {
-                    alignment: center;
-                    Icon {
-                        size: 13px;
-                        commands: Icons.spark;
-                        color: Theme.accent;
-                    }
-                }
-                Text {
-                    horizontal-stretch: 1;
-                    height: 20px;
-                    text: Player.title;
-                    color: Theme.text;
-                    font-size: 15px;
-                    font-weight: 700;
-                    overflow: elide;
-                    vertical-alignment: center;
-                    accessible-role: none;
-                }
-            }
-            Label {
-                height: 20px;
-                text: Player.artist;
-                accessible-role: none;
-            }
+        if animation-tick() > root.last-at {
+            root.speed = root.speed * 0.3 + 0.7 * ((y - root.last-y) / 1px) / ((animation-tick() - root.last-at) / 1ms);
+            root.last-y = y;
+            root.last-at = animation-tick();
+        }
+        root.up-pull = max(0px, root.grab-y - y);
+        root.pull-open(root.up-pull);
+    }
+
+    function drop-up() {
+        if !root.pulling { return; }
+        root.pulling = false;
+        if animation-tick() - root.last-at > 80ms { root.speed = 0.0; }
+        root.drop-open(root.up-pull, root.speed);
+        root.up-pull = 0px;
+    }
+
+    function abandon-up() {
+        if !root.pulling { return; }
+        root.pulling = false;
+        root.up-pull = 0px;
+        root.cancel-open();
+    }
+
+    Timer {
+        interval: 150ms;
+        running: root.leaving != 0;
+        triggered => {
+            root.instant = true;
+            root.shift = root.leaving * -80px;
+            root.flicked = animation-tick();
+            if root.leaving < 0 { Player.next(); } else { Player.previous-track(); }
+            root.leaving = 0;
+            arrive.running = true;
         }
     }
-    RoundButton {
-        x: parent.width - self.width;
-        size: 52px;
-        icon: Player.playing ? Icons.pause : Icons.play;
-        icon-size: 24px;
-        filled: true;
-        weight: 1.6;
-        icon-color: #000000;
-        background: Theme.accent;
-        ring: #000000;
-        label: Player.playing ? Strings.action-pause : Strings.action-play;
-        clicked => { Player.toggle(); }
+    arrive := Timer {
+        interval: 20ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.instant = false;
+            root.shift = 0px;
+        }
+    }
+
+    expand := SwipeGestureHandler {
+        width: 100%;
+        height: 100%;
+        enabled: root.can-expand && root.leaving == 0 && !arrive.running;
+        handle-swipe-up: true;
+        moved => {
+            if self.swiping { root.follow-up(self.current-position.y); }
+        }
+        swiped => { root.drop-up(); }
+        cancelled => { root.abandon-up(); }
+
+        gesture := SwipeGestureHandler {
+            x: 0;
+            width: parent.width - (Player.can-save ? 116px : 64px);
+            enabled: root.leaving == 0 && !arrive.running;
+            handle-swipe-left: true;
+            handle-swipe-right: true;
+            moved => {
+                if self.swiping {
+                    root.instant = true;
+                    root.shift = self.current-position.x - self.pressed-position.x;
+                }
+            }
+            swiped => {
+                root.instant = false;
+                if abs(root.shift) > 48px {
+                    root.leaving = root.shift < 0px ? -1 : 1;
+                    root.shift = root.leaving * self.width;
+                } else {
+                    root.shift = 0px;
+                }
+            }
+            cancelled => {
+                root.instant = false;
+                root.shift = 0px;
+            }
+            Press {
+                clip: true;
+                border-radius: 14px;
+                label: Strings.open-player-track(Player.title);
+                clicked => { Nav.open-player(true); }
+                Rectangle {
+                    x: root.shift;
+                    width: parent.width;
+                    height: parent.height;
+                    opacity: max(0.0, 1.0 - abs(root.shift / 1px) / (parent.width / 1px));
+                    TrackCover {
+                        still: root.still;
+                        visible: !root.hide-cover;
+                        x: 0;
+                        width: 52px;
+                        height: 52px;
+                        radius: 18px;
+                    }
+                    if root.moving: VerticalLayout {
+                        x: 64px - Swap.side * Swap.t * 20px;
+                        width: parent.width - 64px;
+                        alignment: center;
+                        opacity: Swap.gone;
+                        Text {
+                            height: 20px;
+                            text: Swap.title;
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            overflow: elide;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                        Label {
+                            height: 20px;
+                            text: Swap.artist;
+                            accessible-role: none;
+                        }
+                    }
+                    VerticalLayout {
+                        x: 64px + (root.moving ? Swap.side * (1.0 - Swap.t) * 20px : 0px);
+                        opacity: root.moving ? Swap.come : 1.0;
+                        width: parent.width - 64px;
+                        alignment: center;
+                        HorizontalLayout {
+                            height: 20px;
+                            spacing: 5px;
+                            if Player.recommended: VerticalLayout {
+                                width: 13px;
+                                alignment: center;
+                                Icon {
+                                    size: 13px;
+                                    commands: Icons.spark;
+                                    color: Theme.accent;
+                                }
+                            }
+                            Text {
+                                horizontal-stretch: 1;
+                                height: 20px;
+                                text: Player.title;
+                                color: Theme.text;
+                                font-size: 15px;
+                                font-weight: 700;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                        Label {
+                            height: 20px;
+                            text: Player.artist;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
+        }
+        if Player.can-save: RoundButton {
+            x: parent.width - 52px - 8px - self.width;
+            y: (parent.height - self.height) / 2;
+            icon: Player.liked ? Icons.heart : Icons.plus;
+            icon-size: 22px;
+            filled: Player.liked;
+            icon-color: Player.liked ? Theme.accent : Theme.text;
+            label: Strings.player-save;
+            clicked => { Player.save(self.absolute-position.x + self.width, self.absolute-position.y - 8px); }
+        }
+        RoundButton {
+            x: parent.width - self.width;
+            size: 52px;
+            icon: Player.playing ? Icons.pause : Icons.play;
+            icon-size: 24px;
+            filled: true;
+            weight: 1.6;
+            icon-color: #000000;
+            background: Theme.accent;
+            ring: #000000;
+            label: Player.playing ? Strings.action-pause : Strings.action-play;
+            clicked => { Player.toggle(); }
+        }
     }
 }

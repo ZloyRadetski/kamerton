@@ -3,10 +3,11 @@
 use super::items::{self, Item, mid, track_count};
 use super::{array, find, find_all, text};
 use kamerton_core::{
-    ArtistRef, Collection, CollectionPage, Error, HomeChip, HomeFeed, Kind, LyricLine, Lyrics, MediaId, Page, Result, SearchResults, Shelf,
+    ArtistRef, Collection, CollectionPage, Error, HomeChip, HomeFeed, Kind, LyricLine, Lyrics, MediaId, Page, Result, SearchResults, Segment, Shelf,
     Track,
 };
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// Метка «продолжение этого списка» в `CollectionPage::next` и `Page::next`.
 pub(crate) const NEXT_LIST: &str = "c:";
@@ -306,6 +307,64 @@ fn list_block(json: &Value) -> Option<(&[Value], Option<String>)> {
     Some((rows, continuation(rows, block)))
 }
 
+/// Просмотры треков плейлиста из ответа веб-клиента `www.youtube.com` (`lockupViewModel` / `playlistVideoRenderer`)
+/// и токен следующей страницы, если есть.
+pub(crate) fn web_playlist_plays(json: &Value) -> (HashMap<String, String>, Option<String>) {
+    let mut plays = HashMap::new();
+    let mut lockups = Vec::new();
+    find_all(json, "lockupViewModel", &mut lockups);
+    for vm in lockups {
+        let Some(video) = vm["contentId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let rows = array(&vm["metadata"]["lockupMetadataViewModel"]["metadata"]["contentMetadataViewModel"]["metadataRows"]);
+        let count = rows
+            .iter()
+            .flat_map(|r| array(&r["metadataParts"]))
+            .filter_map(|p| p["text"]["content"].as_str())
+            .find_map(items::play_count);
+        if let Some(count) = count {
+            plays.insert(video.to_owned(), count);
+        }
+    }
+    let mut legacy = Vec::new();
+    find_all(json, "playlistVideoRenderer", &mut legacy);
+    for item in legacy {
+        let Some(video) = item["videoId"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if plays.contains_key(video) {
+            continue;
+        }
+        let count = array(&item["videoInfo"]["runs"])
+            .iter()
+            .filter_map(|r| r["text"].as_str())
+            .find_map(items::play_count)
+            .or_else(|| items::play_count(&text(&item["shortViewCountText"])))
+            .or_else(|| items::play_count(&text(&item["viewCountText"])));
+        if let Some(count) = count {
+            plays.insert(video.to_owned(), count);
+        }
+    }
+    let mut conts = Vec::new();
+    find_all(json, "continuationItemViewModel", &mut conts);
+    let next = conts
+        .iter()
+        .find_map(|c| {
+            c["continuationCommand"]["innertubeCommand"]["continuationCommand"]["token"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let mut old = Vec::new();
+            find_all(json, "continuationItemRenderer", &mut old);
+            old.iter()
+                .find_map(|c| find(c, "continuationCommand").and_then(|cc| cc["token"].as_str()).filter(|s| !s.is_empty()))
+        })
+        .map(str::to_owned);
+    (plays, next)
+}
+
 /// Продолжение списка треков.
 pub(crate) fn more_tracks(json: &Value) -> Result<Page<Track>> {
     let (rows, next) = list_block(json).ok_or_else(|| changed("продолжение списка"))?;
@@ -386,10 +445,11 @@ pub(crate) fn radio_playlist(json: &Value) -> Option<String> {
     None
 }
 
+/// Поставщика называем вместе с сервисом: по одному «LyricFind» не понять, что текст пришёл от YouTube Music.
 fn source(text: &str) -> String {
     let text = text.trim();
     let name = text.split_once(':').map_or(text, |(_, name)| name.trim());
-    if name.is_empty() { "YouTube Music".into() } else { name.to_owned() }
+    if name.is_empty() { "YouTube Music".into() } else { format!("YouTube Music · {name}") }
 }
 
 /// Текст с отметками времени из ответа мобильного клиента.
@@ -434,6 +494,108 @@ pub(crate) fn liked(json: &Value, video: &str) -> Option<bool> {
     let mut buttons = Vec::new();
     find_all(json, "likeButtonRenderer", &mut buttons);
     buttons.iter().find(|b| b["target"]["videoId"] == video).and_then(|b| b["likeStatus"].as_str()).map(|s| s == "LIKE")
+}
+
+/// Что `next` знает о самом видео.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Panel {
+    /// Это клип или видео, а не звук альбома с неподвижной обложкой.
+    pub moving: bool,
+    pub length_ms: Option<u64>,
+    /// Клип к песне и как он ложится на её запись.
+    pub pair: Option<(String, Vec<Segment>)>,
+}
+
+fn is_clip(value: &Value) -> bool {
+    matches!(find(value, "musicVideoType").and_then(Value::as_str), Some("MUSIC_VIDEO_TYPE_OMV" | "MUSIC_VIDEO_TYPE_UGC"))
+}
+
+pub(crate) fn panel(json: &Value, video: &str) -> Option<Panel> {
+    let length = |p: &Value| items::duration_ms(&text(&p["lengthText"]));
+    let mut panels = Vec::new();
+    find_all(json, "playlistPanelVideoRenderer", &mut panels);
+    let own = panels.into_iter().find(|p| p["videoId"] == video)?;
+    let (moving, length_ms) = (is_clip(own), length(own));
+
+    let mut wrappers = Vec::new();
+    find_all(json, "playlistPanelVideoWrapperRenderer", &mut wrappers);
+    let pair = wrappers
+        .iter()
+        .find(|w| w["primaryRenderer"]["playlistPanelVideoRenderer"]["videoId"] == video)
+        .and_then(|w| w["counterpart"].as_array()?.first())
+        .and_then(|c| {
+            let clip = &c["counterpartRenderer"]["playlistPanelVideoRenderer"];
+            let raw = clip["videoId"].as_str().filter(|_| is_clip(clip))?.to_owned();
+            let segments = segments(&c["segmentMap"]);
+            // Без карты верим только одинаковой длине.
+            (!segments.is_empty() || close(length_ms, length(clip))).then_some((raw, segments))
+        });
+    Some(Panel { moving, length_ms, pair })
+}
+
+/// Числа YouTube пишет строками.
+fn segments(map: &Value) -> Vec<Segment> {
+    let ms = |s: &Value, key: &str| s[key].as_u64().or_else(|| s[key].as_str()?.parse().ok());
+    array(&map["segment"])
+        .iter()
+        .filter_map(|s| {
+            Some(Segment {
+                track_ms: ms(s, "primaryVideoStartTimeMilliseconds")?,
+                clip_ms: ms(s, "counterpartVideoStartTimeMilliseconds")?,
+                length_ms: ms(s, "durationMilliseconds")?,
+            })
+        })
+        .collect()
+}
+
+/// Длину пишут в целых секундах, поэтому разница в секунду — ещё та же запись.
+fn close(a: Option<u64>, b: Option<u64>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a.abs_diff(b) <= 1000)
+}
+
+/// Официальные клипы из поиска по видео. Любительские могут оказаться чем угодно.
+pub(crate) fn clips(json: &Value) -> Vec<Track> {
+    let mut rows = Vec::new();
+    find_all(json, "musicResponsiveListItemRenderer", &mut rows);
+    rows.into_iter()
+        .filter(|r| find(r, "musicVideoType").and_then(Value::as_str) == Some("MUSIC_VIDEO_TYPE_OMV"))
+        .filter_map(|r| match items::list_item(r) {
+            Some(Item::Track(track)) => Some(track),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Клип на ту же запись: другая длина значит другую версию, и картинка разъедется со звуком.
+pub(crate) fn same_recording(track: &Track, length_ms: Option<u64>, clip: &Track) -> bool {
+    let artist = track.artists.iter().any(|a| {
+        let name = plain(&a.name);
+        !name.is_empty() && clip.artists.iter().any(|b| plain(&b.name) == name)
+    });
+    artist && close(length_ms, clip.duration_ms) && bare_title(&track.title) == bare_title(&clip.title)
+}
+
+fn plain(text: &str) -> String {
+    text.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// Название без «(feat. …)» и «(Official Video)». «(Live)» и «(Remix)» остаются: это другая запись.
+fn bare_title(title: &str) -> String {
+    const IDLE: [&str; 8] = ["feat", "ft.", "ft ", "official", "music video", "video", "клип", "премьера"];
+    let mut out = String::new();
+    let mut rest = title;
+    while let Some(start) = rest.find(['(', '[']) {
+        out.push_str(&rest[..start]);
+        let inside = &rest[start + 1..];
+        let Some(end) = inside.find([')', ']']) else { break };
+        let note = inside[..end].to_lowercase();
+        if !IDLE.iter().any(|w| note.starts_with(w)) {
+            out.push_str(&note);
+        }
+        rest = &inside[end + 1..];
+    }
+    out.push_str(rest);
+    plain(&out)
 }
 
 /// Треки радио-очереди из ответа `next` (`playlistPanelVideoRenderer`).
@@ -486,6 +648,7 @@ pub(crate) fn radio_tracks(json: &Value, skip_video: Option<&str>) -> Vec<Track>
             album_id,
             duration_ms,
             added_at: None,
+            plays: None,
             artwork: items::artwork(&item["thumbnail"]),
             url: Some(format!("{}/watch?v={video}", crate::innertube::ORIGIN)),
         });

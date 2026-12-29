@@ -20,7 +20,7 @@ impl StreamResolver for Direct {
             Some("wav") => "audio/wav",
             _ => "",
         };
-        Ok(AudioStream { url, headers: vec![], mime: mime.into(), content_length: None, duration_ms: None })
+        Ok(AudioStream { url, headers: vec![], mime: mime.into(), content_length: None, duration_ms: None, expires: None })
     }
 }
 
@@ -40,6 +40,7 @@ async fn main() -> Result<()> {
             album_id: None,
             duration_ms: None,
             added_at: None,
+            plays: None,
             artwork: Artwork::default(),
             url: None,
         })
@@ -48,7 +49,7 @@ async fn main() -> Result<()> {
         return Err(Error::InvalidInput("укажите адрес файла".into()));
     };
 
-    let engine = StreamEngine::new(Arc::new(Direct));
+    let engine = StreamEngine::new(Arc::new(Direct), None);
     let mut events = engine.events();
     engine.activate().await?;
     engine.set_volume(number("VOLUME", 0.3)).await?;

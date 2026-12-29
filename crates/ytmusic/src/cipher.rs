@@ -126,6 +126,22 @@ impl Cipher {
         Ok(Player { id, build, sts })
     }
 
+    /// Подготовить скрипт заранее: после обновления плеера YouTube это занимает секунды.
+    pub async fn warm_up(&self, api: &Api) {
+        let build = Build::Web;
+        let ready = async {
+            let player = self.player(api, build).await?;
+            let raw = matches!(self.known.lock().await.players.get(&(player.id.clone(), build)), Some((_, Code::Raw(_))));
+            if raw {
+                self.solve(&player, Some("ZdZIqFPQK-Ty8wId".into()), None).await?;
+            }
+            Ok::<_, Error>(())
+        };
+        if let Err(error) = ready.await {
+            tracing::debug!(%error, "скрипт плеера YouTube не подготовлен заранее");
+        }
+    }
+
     pub async fn solve(&self, player: &Player, n: Option<String>, sig: Option<String>) -> Result<Solved> {
         if n.is_none() && sig.is_none() {
             return Ok(Solved::default());

@@ -5,13 +5,26 @@ use crate::{
     covers,
     i18n::{Catalog, Locale},
     ui::{self, AppWindow, ErrorKind},
+    video::{self, Moving, Shown},
 };
 use kamerton_core::arrange::SortKey;
 use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
-use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// Как часто двигать полосу, пока музыка играет.
 const TICK: Duration = Duration::from_millis(200);
+/// Сколько строк боковой панели может смениться за раз, чтобы это выглядело движением.
+const SIDE_STEP: usize = 2;
+/// Чуть дольше, чем складывается строка в `SidebarRow`.
+const SIDE_LEAVE: Duration = Duration::from_millis(230);
 const HIDDEN_TICK: Duration = Duration::from_secs(2);
 /// Размер, в котором заранее берём обложку следующего трека.
 const NEXT_COVER: u32 = 512;
@@ -33,6 +46,8 @@ pub fn attach_tray(tx: tokio::sync::watch::Sender<crate::tray::TraySnapshot>) {
 struct View {
     applied: Model,
     rows: Rc<VecModel<ui::Row>>,
+    side_pins: Rc<VecModel<ui::PlaylistItem>>,
+    side_lists: Rc<VecModel<ui::PlaylistItem>>,
     timer_period: Option<Duration>,
     fresh: bool,
 }
@@ -43,6 +58,10 @@ pub struct App {
     view: RefCell<View>,
     timer: slint::Timer,
     window_visible: RefCell<bool>,
+    /// На телефоне: приложение на экране.
+    foreground: Cell<bool>,
+    /// Идущая картинка и её номер.
+    show: RefCell<Option<(u64, video::Show)>>,
 }
 
 /// Ответы с рабочих потоков попадают в контроллер через цикл событий.
@@ -76,6 +95,7 @@ pub fn hide_window() {
     let _ = slint::invoke_from_event_loop(|| {
         if let Some(app) = current() {
             *app.window_visible.borrow_mut() = false;
+            app.show.take();
             let _ = app.ui.hide();
             covers::drop_images();
             app.sync_tray();
@@ -90,6 +110,7 @@ pub fn toggle_window() {
             let visible = *app.window_visible.borrow();
             if visible {
                 *app.window_visible.borrow_mut() = false;
+                app.show.take();
                 let _ = app.ui.hide();
                 covers::drop_images();
                 app.sync_tray();
@@ -145,6 +166,36 @@ fn deliver(msg: Msg) {
     }
 }
 
+fn paint_film(seq: u64, whole: bool, shown: Shown) {
+    let Some(app) = current() else { return };
+    if app.show.borrow().as_ref().is_none_or(|s| s.0 != seq) {
+        return;
+    }
+    let global = app.ui.global::<ui::Video>();
+    match shown {
+        Shown::Frame(frame) => {
+            global.set_whole(whole);
+            // Кадр непрозрачный, поэтому умножать цвет на прозрачность не нужно.
+            global.set_frame(slint::Image::from_rgba8_premultiplied(frame));
+            global.set_on(true);
+        }
+        Shown::Nothing => global.set_on(false),
+        Shown::Failed => {
+            global.set_on(false);
+            deliver(Msg::FilmFailed(seq));
+        }
+    }
+}
+
+/// Приложение ушло с экрана телефона или вернулось.
+#[cfg(target_os = "android")]
+pub fn set_foreground(on: bool) {
+    if let Some(app) = current() {
+        app.foreground.set(on);
+        app.sync_film(&app.view.borrow());
+    }
+}
+
 /// Обложка доехала: может смениться акцент.
 pub fn cover_loaded() {
     if let Some(app) = current() {
@@ -155,12 +206,17 @@ pub fn cover_loaded() {
 pub fn install(ui: AppWindow, controller: Controller) -> Rc<App> {
     let rows = Rc::new(VecModel::default());
     ui.global::<ui::Page>().set_rows(ModelRc::from(rows.clone()));
+    let (side_pins, side_lists) = (Rc::new(VecModel::default()), Rc::new(VecModel::default()));
+    ui.global::<ui::Sidebar>().set_pins(ModelRc::from(side_pins.clone()));
+    ui.global::<ui::Sidebar>().set_playlists(ModelRc::from(side_lists.clone()));
     let app = Rc::new(App {
         ui,
         controller: RefCell::new(controller),
-        view: RefCell::new(View { applied: Model::default(), rows, timer_period: None, fresh: true }),
+        view: RefCell::new(View { applied: Model::default(), rows, side_pins, side_lists, timer_period: None, fresh: true }),
         timer: slint::Timer::default(),
         window_visible: RefCell::new(true),
+        foreground: Cell::new(true),
+        show: RefCell::new(None),
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     callbacks(&app.ui);
@@ -171,6 +227,7 @@ pub fn install(ui: AppWindow, controller: Controller) -> Rc<App> {
 pub fn uninstall() {
     if let Some(app) = APP.with(|slot| slot.borrow_mut().take()) {
         app.timer.stop();
+        app.show.take();
     }
 }
 
@@ -198,12 +255,14 @@ impl App {
     pub fn refresh(&self) {
         let (model, position, moving) = {
             let mut controller = self.controller.borrow_mut();
+            controller.set_scale(self.ui.window().scale_factor());
             (controller.model(), controller.position(), controller.moving())
         };
         let mut view = self.view.borrow_mut();
         self.apply(&mut view, model);
         self.apply_position(&position);
         self.schedule(&mut view, moving);
+        self.sync_film(&view);
         self.sync_tray();
     }
 
@@ -223,8 +282,50 @@ impl App {
                 };
                 app.apply_position(&position);
                 app.schedule(&mut app.view.borrow_mut(), moving);
+                app.sync_film(&app.view.borrow());
             }),
         }
+    }
+
+    /// Показывать картинку, только пока её видно.
+    fn sync_film(&self, view: &View) {
+        let seen = *self.window_visible.borrow() && self.foreground.get() && !self.ui.window().is_minimized();
+        let film = view.applied.film.as_ref().filter(|_| seen);
+        let mut show = self.show.borrow_mut();
+        if film.map(|f| f.seq) == show.as_ref().map(|s| s.0) {
+            return;
+        }
+        *show = None;
+        let global = self.ui.global::<ui::Video>();
+        let Some(film) = film else {
+            global.set_on(false);
+            return;
+        };
+        let (seq, track) = (film.seq, film.track.clone());
+        let states = self.controller.borrow().session().state();
+        let clock: video::Clock = Box::new(move || {
+            let state = states.borrow();
+            let same = state.current.as_ref().is_some_and(|i| i.track.id == track) && !state.closed;
+            same.then(|| (state.position_now(), state.playing && !state.buffering))
+        });
+        let whole = matches!(*film.moving, Moving::Clip(_));
+        // Окно не успевает рисовать — кадры пропускаем, а не копим.
+        let busy = Arc::new(AtomicBool::new(false));
+        *show = video::start(film.moving.clone(), clock, move |shown| {
+            if matches!(shown, Shown::Frame(_)) && busy.swap(true, Ordering::SeqCst) {
+                return false;
+            }
+            let busy = busy.clone();
+            slint::invoke_from_event_loop(move || {
+                let frame = matches!(shown, Shown::Frame(_));
+                paint_film(seq, whole, shown);
+                if frame {
+                    busy.store(false, Ordering::SeqCst);
+                }
+            })
+            .is_ok()
+        })
+        .map(|s| (seq, s));
     }
 
     fn apply_position(&self, position: &PositionModel) {
@@ -232,6 +333,31 @@ impl App {
         player.set_progress(position.progress);
         player.set_position_text(position.position.as_str().into());
         player.set_line(position.line);
+    }
+
+    /// Боковая панель: одна-две строки появляются и уходят плавно, другой список встаёт сразу.
+    fn sync_side(&self, rows: &Rc<VecModel<ui::PlaylistItem>>, next: &[CardSpec]) {
+        let live: Vec<i32> = rows.iter().filter(|r| !r.leaving).map(|r| r.key).collect();
+        let gone = live.iter().filter(|k| !next.iter().any(|c| c.key == **k)).count();
+        let new = next.iter().filter(|c| !live.contains(&c.key)).count();
+        if gone > SIDE_STEP || new > SIDE_STEP {
+            rows.set_vec(next.iter().map(playlist).collect::<Vec<_>>());
+            return;
+        }
+        self.ui.global::<ui::Nav>().invoke_stir();
+        let (_, leaving) = sync_items(rows, next);
+        if leaving > 0 {
+            let rows = Rc::downgrade(rows);
+            slint::Timer::single_shot(SIDE_LEAVE, move || {
+                if let Some(rows) = rows.upgrade() {
+                    for i in (0..rows.row_count()).rev() {
+                        if rows.row_data(i).is_some_and(|r| r.leaving) {
+                            rows.remove(i);
+                        }
+                    }
+                }
+            });
+        }
     }
 
     fn accent(&self) {
@@ -242,13 +368,14 @@ impl App {
     fn paint(&self, model: &Model) {
         let colors = model.settings.tint.then(|| covers::colors_of(model.player.cover)).flatten();
         let accent = colors.map_or(covers::DEFAULT_ACCENT, |c| c.accent);
-        self.ui.global::<ui::Theme>().set_accent(covers::color(accent));
+        self.ui.global::<ui::Theme>().set_cover_accent(covers::color(accent));
     }
 
-    fn apply(&self, view: &mut View, model: Model) {
+    fn apply(&self, view: &mut View, mut model: Model) {
         let ui = &self.ui;
         let fresh = std::mem::take(&mut view.fresh);
         let old = std::mem::take(&mut view.applied);
+        keep_closing(&old, &mut model);
         macro_rules! set {
             ($global:ident, $setter:ident, $($field:ident).+) => {
                 if fresh || old.$($field).+ != model.$($field).+ {
@@ -273,9 +400,12 @@ impl App {
         set!(Page, set_status, page.status);
         set!(Page, set_can_clear, page.can_clear);
         set!(Page, set_can_radio, page.can_radio);
-        set!(Page, set_autoplay, page.autoplay);
         set!(Page, set_page_blocked, page.page_blocked);
+        set!(Page, set_can_download, page.can_download);
+        set!(Page, set_kept, page.kept);
+        set!(Page, set_unfinished, page.unfinished);
         set!(Page, set_queue_len, page.queue_len);
+        set!(Page, set_hide_album, page.hide_album);
         if fresh || old.page.failure != model.page.failure {
             let page = ui.global::<ui::Page>();
             let failure = model.page.failure.as_ref();
@@ -298,7 +428,16 @@ impl App {
             for (i, spec) in model.page.rows.iter().enumerate() {
                 match old.page.rows.get(i) {
                     Some(before) if before == spec => {}
-                    Some(_) => rows.set_row_data(i, row(spec)),
+                    Some(before) => {
+                        let mut next = row(spec);
+                        if before.kind == spec.kind && spec.kind == ui::RowKind::Cards {
+                            next.cards = cards(&spec.cards, Some(&before.cards));
+                            if next.cards.iter().any(|c| c.fresh) {
+                                ui.global::<ui::Nav>().invoke_stir();
+                            }
+                        }
+                        rows.set_row_data(i, next);
+                    }
                     None => rows.push(row(spec)),
                 }
             }
@@ -320,6 +459,10 @@ impl App {
         }
         set!(Library, set_tab, library_tab);
 
+        // Раньше полей плеера: уезжает то, что показано сейчас.
+        if !fresh && old.swap.0 != model.swap.0 && old.player.has_track && model.player.has_track {
+            ui.global::<ui::Swap>().invoke_begin(model.swap.1);
+        }
         set!(Player, set_has_track, player.has_track);
         set!(Player, set_id, player.id);
         set!(Player, set_title, player.title);
@@ -336,6 +479,7 @@ impl App {
         set!(Player, set_recommended, player.recommended);
         set!(Player, set_liked, player.liked);
         set!(Player, set_can_like, player.can_like);
+        set!(Player, set_can_save, player.can_save);
         set!(Player, set_shuffle, player.shuffle);
         set!(Player, set_repeat, player.repeat);
         set!(Player, set_length_text, player.length);
@@ -343,14 +487,16 @@ impl App {
         set!(Player, set_lyrics_state, player.lyrics_state);
         set!(Player, set_lyrics_source, player.lyrics_source);
         if fresh || old.player.lyrics != model.player.lyrics {
-            ui.global::<ui::Player>().set_lyrics(strings(&model.player.lyrics));
+            let player = ui.global::<ui::Player>();
+            player.set_lyrics(strings(&model.player.lyrics));
+            player.set_lyrics_stamp(player.get_lyrics_stamp().wrapping_add(1));
         }
 
         if fresh || old.sidebar_pins != model.sidebar_pins {
-            ui.global::<ui::Sidebar>().set_pins(playlists(&model.sidebar_pins));
+            self.sync_side(&view.side_pins, &model.sidebar_pins);
         }
         if fresh || old.sidebar != model.sidebar {
-            ui.global::<ui::Sidebar>().set_playlists(playlists(&model.sidebar));
+            self.sync_side(&view.side_lists, &model.sidebar);
         }
 
         let settings = ui.global::<ui::Settings>();
@@ -364,8 +510,14 @@ impl App {
             settings.set_accounts(services(&model.settings.accounts));
         }
         set!(Settings, set_tint, settings.tint);
+        set!(Settings, set_autoplay, settings.autoplay);
         set!(Settings, set_words, settings.words);
-        set!(Settings, set_netease, settings.netease);
+        set!(Settings, set_has_clips, settings.has_clips);
+        set!(Settings, set_clips, settings.clips);
+        set!(Settings, set_motion, settings.motion);
+        if fresh || old.settings.lyrics_providers != model.settings.lyrics_providers {
+            settings.set_lyrics_providers(lyrics_providers(&model.settings.lyrics_providers));
+        }
         set!(Settings, set_has_lyrics, settings.has_lyrics);
         set!(Settings, set_language, settings.language);
         set!(Settings, set_close_action, settings.close_action);
@@ -376,6 +528,35 @@ impl App {
         }
         set!(Settings, set_confirm_logout, settings.confirm_logout);
         set!(ClosePrompt, set_open, close_prompt);
+
+        set!(Downloads, set_available, downloads.available);
+        set!(Downloads, set_tab, downloads.tab);
+        set!(Downloads, set_enabled, downloads.enabled);
+        set!(Downloads, set_auto, downloads.auto);
+        set!(Downloads, set_count, downloads.count);
+        set!(Downloads, set_limit, downloads.limit);
+        if fresh || old.downloads.limits != model.downloads.limits {
+            ui.global::<ui::Downloads>().set_limits(strings(&model.downloads.limits));
+        }
+        set!(Downloads, set_paused, downloads.paused);
+        set!(Downloads, set_waiting, downloads.waiting);
+        set!(Downloads, set_failed, downloads.failed);
+        set!(Downloads, set_any, downloads.any);
+        set!(Downloads, set_stuck, downloads.stuck);
+        set!(Downloads, set_moving, downloads.moving);
+        set!(Downloads, set_title, downloads.title);
+        set!(Downloads, set_size, downloads.size);
+        set!(Downloads, set_used, downloads.used);
+        set!(Downloads, set_note, downloads.note);
+        set!(Downloads, set_folder, downloads.folder);
+        set!(Downloads, set_can_folder, downloads.can_folder);
+        set!(Downloads, set_confirm_clear, downloads.confirm_clear);
+        set!(Downloads, set_prompt, downloads.prompt);
+        set!(Downloads, set_prompt_title, downloads.prompt_title);
+        set!(Downloads, set_prompt_text, downloads.prompt_text);
+        set!(Downloads, set_prompt_action, downloads.prompt_action);
+        set!(Downloads, set_prompt_discard, downloads.prompt_discard);
+
         set!(Devices, set_playing, devices_playing);
 
         if fresh || old.locale != model.locale {
@@ -436,7 +617,12 @@ impl App {
         set!(Menu, set_url, menu.url);
         set!(Menu, set_open_label, menu.open_label);
         set!(Menu, set_picking, menu.picking);
+        set!(Menu, set_saving, menu.saving);
         set!(Menu, set_loading, menu.loading);
+        set!(Menu, set_can_download, menu.can_download);
+        set!(Menu, set_load, menu.load);
+        set!(Menu, set_kept, menu.kept);
+        set!(Menu, set_unfinished, menu.unfinished);
         if fresh || old.menu.playlists != model.menu.playlists {
             ui.global::<ui::Menu>().set_playlists(playlists(&model.menu.playlists));
         }
@@ -445,14 +631,31 @@ impl App {
         set!(SortMenu, set_collections, sort_menu.collections);
         set!(SortMenu, set_has_album, sort_menu.has_album);
         set!(SortMenu, set_has_added, sort_menu.has_added);
+        set!(SortMenu, set_has_plays, sort_menu.has_plays);
         set!(SortMenu, set_has_author, sort_menu.has_author);
         set!(SortMenu, set_active, sort_menu.active);
         set!(SortMenu, set_reversed, sort_menu.reversed);
         set!(SortMenu, set_anchor_x, sort_menu.x);
         set!(SortMenu, set_anchor_y, sort_menu.y);
 
+        set!(TrackColumns, set_show_artist, track_columns.show_artist);
+        set!(TrackColumns, set_show_album, track_columns.show_album);
+        set!(TrackColumns, set_show_added, track_columns.show_added);
+        set!(TrackColumns, set_show_duration, track_columns.show_duration);
+        set!(TrackColumns, set_show_plays, track_columns.show_plays);
+        set!(TrackColumns, set_w_title, track_columns.w_title);
+        set!(TrackColumns, set_w_artist, track_columns.w_artist);
+        set!(TrackColumns, set_w_album, track_columns.w_album);
+        set!(TrackColumns, set_w_added, track_columns.w_added);
+        set!(TrackColumns, set_w_duration, track_columns.w_duration);
+        set!(TrackColumns, set_w_plays, track_columns.w_plays);
+        set!(TrackColumns, set_menu_open, track_columns.menu_open);
+        set!(TrackColumns, set_anchor_x, track_columns.x);
+        set!(TrackColumns, set_anchor_y, track_columns.y);
+
         if fresh || old.toast != model.toast {
             let toast = ui.global::<ui::Toast>();
+            toast.set_open(model.toast.open);
             toast.set_text(model.toast.text.as_str().into());
             toast.set_is_error(model.toast.error.is_some());
             toast.set_error_kind(model.toast.error.unwrap_or(ErrorKind::Other));
@@ -464,6 +667,10 @@ impl App {
             covers::prefetch(model.next_cover, NEXT_COVER);
         }
         let recolor = fresh || old.player.cover != model.player.cover || old.settings.tint != model.settings.tint;
+        // Последним: к этому времени страница уже на месте.
+        if !fresh && old.turn.0 != model.turn.0 {
+            ui.global::<ui::Nav>().invoke_begin_turn(model.turn.1);
+        }
         view.applied = model;
         if recolor {
             self.paint(&view.applied);
@@ -471,22 +678,141 @@ impl App {
     }
 }
 
+/// Просьба подождать словами: 42589 секунд никто не переведёт в часы в уме.
+pub(crate) fn rate_wait(c: &Catalog, secs: &str) -> String {
+    let (key, name, value) = match secs.parse::<u64>() {
+        Ok(s) if s >= 3600 => ("error-rate-limited-wait-hours", "hours", s.div_ceil(3600).to_string()),
+        Ok(s) if s >= 60 => ("error-rate-limited-wait-minutes", "minutes", s.div_ceil(60).to_string()),
+        _ => ("error-rate-limited-wait", "seconds", secs.to_owned()),
+    };
+    c.fmt(key, &[(name, value.as_str())])
+}
+
 fn strings(list: &[String]) -> ModelRc<SharedString> {
     ModelRc::new(list.iter().map(SharedString::from).collect::<VecModel<_>>())
 }
 
 fn playlists(list: &[CardSpec]) -> ModelRc<ui::PlaylistItem> {
+    ModelRc::new(list.iter().map(playlist).collect::<VecModel<_>>())
+}
+
+fn playlist(c: &CardSpec) -> ui::PlaylistItem {
+    ui::PlaylistItem {
+        key: c.key,
+        title: c.title.as_str().into(),
+        info: c.info.as_str().into(),
+        cover: c.cover,
+        round: c.round,
+        pinned: c.pinned,
+        fresh: false,
+        leaving: false,
+    }
+}
+
+/// Карточки строки. Те, которых на этом месте раньше не было, помечены новыми.
+fn cards(list: &[CardSpec], before: Option<&[CardSpec]>) -> ModelRc<ui::CardData> {
     ModelRc::new(
         list.iter()
-            .map(|c| ui::PlaylistItem { key: c.key, title: c.title.as_str().into(), info: c.info.as_str().into(), cover: c.cover, round: c.round, pinned: c.pinned })
+            .enumerate()
+            .map(|(i, c)| ui::CardData {
+                key: c.key,
+                title: c.title.as_str().into(),
+                info: c.info.as_str().into(),
+                cover: c.cover,
+                round: c.round,
+                fresh: before.is_some_and(|b| b.get(i).is_none_or(|b| b.key != c.key)),
+            })
             .collect::<VecModel<_>>(),
     )
+}
+
+/// Закрытое ещё доигрывает уход, поэтому остаётся с прежним содержимым.
+fn keep_closing(old: &Model, model: &mut Model) {
+    if !model.menu.open {
+        model.menu = MenuModel { open: false, ..old.menu.clone() };
+    }
+    if !model.sort_menu.open {
+        model.sort_menu = SortMenuModel { open: false, ..old.sort_menu.clone() };
+    }
+    if !model.track_columns.menu_open {
+        model.track_columns.x = old.track_columns.x;
+        model.track_columns.y = old.track_columns.y;
+    }
+    if !model.toast.open {
+        model.toast = ToastModel { open: false, ..old.toast.clone() };
+    }
+    if !model.downloads.prompt {
+        let (next, old) = (&mut model.downloads, &old.downloads);
+        next.prompt_title = old.prompt_title.clone();
+        next.prompt_text = old.prompt_text.clone();
+        next.prompt_action = old.prompt_action.clone();
+        next.prompt_discard = old.prompt_discard;
+    }
+}
+
+/// Привести строки боковой панели к новому списку, не пересоздавая уцелевшие.
+/// Ушедшие остаются с пометкой; возвращает, сколько строк появилось и сколько уходит.
+fn sync_items(rows: &VecModel<ui::PlaylistItem>, next: &[CardSpec]) -> (usize, usize) {
+    let (mut added, mut at) = (0, 0);
+    for spec in next {
+        // Пропускаем уходящих и помечаем тех, кого в новом списке уже нет.
+        while let Some(mut item) = rows.row_data(at) {
+            if !item.leaving {
+                if next.iter().any(|c| c.key == item.key) {
+                    break;
+                }
+                item.leaving = true;
+                rows.set_row_data(at, item);
+            }
+            at += 1;
+        }
+        let mut item = playlist(spec);
+        match (at..rows.row_count()).find(|&i| rows.row_data(i).is_some_and(|r| !r.leaving && r.key == spec.key)) {
+            Some(from) => {
+                item.fresh = rows.row_data(from).is_some_and(|r| r.fresh);
+                if from == at {
+                    if rows.row_data(at).as_ref() != Some(&item) {
+                        rows.set_row_data(at, item);
+                    }
+                } else {
+                    rows.remove(from);
+                    rows.insert(at, item);
+                }
+            }
+            None => {
+                item.fresh = true;
+                rows.insert(at, item);
+                added += 1;
+            }
+        }
+        at += 1;
+    }
+    for i in at..rows.row_count() {
+        if let Some(mut item) = rows.row_data(i).filter(|r| !r.leaving) {
+            item.leaving = true;
+            rows.set_row_data(i, item);
+        }
+    }
+    (added, rows.iter().filter(|r| r.leaving).count())
 }
 
 fn blocked(list: &[BlockedRowModel]) -> ModelRc<ui::BlockedItem> {
     ModelRc::new(
         list.iter()
             .map(|b| ui::BlockedItem { id: b.id.as_str().into(), name: b.name.as_str().into(), artist: b.artist })
+            .collect::<VecModel<_>>(),
+    )
+}
+
+fn lyrics_providers(list: &[LyricsProviderRowModel]) -> ModelRc<ui::LyricsProviderRow> {
+    ModelRc::new(
+        list.iter()
+            .map(|p| ui::LyricsProviderRow {
+                id: p.id.as_str().into(),
+                name: p.name.as_str().into(),
+                info: p.info.as_str().into(),
+                enabled: p.enabled,
+            })
             .collect::<VecModel<_>>(),
     )
 }
@@ -525,6 +851,7 @@ fn sort_key(key: i32) -> SortKey {
         3 => SortKey::Album,
         4 => SortKey::Added,
         5 => SortKey::Duration,
+        6 => SortKey::Plays,
         _ => SortKey::Listed,
     }
 }
@@ -544,11 +871,15 @@ fn track_data(t: &TrackSpec) -> ui::TrackData {
         album: t.album,
         album_name: t.album_name.as_str().into(),
         added: t.added.as_str().into(),
+        plays: t.plays.as_str().into(),
+        my_plays: t.my_plays,
         length: t.length.as_str().into(),
         cover: t.cover,
         liked: t.liked,
         blocked: t.blocked,
         recommended: t.recommended,
+        load: t.load,
+        percent: t.percent,
     }
 }
 
@@ -563,18 +894,7 @@ fn row(spec: &RowSpec) -> ui::Row {
         flag: spec.flag,
         index: spec.index,
         track: track_data(&spec.track),
-        cards: ModelRc::new(
-            spec.cards
-                .iter()
-                .map(|c| ui::CardData {
-                    key: c.key,
-                    title: c.title.as_str().into(),
-                    info: c.info.as_str().into(),
-                    cover: c.cover,
-                    round: c.round,
-                })
-                .collect::<VecModel<_>>(),
-        ),
+        cards: cards(&spec.cards, None),
         tracks: ModelRc::new(spec.tracks.iter().map(track_data).collect::<VecModel<_>>()),
         color: Default::default(),
     }
@@ -594,6 +914,11 @@ fn callbacks(ui: &AppWindow) {
     on!(Nav.on_go(screen) => Action::Go(screen));
     on!(Nav.on_back() => Action::Back);
     on!(Nav.on_open_player(open) => Action::OpenPlayer(open));
+    #[cfg(target_os = "android")]
+    {
+        ui.global::<ui::Nav>().on_open_external(|url| crate::android::open_url(&url));
+        ui.global::<ui::Nav>().on_haptic(crate::android::haptic);
+    }
     on!(Nav.on_toggle_lyrics_size() => Action::ToggleLyricsSize);
     ui.global::<ui::Nav>().on_resized(|width, height| {
         #[cfg(not(target_os = "android"))]
@@ -636,6 +961,8 @@ fn callbacks(ui: &AppWindow) {
     on!(Player.on_seek(fraction) => Action::Seek(fraction));
     on!(Player.on_seek_by(seconds) => Action::SeekBy(seconds));
     on!(Player.on_like() => Action::Like);
+    on!(Player.on_previous_track() => Action::PreviousTrack);
+    on!(Player.on_save(x, y) => Action::SaveCurrent { x, y });
     on!(Player.on_toggle_shuffle() => Action::Shuffle);
     on!(Player.on_cycle_repeat() => Action::Repeat);
     on!(Player.on_set_volume(volume) => Action::Volume(volume));
@@ -644,8 +971,12 @@ fn callbacks(ui: &AppWindow) {
     on!(Settings.on_connect(id) => Action::Connect(id.into()));
     on!(Settings.on_logout(id) => Action::Logout(id.into()));
     on!(Settings.on_toggle_tint() => Action::ToggleTint);
+    on!(Settings.on_toggle_autoplay() => Action::ToggleAutoplay);
     on!(Settings.on_toggle_words() => Action::ToggleWords);
-    on!(Settings.on_toggle_netease() => Action::ToggleNetease);
+    on!(Settings.on_toggle_clips() => Action::ToggleClips);
+    on!(Settings.on_toggle_motion() => Action::ToggleMotion);
+    on!(Settings.on_toggle_lyrics_provider(id) => Action::ToggleLyricsProvider(id.into()));
+    on!(Settings.on_move_lyrics_provider(id, delta) => Action::MoveLyricsProvider { id: id.into(), delta });
     on!(Settings.on_toggle_block_featured() => Action::ToggleBlockFeatured);
     on!(Settings.on_unblock(id) => Action::Unblock(id.into()));
     on!(Settings.on_set_language(lang) => Action::SetLanguage(lang));
@@ -664,6 +995,21 @@ fn callbacks(ui: &AppWindow) {
         post(Action::ClosePromptOpen(false));
         quit_app();
     });
+    on!(Downloads.on_toggle() => Action::DownloadsToggle);
+    on!(Downloads.on_pause() => Action::DownloadsPause);
+    on!(Downloads.on_retry() => Action::DownloadsRetry);
+    on!(Downloads.on_clear() => Action::DownloadsClear);
+    on!(Downloads.on_toggle_auto() => Action::DownloadsAuto);
+    on!(Downloads.on_set_count(n) => Action::DownloadsCount(n));
+    on!(Downloads.on_set_limit(n) => Action::DownloadsLimit(n));
+    on!(Downloads.on_choose_folder() => Action::DownloadsFolder);
+    on!(Downloads.on_reset_folder() => Action::DownloadsFolderReset);
+    on!(Downloads.on_answer(yes) => Action::DownloadsAnswer(yes));
+    on!(Downloads.on_discard() => Action::DownloadsDiscard);
+    on!(Menu.on_download() => Action::MenuDownload);
+    on!(Menu.on_undownload() => Action::MenuUndownload);
+    on!(Menu.on_retry_download() => Action::MenuRetryDownload);
+    on!(Page.on_download() => Action::PageDownload);
     on!(ClosePrompt.on_cancel() => Action::ClosePromptOpen(false));
     on!(Login.on_back() => Action::LoginBack);
     on!(Menu.on_close() => Action::MenuClose);
@@ -687,13 +1033,17 @@ fn callbacks(ui: &AppWindow) {
     on!(Page.on_page_radio() => Action::PageRadio);
     on!(Page.on_block_page_artist() => Action::BlockPageArtist);
     on!(Home.on_select_chip(token) => Action::HomeChip(token.into()));
-    on!(Page.on_toggle_autoplay() => Action::ToggleAutoplay);
     on!(Page.on_focus_find() => Action::FocusFind);
     on!(Page.on_find(query) => Action::Find(query.into()));
     on!(Page.on_sort(key) => Action::Sort(sort_key(key)));
     on!(SortMenu.on_open_at(x, y) => Action::SortMenuOpen { x, y });
     on!(SortMenu.on_pick(key) => Action::Sort(sort_key(key)));
     on!(SortMenu.on_close() => Action::SortMenuClose);
+    on!(TrackColumns.on_open_menu(x, y) => Action::ColumnsMenuOpen { x, y });
+    on!(TrackColumns.on_close_menu() => Action::ColumnsMenuClose);
+    on!(TrackColumns.on_toggle(col) => Action::ColumnToggle(col));
+    on!(TrackColumns.on_reset() => Action::ColumnsReset);
+    on!(TrackColumns.on_save_widths(w0, w1, w2, w3, w4, w5) => Action::ColumnsSaveWidths([w0, w1, w2, w3, w4, w5]));
     on!(Page.on_link(index, to) => link(Place::Row(index), to));
     on!(Page.on_header_artist(to) => link(Place::Header, to));
     on!(Page.on_queue_link(index, to) => link(Place::Queue(index), to));
@@ -741,8 +1091,12 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_list_sort_album(g("list-sort-album"));
     s.set_list_sort_added(g("list-sort-added"));
     s.set_list_sort_duration(g("list-sort-duration"));
+    s.set_list_sort_plays(g("list-sort-plays"));
     s.set_list_sort_recent(g("list-sort-recent"));
     s.set_list_sort_author(g("list-sort-author"));
+    s.set_list_col_artist(g("list-col-artist"));
+    s.set_list_columns(g("list-columns"));
+    s.set_list_columns_reset(g("list-columns-reset"));
     s.set_list_loading_more(g("list-loading-more"));
 
     s.set_action_play(g("action-play"));
@@ -774,6 +1128,7 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_player_expand_lyrics(g("player-expand-lyrics"));
     s.set_player_collapse(g("player-collapse"));
     s.set_player_expand(g("player-expand"));
+    s.set_player_save(g("player-save"));
     s.set_player_add_liked(g("player-add-liked"));
     s.set_player_remove_liked(g("player-remove-liked"));
     s.set_player_seek(g("player-seek"));
@@ -796,8 +1151,11 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_settings_tint_info(g("settings-tint-info"));
     s.set_settings_words_title(g("settings-words-title"));
     s.set_settings_words_info(g("settings-words-info"));
-    s.set_settings_netease_title(g("settings-netease-title"));
-    s.set_settings_netease_info(g("settings-netease-info"));
+    s.set_settings_clips_title(g("settings-clips-title"));
+    s.set_settings_clips_info(g("settings-clips-info"));
+    s.set_settings_motion_title(g("settings-motion-title"));
+    s.set_settings_motion_info(g("settings-motion-info"));
+    s.set_settings_lyrics_providers(g("settings-lyrics-providers"));
     s.set_settings_language_title(g("settings-language-title"));
     s.set_settings_language_auto(g("settings-language-auto"));
     s.set_settings_language_ru(g("settings-language-ru"));
@@ -869,6 +1227,36 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_settings_blocklist_empty(g("settings-blocklist-empty"));
     s.set_settings_blocklist_unblock(g("settings-blocklist-unblock"));
 
+    s.set_library_tab_downloads(g("library-tab-downloads"));
+    s.set_action_download(g("action-download"));
+    s.set_action_undownload(g("action-undownload"));
+    s.set_action_finish_download(g("action-finish-download"));
+    s.set_downloads_discard(g("downloads-discard"));
+    s.set_action_cancel_download(g("action-cancel-download"));
+    s.set_action_retry_download(g("action-retry-download"));
+    s.set_action_cancel(g("action-cancel"));
+    s.set_downloads_open(g("downloads-open"));
+    s.set_downloads_pause(g("downloads-pause"));
+    s.set_downloads_resume(g("downloads-resume"));
+    s.set_downloads_retry(g("downloads-retry"));
+    s.set_downloads_clear(g("downloads-clear"));
+    s.set_downloads_clear_confirm(g("downloads-clear-confirm"));
+    s.set_downloads_state_queued(g("downloads-state-queued"));
+    s.set_downloads_state_done(g("downloads-state-done"));
+    s.set_downloads_state_failed(g("downloads-state-failed"));
+    s.set_settings_downloads(g("settings-downloads"));
+    s.set_settings_downloads_title(g("settings-downloads-title"));
+    s.set_settings_downloads_info(g("settings-downloads-info"));
+    s.set_settings_downloads_auto_title(g("settings-downloads-auto-title"));
+    s.set_settings_downloads_auto_info(g("settings-downloads-auto-info"));
+    s.set_settings_downloads_count(g("settings-downloads-count"));
+    s.set_settings_downloads_limit(g("settings-downloads-limit"));
+    s.set_settings_downloads_folder(g("settings-downloads-folder"));
+    s.set_settings_downloads_folder_default(g("settings-downloads-folder-default"));
+    s.set_settings_downloads_choose(g("settings-downloads-choose"));
+    s.set_settings_downloads_reset(g("settings-downloads-reset"));
+    s.set_settings_downloads_used(g("settings-downloads-used"));
+
     let c = cat.clone();
     s.on_fmt_listen_card(move |_, title| c.fmt("action-listen-card", &[("title", title.as_str())]).into());
     let c = cat.clone();
@@ -889,7 +1277,65 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
         c.fmt("login-pasted-chars", &[("count", &n)]).into()
     });
     let c = cat.clone();
-    s.on_fmt_rate_wait(move |_, secs| c.fmt("error-rate-limited-wait", &[("seconds", secs.as_str())]).into());
+    s.on_fmt_rate_wait(move |_, secs| rate_wait(&c, secs.as_str()).into());
 
     s.set_generation(s.get_generation() + 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn specs(keys: &[i32]) -> Vec<CardSpec> {
+        keys.iter().map(|&key| CardSpec { key, ..CardSpec::default() }).collect()
+    }
+
+    /// Ключи по порядку: `+` — новая строка, `-` — уходящая.
+    fn state(rows: &VecModel<ui::PlaylistItem>) -> String {
+        let one = |r: ui::PlaylistItem| {
+            format!(
+                "{}{}",
+                if r.leaving {
+                    "-"
+                } else if r.fresh {
+                    "+"
+                } else {
+                    ""
+                },
+                r.key
+            )
+        };
+        rows.iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn side_rows_grow_leave_and_return() {
+        let rows = VecModel::from(specs(&[1, 2, 3]).iter().map(playlist).collect::<Vec<_>>());
+        assert_eq!(sync_items(&rows, &specs(&[1, 2, 3])), (0, 0));
+        assert_eq!(sync_items(&rows, &specs(&[1, 4, 2, 3])), (1, 0));
+        assert_eq!(state(&rows), "1 +4 2 3");
+        assert_eq!(sync_items(&rows, &specs(&[1, 4, 3])), (0, 1));
+        assert_eq!(state(&rows), "1 +4 -2 3");
+        // Закрепили снова, пока строка складывалась: новая встаёт рядом с уходящей.
+        assert_eq!(sync_items(&rows, &specs(&[1, 4, 2, 3])), (1, 1));
+        assert_eq!(state(&rows).replace("-2 ", ""), "1 +4 +2 3");
+        // Порядок поменялся, ничего не появилось.
+        assert_eq!(sync_items(&rows, &specs(&[3, 1, 4, 2])).0, 0);
+        assert_eq!(state(&rows).replace("-2 ", "").replace(" -2", ""), "3 1 +4 +2");
+        assert_eq!(sync_items(&rows, &specs(&[])).0, 0);
+        assert!(rows.iter().all(|r| r.leaving));
+    }
+
+    #[test]
+    fn closing_popups_keep_their_text() {
+        let old = Model {
+            menu: MenuModel { open: true, title: "Песня".into(), ..MenuModel::default() },
+            toast: ToastModel { open: true, text: "Готово".into(), ..ToastModel::default() },
+            ..Model::default()
+        };
+        let mut next = Model::default();
+        keep_closing(&old, &mut next);
+        assert!(!next.menu.open && !next.toast.open);
+        assert_eq!((next.menu.title.as_str(), next.toast.text.as_str()), ("Песня", "Готово"));
+    }
 }

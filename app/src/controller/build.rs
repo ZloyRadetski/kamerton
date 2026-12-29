@@ -1,18 +1,35 @@
 //! Сборка модели интерфейса из состояния контроллера.
 
-use super::{Auth, Controller, LibraryState, Load, MenuTarget, SIDE_FROM, WIDE_FROM, is_liked_playlist, model::*};
+use super::{
+    Auth, Controller, LibraryState, Load, MenuTarget, SIDE_FROM, WIDE_FROM,
+    downloads::{TAB, TOP_SHELF, load_of},
+    is_liked_playlist,
+    model::*,
+};
 use crate::{
     text,
-    ui::{ErrorFix, ErrorKind, LyricsState, PageStatus, RowKind, Screen},
+    ui::{ErrorFix, ErrorKind, LoadState, LyricsState, PageStatus, RowKind, Screen},
 };
 use kamerton_core::{
     arrange::{fold, matches_collection},
     blocklist::filter_shelves,
+    downloads::{Item, State},
     Artwork, Collection, Error, HomeChip, Kind, Repeat, Shelf, Track,
 };
 
 /// Сколько карточек «Послушай ещё».
 const MORE_TO_HEAR: usize = 8;
+/// Сколько самых прослушиваемых видно до «Показать все».
+const TOP_ROWS: usize = 5;
+/// Сколько популярных треков видно в профиле артиста до «Показать все».
+pub(super) const ARTIST_TOP_TRACKS: usize = 10;
+/// Номер полки всех популярных треков артиста для «Показать все».
+pub(super) const ARTIST_TOP_SHELF: i32 = 2_000_000;
+/// Базовый номер полок профиля артиста (альбомы, синглы и т.п.) для «Показать все».
+pub(super) const ARTIST_SHELF_BASE: i32 = 2_000_001;
+
+/// Номер шапки у страницы без карточки. Не -1: так плеер говорит «источник неизвестен».
+pub(super) const LOOSE_PAGE: i32 = -2;
 
 impl Controller {
     pub fn model(&mut self) -> Model {
@@ -44,6 +61,7 @@ impl Controller {
             self.active.as_deref().and_then(|id| self.session.service(id)).map(|s| s.info().name.to_owned()).unwrap_or_default();
         let page = self.page(screen, wide, columns as usize);
         let sort_menu = self.sort_menu_model(&page);
+        let track_columns = self.track_columns_model();
         let has_results = screen == Screen::Search
             && !self.search.query.trim().is_empty()
             && matches!(&self.search.found.load, Load::Ready(r) if !r.tracks.is_empty() || !r.collections.is_empty());
@@ -51,6 +69,7 @@ impl Controller {
         Model {
             screen,
             section,
+            film: self.film_model(),
             opened_card,
             wide,
             side_player,
@@ -64,6 +83,8 @@ impl Controller {
             page,
             home_chips: if screen == Screen::Home { self.home_chips_model() } else { Vec::new() },
             scroll: (self.scroll_request, self.top().scroll),
+            turn: self.turn,
+            swap: self.swap,
             query: (self.search.set_query, self.search.query.clone()),
             search_filter: self.search.filter,
             has_results,
@@ -83,8 +104,10 @@ impl Controller {
             login: self.login_model(),
             menu: self.menu_model(),
             sort_menu,
+            track_columns,
             close_prompt: self.close_prompt,
             toast: self.toast_model(),
+            downloads: self.downloads_model(),
             locale: Some(self.catalog.locale()),
             next_cover: self.player.upcoming.first().map_or(0, |i| self.cover(&i.track.artwork)),
         }
@@ -122,6 +145,7 @@ impl Controller {
 
     fn track_with(&self, track: &Track, index: usize, now: i64, page_id: Option<&kamerton_core::MediaId>, covers: &mut crate::covers::Registry) -> TrackSpec {
         let on_same_album = track.album_id.as_ref().is_some_and(|id| page_id == Some(id));
+        let (load, percent) = load_of(&self.loads.shown, &track.id);
         TrackSpec {
             id: track.id.to_string(),
             index: index as i32,
@@ -132,11 +156,15 @@ impl Controller {
             album: track.album_id.is_some() && !on_same_album,
             album_name: if on_same_album { String::new() } else { track.album.clone().unwrap_or_default() },
             added: track.added_at.map(|ts| text::added_date(&self.catalog, ts, now)).unwrap_or_default(),
+            plays: track.plays.clone().unwrap_or_default(),
+            my_plays: self.listens.count(&track.id) as i32,
             length: track.duration_ms.map(text::clock).unwrap_or_default(),
             cover: covers.id(&track.artwork),
             liked: self.likes.get(&track.id).is_some_and(|l| l.shown),
             blocked: self.prefs.blocklist.is_track_blocked(track),
             recommended: false,
+            load,
+            percent,
         }
     }
 
@@ -219,6 +247,10 @@ impl Controller {
         if screen == Screen::Queue {
             return self.queue_page();
         }
+        // Скачанное играет и без сети, поэтому страница не ждёт ни входа, ни ответа сервиса.
+        if screen == Screen::Library && self.library_tab == TAB {
+            return self.downloads_page(columns);
+        }
         if let Some(Auth::Failed(error)) = self.active.as_deref().and_then(|id| self.auth.get(id)) {
             return failed(error);
         }
@@ -234,7 +266,7 @@ impl Controller {
             Screen::Home => self.home_page(wide, columns),
             Screen::Search => self.search_page(columns),
             Screen::Library => self.library_page(wide, columns),
-            _ => self.collection_page(columns),
+            _ => self.collection_page(wide, columns),
         }
     }
 
@@ -453,6 +485,45 @@ impl Controller {
         ready(rows)
     }
 
+    fn downloads_page(&mut self, columns: usize) -> PageModel {
+        self.sections.clear();
+        let split = |items: &[Item], done: bool| -> Vec<Track> {
+            items.iter().filter(|i| (i.status.state == State::Done) == done).map(|i| i.track.clone()).collect()
+        };
+        let (left, mut done) = (split(&self.loads.view.items, false), split(&self.loads.view.items, true));
+        done.reverse();
+        let service = self.active.clone().unwrap_or_default();
+        let kept = self.prefs.kept.get(&service).cloned().unwrap_or_default();
+        let top = self.top_shelf().tracks;
+        let mut rows = vec![RowSpec::new(RowKind::Downloads)];
+        if !left.is_empty() {
+            self.downloads_part(&mut rows, "downloads-current", &left, -1);
+        }
+        if !kept.is_empty() {
+            rows.push(RowSpec::small_section(&self.catalog.get("search-albums-playlists"), ""));
+            self.card_rows(&mut rows, &kept, columns, false);
+        }
+        if !top.is_empty() {
+            let more = if top.len() > TOP_ROWS { TOP_SHELF } else { -1 };
+            self.downloads_part(&mut rows, "downloads-top", &top[..top.len().min(TOP_ROWS)], more);
+        }
+        if !done.is_empty() {
+            self.downloads_part(&mut rows, "downloads-done", &done, -1);
+        }
+        if self.loads.view.items.is_empty() {
+            rows.push(RowSpec::message(&self.catalog.get("downloads-empty-title"), &self.catalog.get("downloads-empty-hint")));
+        }
+        ready(rows)
+    }
+
+    fn downloads_part(&mut self, rows: &mut Vec<RowSpec>, key: &str, tracks: &[Track], shelf: i32) {
+        let title = self.catalog.get(key);
+        let action = if shelf >= 0 { self.catalog.get("action-show-all") } else { String::new() };
+        rows.push(RowSpec { index: shelf, ..RowSpec::small_section(&title, &action) });
+        self.sections.push((self.visible.len(), title));
+        self.track_rows(rows, tracks);
+    }
+
     fn related_page(&mut self, columns: usize) -> PageModel {
         let (seed, shelves): (Track, Vec<Shelf>) = {
             let Some(state) = self.top().related.as_ref() else {
@@ -471,7 +542,7 @@ impl Controller {
             info: seed.artist_line(),
             cover: self.cover(&seed.artwork),
             round: false,
-            index: -1,
+            index: LOOSE_PAGE,
             flag: has_tracks,
             boxed: false,
             ..RowSpec::new(RowKind::Header)
@@ -489,14 +560,23 @@ impl Controller {
         }
         if rows.len() == 1 {
             rows.push(RowSpec::message("", &self.catalog.get("related-empty")));
+        } else if self.late_of_top().is_some() {
+            rows.push(RowSpec::new(RowKind::More));
         }
         PageModel { can_radio: self.capabilities().radio, ..ready(rows) }
     }
 
     fn shelf_page(&mut self, columns: usize) -> PageModel {
-        let Some(raw) = self.top().shelf.as_deref().cloned() else {
+        let Some(mut raw) = self.top().shelf.as_deref().cloned() else {
             return PageModel::default();
         };
+        let mut has_next = false;
+        if let Some(artist_id) = self.top().artist_tracks_of.clone()
+            && let Some((live_tracks, next)) = self.live_artist_tracks(&artist_id)
+        {
+            raw.tracks = live_tracks.to_vec();
+            has_next = next;
+        }
         let title = self.shelf_title(&raw.title);
         let shelf = filter_shelves(vec![raw], &self.prefs.blocklist).into_iter().next().unwrap_or(Shelf {
             title: String::new(),
@@ -511,12 +591,15 @@ impl Controller {
                 info: text::tracks(&self.catalog, shelf.tracks.len() as u64),
                 cover,
                 round: false,
-                index: -1,
+                index: LOOSE_PAGE,
                 flag: true,
                 boxed: false,
                 ..RowSpec::new(RowKind::Header)
             });
             self.track_rows(&mut rows, &shelf.tracks);
+            if has_next {
+                rows.push(RowSpec::new(RowKind::More));
+            }
             if !shelf.items.is_empty() {
                 rows.push(RowSpec::small_section(&self.catalog.get("search-albums-playlists"), ""));
                 self.card_rows(&mut rows, &shelf.items, columns, false);
@@ -532,22 +615,25 @@ impl Controller {
         ready(rows)
     }
 
-    fn collection_page(&mut self, columns: usize) -> PageModel {
+    fn collection_page(&mut self, wide: bool, columns: usize) -> PageModel {
         if self.top().related.is_some() {
             return self.related_page(columns);
         }
         if self.top().shelf.is_some() {
             return self.shelf_page(columns);
         }
-        let Some(state) = self.top_mut().collection.as_mut() else {
-            return PageModel::default();
-        };
-        match &state.page.load {
-            Load::Ready(_) => {}
-            Load::Failed(error) => return failed(error),
-            _ => return loading(),
+        {
+            let listens = &self.listens;
+            let Some(state) = self.stack.last_mut().and_then(|e| e.collection.as_mut()) else {
+                return PageModel::default();
+            };
+            match &state.page.load {
+                Load::Ready(_) => {}
+                Load::Failed(error) => return failed(error),
+                _ => return loading(),
+            }
+            state.ensure_arranged(listens);
         }
-        state.ensure_arranged();
 
         // Без клонирования CollectionPage и всех треков: берём только лёгкие поля и индексы.
         let (card, state_cut, query, sort, focus_id, page_info, has_next, total_tracks, has_album, has_added, header_artists, shelves, shown_count) = {
@@ -606,7 +692,14 @@ impl Controller {
             ..RowSpec::new(RowKind::Header)
         });
         if artist && total_tracks > 0 {
-            rows.push(RowSpec::small_section(&self.catalog.get("list-popular"), ""));
+            let more = shown_count > ARTIST_TOP_TRACKS || has_next;
+            rows.push(RowSpec {
+                title: self.catalog.get("list-popular"),
+                info: if more { self.catalog.get("action-show-all") } else { String::new() },
+                flag: true,
+                index: if more { ARTIST_TOP_SHELF } else { -1 },
+                ..RowSpec::new(RowKind::Section)
+            });
         }
         if !artist && total_tracks > 1 {
             let partly = has_next && !query.is_empty();
@@ -634,14 +727,18 @@ impl Controller {
             let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
             let catalog = &self.catalog;
             let likes = &self.likes;
+            let listens = &self.listens;
+            let shown = &self.loads.shown;
             let visible = &mut self.visible;
             if let Some(state) = self.stack.last().and_then(|e| e.collection.as_ref())
                 && let (Load::Ready(page), Some(cache)) = (&state.page.load, &state.cache)
             {
-                visible.reserve(cache.shown.len());
-                for &pos in &cache.shown {
+                let limit = if artist { ARTIST_TOP_TRACKS } else { usize::MAX };
+                visible.reserve(cache.shown.len().min(limit));
+                for &pos in cache.shown.iter().take(limit) {
                     let track = &page.tracks[cache.order[pos]];
                     let on_same_album = track.album_id.as_ref().is_some_and(|id| page_id == Some(id));
+                    let (load, percent) = load_of(shown, &track.id);
                     let spec = TrackSpec {
                         id: track.id.to_string(),
                         index: visible.len() as i32,
@@ -651,11 +748,15 @@ impl Controller {
                         album: track.album_id.is_some() && !on_same_album,
                         album_name: if on_same_album { String::new() } else { track.album.clone().unwrap_or_default() },
                         added: track.added_at.map(|ts| text::added_date(catalog, ts, now)).unwrap_or_default(),
+                        plays: track.plays.clone().unwrap_or_default(),
+                        my_plays: listens.count(&track.id) as i32,
                         length: track.duration_ms.map(text::clock).unwrap_or_default(),
                         cover: covers.id(&track.artwork),
                         liked: likes.get(&track.id).is_some_and(|l| l.shown),
                         blocked: self.prefs.blocklist.is_track_blocked(track),
                         recommended: false,
+                        load,
+                        percent,
                     };
                     let focus = focus_id.as_ref() == Some(&track.id);
                     visible.push(track.clone());
@@ -666,17 +767,40 @@ impl Controller {
         if shown_count == 0 && total_tracks > 0 {
             rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("list-nothing-hint")));
         }
-        if has_next {
+        if has_next && (!artist || shown_count < ARTIST_TOP_TRACKS) {
             rows.push(RowSpec::new(RowKind::More));
         }
-        for shelf in shelves.iter().filter(|s| !s.is_empty()) {
-            rows.push(RowSpec::small_section(&self.shelf_title(&shelf.title), ""));
-            if !shelf.tracks.is_empty() {
-                self.track_rows(&mut rows, &shelf.tracks);
+        let card_limit = if wide { 4 } else { 2 };
+        for (si, shelf) in shelves.iter().enumerate() {
+            if shelf.is_empty() {
+                continue;
             }
-            if !shelf.items.is_empty() {
-                self.card_rows(&mut rows, &shelf.items, columns, false);
+            if artist && !shelf.items.is_empty() {
+                let show_all = shelf.items.len() > card_limit;
+                rows.push(RowSpec {
+                    title: self.shelf_title(&shelf.title),
+                    info: if show_all { self.catalog.get("action-show-all") } else { String::new() },
+                    flag: true,
+                    index: if show_all { ARTIST_SHELF_BASE + si as i32 } else { -1 },
+                    ..RowSpec::new(RowKind::Section)
+                });
+                if !shelf.tracks.is_empty() {
+                    self.track_rows(&mut rows, &shelf.tracks);
+                }
+                let cards = shelf.items.iter().map(|c| self.card(c)).collect();
+                rows.push(RowSpec { cards, ..RowSpec::new(RowKind::CardCarousel) });
+            } else {
+                rows.push(RowSpec::small_section(&self.shelf_title(&shelf.title), ""));
+                if !shelf.tracks.is_empty() {
+                    self.track_rows(&mut rows, &shelf.tracks);
+                }
+                if !shelf.items.is_empty() {
+                    self.card_rows(&mut rows, &shelf.items, columns, false);
+                }
             }
+        }
+        if self.late_of_top().is_some() {
+            rows.push(RowSpec::new(RowKind::More));
         }
         let hidden = page_info.track_count.map_or(0, u64::from).saturating_sub(total_tracks as u64);
         if state_cut {
@@ -694,17 +818,19 @@ impl Controller {
         }
         let page_blocked = artist && self.prefs.blocklist.is_artist_blocked(&card.id);
         let can_radio = self.capabilities().radio && !is_liked_playlist(&card.id);
-        PageModel { page_blocked, can_radio, ..ready(rows) }
+        let (can_download, kept) = (self.can_download_list(&card.id) && total_tracks > 0, self.is_kept(&card.id));
+        let unfinished = self.is_unfinished(&card);
+        let hide_album = page_info.id.kind == Kind::Album;
+        PageModel { page_blocked, can_radio, can_download, kept, unfinished, hide_album, ..ready(rows) }
     }
 
     fn queue_page(&mut self) -> PageModel {
         let mut rows = Vec::new();
         let upcoming = &self.player.upcoming;
         let can_radio = self.capabilities().radio;
-        let autoplay = self.prefs.autoplay;
         if self.player.current.is_none() && upcoming.is_empty() {
             rows.push(RowSpec::message(&self.catalog.get("queue-empty-title"), &self.catalog.get("queue-empty-hint")));
-            return PageModel { can_radio, autoplay, ..ready(rows) };
+            return PageModel { can_radio, ..ready(rows) };
         }
         if let Some(item) = self.player.current.as_ref() {
             rows.push(RowSpec::small_section(&self.catalog.get("queue-now"), ""));
@@ -729,7 +855,7 @@ impl Controller {
         if upcoming.is_empty() {
             rows.push(RowSpec::message("", &self.catalog.get("queue-next-empty")));
         }
-        PageModel { can_clear: !upcoming.is_empty(), can_radio, autoplay, queue_len: upcoming.len() as i32, ..ready(rows) }
+        PageModel { can_clear: !upcoming.is_empty(), can_radio, queue_len: upcoming.len() as i32, ..ready(rows) }
     }
 
     fn player_model(&self) -> PlayerModel {
@@ -758,13 +884,17 @@ impl Controller {
             cover: track.map_or(0, |t| self.cover(&t.artwork)),
             artists: track.map(artist_links).unwrap_or_default(),
             album: track.is_some_and(|t| t.album_id.is_some()),
-            source: self.cards.find(self.playing_from()),
+            source: match self.playing_from() {
+                Some(from) if self.loose_page_id().as_ref() == Some(from) => LOOSE_PAGE,
+                from => self.cards.find(from),
+            },
             starting: self.cards.find(self.starting.as_ref()),
             playing: p.playing,
             buffering: p.buffering,
             recommended: p.current.as_ref().is_some_and(|i| i.auto),
             liked: track.and_then(|t| self.likes.get(&t.id)).is_some_and(|l| l.shown),
             can_like: caps.likes,
+            can_save: caps.likes || (caps.edit_playlists && caps.library),
             shuffle: p.shuffle,
             repeat: match p.repeat {
                 Repeat::Off => 0,
@@ -820,10 +950,34 @@ impl Controller {
                     .collect()
             })
             .unwrap_or_default();
+        let lyrics_providers = self
+            .prefs
+            .lyrics_providers
+            .iter()
+            .map(|p| {
+                let (title_key, info_key) = match p.id {
+                    super::LyricsProvider::Service => ("settings-lyrics-service-title", "settings-lyrics-service-info"),
+                    super::LyricsProvider::Lrclib => ("settings-lyrics-lrclib-title", "settings-lyrics-lrclib-info"),
+                    super::LyricsProvider::Karalyr => ("settings-lyrics-karalyr-title", "settings-lyrics-karalyr-info"),
+                    super::LyricsProvider::Kugou => ("settings-lyrics-kugou-title", "settings-lyrics-kugou-info"),
+                    super::LyricsProvider::Netease => ("settings-lyrics-netease-title", "settings-lyrics-netease-info"),
+                };
+                LyricsProviderRowModel {
+                    id: p.id.as_str().into(),
+                    name: self.catalog.get(title_key),
+                    info: self.catalog.get(info_key),
+                    enabled: p.enabled,
+                }
+            })
+            .collect();
         let mut model = SettingsModel {
             tint: self.prefs.tint,
+            autoplay: self.prefs.autoplay,
             words: self.prefs.words,
-            netease: self.prefs.netease,
+            has_clips: self.has_clips(),
+            clips: self.prefs.clips,
+            motion: self.prefs.motion,
+            lyrics_providers,
             has_lyrics: self.service().is_none() || self.can_lyrics(),
             language: self.prefs.language.to_index(),
             close_action: self.prefs.close_action.to_index(),
@@ -870,7 +1024,7 @@ impl Controller {
         let Some(menu) = &self.menu else {
             return MenuModel::default();
         };
-        let (x, y, picking) = (menu.x, menu.y, menu.picking);
+        let (x, y, picking, saving) = (menu.x, menu.y, menu.picking, menu.saving);
         let name = self.service().map(|s| s.info().name).unwrap_or_default();
         match &menu.target {
             MenuTarget::Card { card, .. } => {
@@ -889,6 +1043,9 @@ impl Controller {
                     cover: if is_liked_playlist(&card.id) { -1 } else { self.cover(&card.artwork) },
                     x,
                     y,
+                    can_download: self.can_download_list(&card.id),
+                    kept: self.is_kept(&card.id),
+                    unfinished: self.is_unfinished(&card),
                     url: card.url.unwrap_or_default(),
                     open_label: self.catalog.fmt("action-open-in", &[("service", name)]),
                     ..MenuModel::default()
@@ -920,6 +1077,8 @@ impl Controller {
                     .iter()
                     .find_map(|a| a.id.as_ref())
                     .is_some_and(|id| self.prefs.blocklist.is_artist_blocked(id));
+                let load = load_of(&self.loads.shown, &track.id).0;
+                let can_download = load == LoadState::None && !self.prefs.blocklist.is_track_blocked(&track) && self.store().is_some();
                 MenuModel {
                     open: true,
                     is_card: false,
@@ -943,8 +1102,13 @@ impl Controller {
                     url: track.url.clone().unwrap_or_default(),
                     open_label: self.catalog.fmt("action-open-in", &[("service", name)]),
                     picking,
+                    saving,
                     loading,
                     playlists: playlists.iter().map(|c| self.card(c)).collect(),
+                    can_download,
+                    load,
+                    kept: false,
+                    unfinished: false,
                 }
             }
         }
@@ -958,14 +1122,41 @@ impl Controller {
             return SortMenuModel::default();
         };
         let collections = tools.cover == 1;
+        let has_plays = !collections
+            && page.rows.iter().any(|r| r.kind == RowKind::Track && (!r.track.plays.is_empty() || r.track.my_plays > 0));
         SortMenuModel {
             open: true,
             collections,
             has_album: !collections && tools.boxed,
             has_added: !collections && tools.round,
+            has_plays,
             has_author: collections && tools.boxed,
             active: tools.index,
             reversed: tools.flag,
+            x,
+            y,
+        }
+    }
+
+    fn track_columns_model(&self) -> TrackColumnsModel {
+        let c = &self.prefs.track_columns;
+        let (menu_open, x, y) = match self.columns_menu {
+            Some((x, y)) => (true, x, y),
+            None => (false, 0.0, 0.0),
+        };
+        TrackColumnsModel {
+            show_artist: c.artist,
+            show_album: c.album,
+            show_added: c.added,
+            show_duration: c.duration,
+            show_plays: c.plays,
+            w_title: c.w_title,
+            w_artist: c.w_artist,
+            w_album: c.w_album,
+            w_added: c.w_added,
+            w_duration: c.w_duration,
+            w_plays: c.w_plays,
+            menu_open,
             x,
             y,
         }
@@ -975,6 +1166,7 @@ impl Controller {
         match &self.toast {
             None => ToastModel::default(),
             Some(t) => ToastModel {
+                open: true,
                 text: t.text.clone(),
                 error: t.error.as_ref().map(crate::errors::kind),
                 fix: t.error.as_ref().map_or(ErrorFix::None, |e| match e {

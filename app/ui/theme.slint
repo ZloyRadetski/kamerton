@@ -10,13 +10,18 @@ export global Theme {
     out property <color> light: #d9d9d9;
     out property <color> line: #2e2e2e;
     // Цвет от обложки; меняет только контроллер.
-    in property <color> accent: #ff5a1f;
+    in property <color> cover-accent: #ff5a1f;
+    // То, чем рисуем: окно плавно подводит его к `cover-accent`.
+    in-out property <color> accent: #ff5a1f;
     out property <string> display-font: "Unbounded";
 }
 
 // Обложки загружаются по запросу: привязка спрашивает картинку только у видимых элементов.
 export global Covers {
     in property <int> generation;
+    // Растёт, только когда кэш целиком сбросили (например, окно свернули в трей).
+    in property <int> dropped;
     pure callback get(int, float, int) -> image;
+    pure callback ready(int, float) -> bool;
     pure callback tint(int, int) -> color;
 }

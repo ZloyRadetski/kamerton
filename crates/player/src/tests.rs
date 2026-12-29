@@ -7,7 +7,7 @@ use crate::{
     render::Lease,
 };
 use async_trait::async_trait;
-use kamerton_core::{Artwork, AudioStream, Engine, EngineEvent, Error, Kind, MediaId, Result, StreamResolver, Track};
+use kamerton_core::{Artwork, AudioStream, Engine, EngineEvent, Error, Kind, MediaId, Result, StreamResolver, Track, downloads::*};
 use std::{
     any::Any,
     collections::HashMap,
@@ -202,6 +202,7 @@ impl StreamResolver for Resolver {
             mime: mime.into(),
             content_length: None,
             duration_ms: None,
+            expires: None,
         })
     }
 }
@@ -234,8 +235,18 @@ fn track(raw: &str) -> Track {
         album_id: None,
         duration_ms: None,
         added_at: None,
+        plays: None,
         artwork: Artwork::default(),
         url: None,
+    }
+}
+
+fn tuning() -> Tuning {
+    Tuning {
+        backoff: [20, 40, 80].map(Duration::from_millis).to_vec(),
+        read_timeout: Duration::from_secs(2),
+        prefetch_ms: 20_000,
+        idle_close: Duration::from_millis(300),
     }
 }
 
@@ -249,6 +260,10 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Rig {
+        Self::with_store(None).await
+    }
+
+    async fn with_store(store: Option<Arc<Store>>) -> Rig {
         let server = Server::start();
         let resolver = Arc::new(Resolver {
             server: server.clone(),
@@ -257,13 +272,8 @@ impl Rig {
             error: Mutex::new(None),
         });
         let device = Arc::new(Device::default());
-        let tuning = Tuning {
-            backoff: [20, 40, 80].map(Duration::from_millis).to_vec(),
-            read_timeout: Duration::from_secs(2),
-            prefetch_ms: 20_000,
-            idle_close: Duration::from_millis(300),
-        };
-        let engine = StreamEngine::with_output(resolver.clone(), Arc::new(FakeOutput(device.clone())), tuning);
+        let tuning = tuning();
+        let engine = StreamEngine::with_output(resolver.clone(), Arc::new(FakeOutput(device.clone())), tuning, store);
         let events = engine.events();
         engine.activate().await.unwrap();
         Rig { server, resolver, device, engine, events }
@@ -458,6 +468,31 @@ async fn a_new_load_cancels_the_previous_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn asks_for_the_next_address_early_and_reuses_it() {
+    let mut rig = Rig::new().await;
+    // До подготовки самого звука ещё далеко: она начинается за 20 секунд до конца.
+    rig.server.add("a.wav", wav(60.0, 0.5));
+    rig.server.add("b.wav", wav(60.0, 0.25));
+    rig.play("a.wav").await;
+    rig.engine.set_next(Some(&track("b.wav"))).await.unwrap();
+    rig.reach("a.wav", 500).await;
+    timeout(Duration::from_secs(3), async {
+        while rig.resolver.calls.load(SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("адрес следующего не спросили");
+    assert!(!rig.server.requests.lock().unwrap().iter().any(|(name, _)| name == "b.wav"), "сам файл ещё рано качать");
+    // «Вперёд» и «назад» обходятся известными адресами.
+    rig.play("b.wav").await;
+    rig.reach("b.wav", 100).await;
+    rig.play("a.wav").await;
+    rig.reach("a.wav", 100).await;
+    assert_eq!(rig.resolver.calls.load(SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn renews_an_expired_address() {
     let mut rig = Rig::new().await;
     rig.server.add("a.wav", wav(12.0, 0.5));
@@ -497,7 +532,7 @@ async fn reports_failures() {
     let mut rig = Rig::new().await;
     rig.server.add("a.wav", wav(1.0, 0.5));
     rig.server.add("junk.m4a", vec![7; 5000]);
-    for (raw, setup) in [("a.wav", 0), ("missing.wav", 1), ("junk.m4a", 1), ("a.wav", 2)] {
+    for (raw, setup) in [("a.wav", 0), ("missing.wav", 1), ("junk.m4a", 1), ("b.wav", 2)] {
         let (id, item) = (track(raw).id, track(raw));
         rig.server.down.store(setup == 0, SeqCst);
         *rig.resolver.error.lock().unwrap() = (setup == 2).then_some(Error::PremiumRequired);
@@ -619,4 +654,183 @@ async fn reopens_a_lost_device() {
     assert!(rig.engine.activate().await.is_err());
     rig.device.fail.store(false, SeqCst);
     rig.engine.activate().await.unwrap();
+}
+
+// --- загрузки
+
+struct Disk {
+    dir: std::path::PathBuf,
+    store: Arc<Store>,
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Disk {
+    fn new(name: &str) -> Disk {
+        let dir = std::env::temp_dir().join(format!("kamerton-player-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::open(&dir);
+        store.configure(|c| c.enabled = true);
+        store.set_ready(true);
+        Disk { dir, store }
+    }
+
+    async fn wait(&self, what: &str, done: impl Fn(&Store) -> bool) {
+        for _ in 0..1000 {
+            if done(&self.store) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("не дождались: {what}, {:?}", self.store.view());
+    }
+
+    async fn done(&self, raw: &str) -> Vec<u8> {
+        let id = track(raw).id;
+        self.wait("файл готов", |s| s.file(&id).is_some()).await;
+        std::fs::read(self.store.file(&id).unwrap().path).unwrap()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_and_plays_without_network() {
+    let disk = Disk::new("offline");
+    let mut rig = Rig::with_store(Some(disk.store.clone())).await;
+    let data = wav(3.0, 0.5);
+    rig.server.add("a.wav", data.clone());
+    // Обрывы и протухший адрес загрузке не мешают.
+    rig.server.cut.store(2, SeqCst);
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    disk.store.add([track("a.wav")], Owner::Manual);
+    assert_eq!(disk.done("a.wav").await, data);
+
+    rig.server.down.store(true, SeqCst);
+    let calls = rig.resolver.calls.load(SeqCst);
+    rig.play("a.wav").await;
+    rig.ended("a.wav").await;
+    near(rig.device.loud(), 3.0);
+    rig.engine.load(&track("a.wav"), 2000, true).await.unwrap();
+    rig.ended("a.wav").await;
+    near(rig.device.loud(), 4.0);
+    assert_eq!(rig.resolver.calls.load(SeqCst), calls, "сеть не понадобилась");
+    rig.engine.release().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumes_from_the_same_place() {
+    let disk = Disk::new("resume");
+    let rig = Rig::new().await;
+    let data = wav(20.0, 0.5);
+    rig.server.add("a.wav", data.clone());
+    disk.store.add([track("a.wav")], Owner::Manual);
+    // Прошлый запуск оставил начало файла.
+    let job = disk.store.claim().unwrap();
+    std::fs::write(&job.part, &data[..100_000]).unwrap();
+    disk.store.progress(&job.track.id, 100_000, Some(data.len() as u64));
+    disk.store.release(&job.track.id, Outcome::Again, "", None);
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    assert_eq!(disk.done("a.wav").await, data);
+    assert_eq!(rig.server.requests.lock().unwrap()[0], ("a.wav".into(), 100_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starts_over_when_the_file_changed() {
+    let disk = Disk::new("changed");
+    let rig = Rig::new().await;
+    let data = wav(5.0, 0.5);
+    rig.server.add("a.wav", data.clone());
+    disk.store.add([track("a.wav")], Owner::Manual);
+    let job = disk.store.claim().unwrap();
+    std::fs::write(&job.part, vec![7; 50_000]).unwrap();
+    disk.store.progress(&job.track.id, 50_000, Some(777_777));
+    disk.store.release(&job.track.id, Outcome::Again, "", None);
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    assert_eq!(disk.done("a.wav").await, data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn damaged_file_falls_back_to_network() {
+    let disk = Disk::new("damaged");
+    let mut rig = Rig::with_store(Some(disk.store.clone())).await;
+    let data = wav(3.0, 0.5);
+    rig.server.add("a.wav", data.clone());
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    disk.store.add([track("a.wav")], Owner::Manual);
+    disk.done("a.wav").await;
+    // Тот же размер, но внутри мусор.
+    std::fs::write(disk.store.file(&track("a.wav").id).unwrap().path, vec![0; data.len()]).unwrap();
+    rig.play("a.wav").await;
+    rig.ended("a.wav").await;
+    near(rig.device.loud(), 3.0);
+    assert_eq!(disk.done("a.wav").await, data, "скачан заново");
+    rig.engine.release().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_network_pauses_and_bad_track_fails() {
+    let disk = Disk::new("down");
+    let rig = Rig::new().await;
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    disk.store.add([track("нет.wav")], Owner::Manual);
+    disk.wait("ошибка", |s| s.status(&track("нет.wav").id).unwrap().state == State::Failed).await;
+    rig.server.add("a.wav", wav(1.0, 0.5));
+    rig.server.down.store(true, SeqCst);
+    disk.store.add([track("a.wav")], Owner::Manual);
+    disk.wait("нет сети", |s| s.view().halt == Some(Halt::Offline)).await;
+    assert_eq!(disk.store.status(&track("a.wav").id).unwrap().state, State::Queued);
+    rig.server.down.store(false, SeqCst);
+    disk.store.retry(None);
+    disk.done("a.wav").await;
+}
+
+fn resident_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status.lines().find_map(|l| l.strip_prefix("VmRSS:")).and_then(|l| l.trim().split(' ').next()?.parse().ok()).unwrap_or(0)
+}
+
+/// Файлы идут сразу на диск: пятьсот загрузок не копятся в памяти.
+/// `cargo test -p kamerton-player five_hundred -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "пишет на диск около 90 МБ"]
+async fn five_hundred_downloads_do_not_grow_memory() {
+    let disk = Disk::new("many");
+    let rig = Rig::new().await;
+    let data = wav(1.0, 0.5);
+    let names: Vec<String> = (0..500).map(|i| format!("{i}.wav")).collect();
+    for name in &names {
+        rig.server.add(name, data.clone());
+    }
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    let mut seen = Vec::new();
+    for part in names.chunks(100) {
+        disk.store.add(part.iter().map(|n| track(n)), Owner::Manual);
+        for name in part {
+            disk.done(name).await;
+        }
+        seen.push(resident_kb());
+    }
+    println!("{} байт в файле, память после каждой сотни, КБ: {seen:?}", data.len());
+    assert!(seen[4] < seen[0] + 5 * 1024, "{seen:?}");
+}
+
+/// Запускать с `TMPDIR` на разделе в 1 МБ.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "нужен крошечный раздел"]
+async fn full_disk_stops_downloads() {
+    let disk = Disk::new("full");
+    let rig = Rig::new().await;
+    for name in ["a.wav", "b.wav"] {
+        rig.server.add(name, wav(20.0, 0.5));
+    }
+    crate::download::spawn(disk.store.clone(), rig.resolver.clone(), tuning(), Duration::ZERO);
+    disk.store.add([track("a.wav"), track("b.wav")], Owner::Manual);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let view = disk.store.view();
+    println!("{:?} {:?}", view.halt, view.items.iter().map(|i| i.status).collect::<Vec<_>>());
+    assert_eq!(view.halt, Some(kamerton_core::downloads::Halt::DiskFull));
+    assert!(view.items.iter().all(|i| i.status.state == kamerton_core::downloads::State::Queued));
 }

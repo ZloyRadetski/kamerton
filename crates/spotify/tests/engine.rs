@@ -56,6 +56,7 @@ mod tests {
             album_id: None,
             duration_ms: raw[raw.len() - digits..].parse().ok(),
             added_at: None,
+            plays: None,
             artwork: Default::default(),
             url: None,
         }
@@ -407,7 +408,7 @@ mod tests {
     /// Очередь ведёт настоящая сессия, движок получает треки по одному.
     async fn session_drives_the_engine() {
         let b = bench();
-        let backend = Backend { service: b.spotify.clone(), engine: b.engine.clone() };
+        let backend = Backend { service: b.spotify.clone(), engine: b.engine.clone(), downloads: None };
         let session = Session::start(vec![backend], None);
         session.send(Command::Switch("spotify".into()));
         let tracks = ["a6000", "b6000", "c6000"].map(track).into();

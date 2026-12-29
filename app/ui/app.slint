@@ -5,15 +5,21 @@ import { MainView } from "main-view.slint";
 import { NavRail, BottomBar, MiniBar } from "chrome.slint";
 import { PhonePlayer, DesktopPlayer, SidePlayer } from "player.slint";
 import { WelcomeView } from "welcome.slint";
-import { TrackMenu, SortDropdown, ToastView, CloseDialog } from "overlay.slint";
+import { TrackMenu, SortDropdown, ColumnsDropdown, ToastView, CloseDialog, DownloadDialog } from "overlay.slint";
 import { Screen } from "types.slint";
 import { Strings } from "strings.slint";
-import { Nav, Home, Page, Search, Library, Player, Sidebar, Settings, Devices, Login, Menu, SortMenu, Toast, ClosePrompt } from "state.slint";
+import { Nav, Home, Page, Search, Library, Player, Sidebar, Settings, Devices, Login, Menu, SortMenu, TrackColumns, Toast, ClosePrompt, Downloads, Flight, Swap, Video } from "state.slint";
 
-export { Theme, Covers, Strings, Nav, Home, Page, Search, Library, Player, Sidebar, Settings, Devices, Login, Menu, SortMenu, Toast, ClosePrompt }
+export { Theme, Covers, Strings, Nav, Home, Page, Search, Library, Player, Sidebar, Settings, Devices, Login, Menu, SortMenu, TrackColumns, Toast, ClosePrompt, Downloads, Flight, Swap, Video }
 export * from "types.slint";
 
 export component AppWindow inherits Window {
+    private property <duration> swap-clock: Swap.clock;
+    changed swap-clock => { Swap.tick(); }
+    // В глобальных объектах анимаций нет, поэтому цвет перетекает здесь.
+    private property <color> ink: Theme.cover-accent;
+    animate ink { duration: 460ms; easing: ease-out; }
+    changed ink => { Theme.accent = self.ink; }
     title: "Kamerton";
     icon: @image-url("art/icon.png");
     background: Theme.bg;
@@ -28,22 +34,57 @@ export component AppWindow inherits Window {
 
     private property <bool> welcome: Nav.screen == Screen.start || Nav.screen == Screen.login;
     private property <bool> player-shown;
+    private property <bool> player-opaque;
+    private property <bool> player-pulling;
+    private property <length> player-pull;
+    private property <bool> player-open-commit;
+    private property <bool> nav-player-open: Nav.player-open;
+    changed nav-player-open => {
+        root.player-open-commit = false;
+        if root.nav-player-open {
+            root.player-pulling = false;
+            root.player-pull = 0px;
+        }
+    }
     private property <length> rail: Nav.wide ? 212px : 0px;
     private property <length> aside: Nav.side-player ? 396px : 0px;
-    private property <length> main-width: self.width - rail - aside;
+    private property <length> main-width: keys.width - rail - aside;
+
+    // Полоса системных жестов под содержимым; под клавиатурой её не видно.
+    private property <bool> typing: root.virtual-keyboard-size.height > 0px;
+    private property <length> strip: root.typing ? 0px : root.safe-area-insets.bottom;
+
+    // Всплывающее живёт, пока не доиграет уход.
+    private property <float> menu-t: Menu.open ? 1.0 : 0.0;
+    animate menu-t { duration: Menu.open ? 300ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> sort-t: SortMenu.open ? 1.0 : 0.0;
+    animate sort-t { duration: SortMenu.open ? 300ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> cols-t: TrackColumns.menu-open ? 1.0 : 0.0;
+    animate cols-t { duration: TrackColumns.menu-open ? 300ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> ask-t: Downloads.prompt ? 1.0 : 0.0;
+    animate ask-t { duration: Downloads.prompt ? 300ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> closing-t: ClosePrompt.open ? 1.0 : 0.0;
+    animate closing-t { duration: ClosePrompt.open ? 300ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <float> toast-t: Toast.open ? 1.0 : 0.0;
+    animate toast-t { duration: Toast.open ? 300ms : 180ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
 
     function report() {
-        Nav.resized(root.width, root.height);
+        Nav.resized(keys.width, keys.height);
     }
-    changed width => { root.report(); }
-    changed height => { root.report(); }
     init => { root.report(); }
 
     keys := FocusScope {
-        width: 100%;
-        height: 100%;
+        // Вырез камеры, системные полосы и клавиатура на телефоне; на ПК отступы нулевые.
+        x: root.safe-area-insets.left;
+        y: root.safe-area-insets.top;
+        width: root.width - self.x - root.safe-area-insets.right;
+        height: (root.typing
+            ? min(root.virtual-keyboard-position.y, root.height - root.safe-area-insets.bottom)
+            : root.height - root.safe-area-insets.bottom) - self.y;
+        changed width => { root.report(); }
+        changed height => { root.report(); }
         key-pressed(event) => {
-            if event.text == Key.Escape {
+            if event.text == Key.Escape || event.text == Key.Back {
                 Nav.back();
                 return accept;
             }
@@ -73,25 +114,52 @@ export component AppWindow inherits Window {
         }
 
         if !root.welcome: Rectangle {
+            // Пока полный плеер целиком перекрывает экран, фоновые списки не рисуются.
+            visible: !(Player.has-track && Nav.player-open && root.player-opaque);
             if Nav.wide: NavRail {
                 x: 0;
                 width: root.rail;
             }
             private property <length> bottom: Nav.wide
                 ? (Player.has-track && !Nav.side-player ? 100px : 0px)
-                : bar.height;
+                : root.typing ? 0px : bar.height;
             main := MainView {
                 x: root.rail + (Nav.wide ? 16px : 0px);
                 y: Nav.wide ? 16px : 0px;
                 width: root.main-width - (Nav.wide ? 32px : 0px);
                 height: parent.height - self.y - parent.bottom;
             }
+            // Продолжение нижней панели до края экрана; под раскрытым плеером цвет фона.
+            if !Nav.wide && root.strip > 0px: Rectangle {
+                y: parent.height;
+                width: parent.width;
+                height: root.strip;
+                background: Nav.player-open || root.player-open-commit ? Theme.bg : Theme.panel;
+                animate background { duration: 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+            }
             bar := BottomBar {
-                visible: !Nav.wide;
+                // Пока открыта клавиатура, место нужнее результатам поиска.
+                visible: !Nav.wide && !root.typing;
                 hide-cover: root.player-shown;
                 x: 0;
                 y: parent.height - self.height;
                 width: parent.width;
+                pull-open(pull) => {
+                    root.player-pulling = true;
+                    root.player-pull = pull;
+                }
+                drop-open(pull, speed) => {
+                    root.player-pulling = false;
+                    root.player-pull = 0px;
+                    if (pull > 90px && speed < 0.3) || (pull > 20px && speed < -0.5) {
+                        root.player-open-commit = true;
+                        Nav.open-player(true);
+                    }
+                }
+                cancel-open => {
+                    root.player-pulling = false;
+                    root.player-pull = 0px;
+                }
             }
             if Nav.wide && !Nav.side-player && Player.has-track: MiniBar {
                 hide-cover: root.player-shown;
@@ -112,21 +180,56 @@ export component AppWindow inherits Window {
             width: parent.width;
             height: parent.height;
             open: Nav.player-open;
+            opening: root.player-pulling;
+            open-pull: root.player-pull;
+            open-commit: root.player-open-commit;
             changed shown => { root.player-shown = self.shown; }
+            changed opaque => { root.player-opaque = self.opaque; }
         }
         if Player.has-track && !root.welcome && Nav.wide: DesktopPlayer {
             width: parent.width;
             height: parent.height;
             open: Nav.player-open;
             changed shown => { root.player-shown = self.shown; }
+            changed opaque => { root.player-opaque = self.opaque; }
         }
-        if Menu.open: TrackMenu { }
-        if SortMenu.open: SortDropdown { }
-        if ClosePrompt.open: CloseDialog { }
-        if Toast.text != "" || Toast.is-error: ToastView {
+        // Затемнение закрывает весь экран вместе с системными полосами.
+        if Menu.open || root.menu-t > 0.001: TrackMenu {
+            t: root.menu-t;
+            x: -keys.x;
+            y: -keys.y;
+            width: root.width;
+            height: keys.y + keys.height + root.strip;
+            strip: root.strip;
+        }
+        if SortMenu.open || root.sort-t > 0.001: SortDropdown {
+            t: root.sort-t;
+            x: -keys.x;
+            y: -keys.y;
+            width: root.width;
+            height: keys.y + keys.height + root.strip;
+            strip: root.strip;
+        }
+        if TrackColumns.menu-open || root.cols-t > 0.001: ColumnsDropdown {
+            t: root.cols-t;
+            x: -keys.x;
+            y: -keys.y;
+            width: root.width;
+            height: keys.y + keys.height + root.strip;
+        }
+        if Downloads.prompt || root.ask-t > 0.001: DownloadDialog {
+            t: root.ask-t;
+            x: -keys.x;
+            y: -keys.y;
+            width: root.width;
+            height: keys.y + keys.height + root.strip;
+        }
+        if ClosePrompt.open || root.closing-t > 0.001: CloseDialog { t: root.closing-t; }
+        if Toast.open || root.toast-t > 0.001: ToastView {
+            t: root.toast-t;
             limit: parent.width - 24px;
             x: (parent.width - self.width) / 2;
-            y: parent.height - self.height - (Nav.wide ? 16px : 150px);
+            y: parent.height - self.height - (Nav.wide ? 16px : 150px) + (1.0 - root.toast-t) * 24px;
         }
     }
 }

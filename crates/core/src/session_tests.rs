@@ -106,6 +106,7 @@ fn rig(path: Option<PathBuf>) -> Rig {
     let backend = |id, engine: &Arc<FakeEngine>| Backend {
         service: Arc::new(FakeService(ServiceInfo { id, name: id, login_hint: "", capabilities: Default::default() })),
         engine: engine.clone(),
+        downloads: None,
     };
     let s = Session::start(vec![backend("a", &a), backend("b", &b)], path);
     Rig { s, a, b, log }
@@ -249,6 +250,15 @@ async fn previous_restarts_then_goes_back() {
     r.run(Command::Previous).await;
     assert_eq!(r.take(), ["a seek 0"]);
     let s = r.run(Command::Previous).await;
+    assert_eq!(s.current.unwrap().track.id, id(0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn previous_track_never_restarts() {
+    let r = Rig::playing(None, 3).await;
+    r.run(Command::Next).await;
+    r.emit(&r.a, at(1, 10_000)).await;
+    let s = r.run(Command::PreviousTrack).await;
     assert_eq!(s.current.unwrap().track.id, id(0));
 }
 

@@ -1,7 +1,7 @@
 //! Запуск демонстрации и снимки экранов без окна.
 
 use super::{Mode, SPOTIFY, Setup, YTMUSIC, backends, content};
-use crate::{App, Options, bind, controller::{Action, LinkTo, Msg, Place}, covers, ui};
+use crate::{App, Options, bind, controller::{Action, LinkTo, Msg, Place, SIDE_FROM}, covers, ui};
 use kamerton_core::Command;
 use slint::{
     ComponentHandle, PhysicalSize, PlatformError,
@@ -41,6 +41,14 @@ pub const SCREENS: &[&str] = &[
     "devices",
     "player",
     "lyrics",
+    "player-lifted",
+    "player-docking",
+    "player-text",
+    "player-pulled",
+    "player-closed",
+    "mini-swipe",
+    "mini-next",
+    "mini-save",
     "settings",
     "start",
     "login-1",
@@ -53,6 +61,23 @@ pub const SCREENS: &[&str] = &[
     "offline",
     "outdated",
     "long",
+    "shelves",
+    "long-hover",
+    "long-drag",
+    "lyrics-hover",
+    "settings-hover",
+    "downloads",
+    "downloads-playlist",
+    "downloads-menu",
+    "downloads-menu-done",
+    "downloads-enable",
+    "downloads-list",
+    "downloads-remove",
+    "downloads-settings",
+    "downloads-offline",
+    "clip",
+    "motion",
+    "settings-video",
 ];
 
 type Step = Box<dyn FnOnce(&bind::App)>;
@@ -61,12 +86,14 @@ fn setup_for(screen: &str) -> Setup {
     Setup {
         mode: match screen {
             "loading" => Mode::Loading,
-            "offline" => Mode::Offline,
+            "offline" | "downloads-offline" => Mode::Offline,
             "outdated" => Mode::Outdated,
             _ => Mode::Normal,
         },
         signed_out: screen == "start" || screen.starts_with("login"),
-        long: screen == "long",
+        long: screen.starts_with("long"),
+        shelves: screen == "shelves",
+        downloads: screen.starts_with("downloads").then(|| std::env::temp_dir().join(format!("kamerton-demo-{}", std::process::id()))),
     }
 }
 
@@ -110,9 +137,16 @@ fn begin(app: &bind::App, setup: &Setup) {
     if setup.signed_out {
         return;
     }
+    // Скачивать умеет только YouTube Music.
+    let service = if setup.downloads.is_some() { YTMUSIC } else { SPOTIFY };
+    if setup.downloads.is_some() {
+        for index in [0, 0, 0, 0, 1, 1, 1, 5, 5, 5, 7, 7, 7, 3, 3, 3, 2, 2, 2] {
+            controller.listens.add(&content::track(service, index), crate::controller::listens::today());
+        }
+    }
     let session = controller.session();
-    session.send(Command::Switch(SPOTIFY.into()));
-    let tracks = [0, 1, 2, 3, 4, 5, 7].map(|i| content::track(SPOTIFY, i)).to_vec();
+    session.send(Command::Switch(service.into()));
+    let tracks = [0, 1, 2, 3, 4, 5, 7].map(|i| content::track(service, i)).to_vec();
     controller.play("Любимое".into(), tracks, 0, None, None);
     session.send(Command::Seek(74_000));
     session.send(Command::SetRepeat(kamerton_core::Repeat::All));
@@ -141,6 +175,15 @@ fn steps(screen: &str) -> Vec<Step> {
         // Мышь над строкой и над её кнопкой «…».
         "hover" => vec![go(Screen::Library), open_playlist(0), hover(0.5)],
         "hover-button" => vec![go(Screen::Library), open_playlist(0), hover(0.0)],
+        "downloads" => tab(4),
+        "downloads-playlist" => vec![go(Screen::Library), open_playlist(0)],
+        "downloads-menu" => vec![go(Screen::Library), open_playlist(0), act(Action::Menu { index: 7, x: 700.0, y: 330.0 })],
+        "downloads-menu-done" => vec![go(Screen::Library), open_playlist(0), act(Action::Menu { index: 0, x: 700.0, y: 330.0 })],
+        "downloads-enable" => vec![go(Screen::Settings), act(Action::DownloadsToggle), act(Action::DownloadsToggle)],
+        "downloads-list" => vec![go(Screen::Library), open_playlist(1), act(Action::PageDownload)],
+        "downloads-remove" => vec![go(Screen::Library), open_playlist(1), act(Action::PageDownload), act(Action::DownloadsAnswer(true)), act(Action::PageDownload)],
+        "downloads-settings" => vec![go(Screen::Settings), act(Action::DownloadsAuto), scroll(900.0)],
+        "downloads-offline" => vec![go(Screen::Home)],
         "artist" => vec![
             go(Screen::Library),
             act(Action::LibraryTab(2)),
@@ -171,8 +214,70 @@ fn steps(screen: &str) -> Vec<Step> {
             }
             steps
         }
+        // Полоса прокрутки: мышь над списком и перетаскивание.
+        "long-hover" => vec![go(Screen::Library), open_playlist(1), hover(0.5)],
+        "long-drag" => vec![go(Screen::Library), open_playlist(1), drag_scrollbar()],
+        // Жесты: обложка поднята и отпущена, на полпути в шапку, поднята совсем.
+        "player-lifted" => with_drag(act(Action::OpenPlayer(true)), (0.5, 0.5), (0.5, 0.36), true),
+        "player-docking" => with_drag(act(Action::OpenPlayer(true)), (0.5, 0.6), (0.5, 0.2), false),
+        "player-text" => with_drag(act(Action::OpenPlayer(true)), (0.5, 0.6), (0.5, 0.18), true),
+        // Плеер стянут вниз: ещё под пальцем и уже отпущен.
+        "player-pulled" => with_drag(act(Action::OpenPlayer(true)), (0.5, 0.3), (0.5, 0.5), false),
+        "player-closed" => with_drag(act(Action::OpenPlayer(true)), (0.5, 0.3), (0.5, 0.5), true),
+        // Мини-плеер внизу телефона.
+        "mini-swipe" => with_drag(go(Screen::Home), (0.5, 0.862), (0.25, 0.862), false),
+        "mini-next" => with_drag(go(Screen::Home), (0.5, 0.862), (0.25, 0.862), true),
+        "mini-save" => vec![act(Action::SaveCurrent { x: 700.0, y: 700.0 })],
+        "lyrics-hover" => vec![act(Action::OpenPlayer(true)), act(Action::ToggleLyricsSize), hover(0.7)],
+        "clip" => vec![act(Action::OpenPlayer(true)), film(640, 360, true)],
+        "motion" => vec![act(Action::OpenPlayer(true)), film(480, 480, false)],
+        "settings-video" => vec![go(Screen::Settings), scroll(500.0)],
+        "settings-hover" => vec![go(Screen::Settings), hover(0.4)],
         _ => Vec::new(),
     }
+}
+
+/// Выдуманный кадр: `whole` — клип целиком, иначе анимированная обложка.
+fn film(width: u32, height: u32, whole: bool) -> Step {
+    Box::new(move |app| {
+        let mut frame = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(width, height);
+        for (i, pixel) in frame.make_mut_slice().iter_mut().enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            let edge = x < 6 || y < 6 || x >= width - 6 || y >= height - 6;
+            *pixel = if edge {
+                slint::Rgba8Pixel::new(255, 80, 60, 255)
+            } else {
+                slint::Rgba8Pixel::new((x * 255 / width) as u8, (y * 255 / height) as u8, 160, 255)
+            };
+        }
+        let video = app.ui.global::<ui::Video>();
+        video.set_frame(slint::Image::from_rgba8(frame));
+        video.set_whole(whole);
+        video.set_on(true);
+    })
+}
+
+/// Потянуть полосу прокрутки основного списка до середины и не отпускать.
+fn drag_scrollbar() -> Step {
+    Box::new(move |app| {
+        let window = app.ui.window();
+        let size = window.size().to_logical(window.scale_factor());
+        let x = size.width - if size.width >= SIDE_FROM { 417.0 } else { 21.0 };
+        let (at, button) = (|y: f32| slint::LogicalPosition::new(x, y), PointerEventButton::Left);
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(size.height * 0.3) });
+        window.dispatch_event(WindowEvent::PointerPressed { position: at(size.height * 0.3), button });
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(size.height * 0.5) });
+    })
+}
+
+/// Прокрутить колесом то, что под серединой окна.
+fn scroll(by: f32) -> Step {
+    Box::new(move |app| {
+        let window = app.ui.window();
+        let size = window.size().to_logical(window.scale_factor());
+        let position = slint::LogicalPosition::new(size.width * 0.4, size.height * 0.5);
+        window.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -by });
+    })
 }
 
 fn click(x: f32, y: f32) -> Step {
@@ -183,6 +288,32 @@ fn click(x: f32, y: f32) -> Step {
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
     })
+}
+
+/// Шаг, а за ним — протянуть нажатие между точками (в долях окна) и отпустить, если нужно.
+fn with_drag(first: Step, from: (f32, f32), to: (f32, f32), release: bool) -> Vec<Step> {
+    let point = move |app: &bind::App, part: f32| {
+        let window = app.ui.window();
+        let size = window.size().to_logical(window.scale_factor());
+        let (x, y) = (from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part);
+        slint::LogicalPosition::new(size.width * x, size.height * y)
+    };
+    let button = PointerEventButton::Left;
+    let mut steps: Vec<Step> = vec![first];
+    steps.push(Box::new(move |app| {
+        app.ui.window().dispatch_event(WindowEvent::PointerPressed { position: point(app, 0.0), button });
+    }));
+    for part in [0.1, 0.5, 1.0] {
+        steps.push(Box::new(move |app| {
+            app.ui.window().dispatch_event(WindowEvent::PointerMoved { position: point(app, part) });
+        }));
+    }
+    if release {
+        steps.push(Box::new(move |app| {
+            app.ui.window().dispatch_event(WindowEvent::PointerReleased { position: point(app, 1.0), button });
+        }));
+    }
+    steps
 }
 
 /// Ctrl и буква: на русской раскладке вместо `v` приходит `м`.
@@ -231,6 +362,7 @@ pub fn run(options: Options, screen: Option<&str>) -> Result<(), PlatformError> 
     let result = app.inner.ui.run();
     drop(timer);
     app.stop();
+    clean(&setup);
     result
 }
 
@@ -342,6 +474,13 @@ fn play(screen: &str, width: u32, height: u32, script: Vec<Step>) -> Result<(App
     Ok((app, canvas))
 }
 
+/// Убрать выдуманные загрузки.
+fn clean(setup: &Setup) {
+    if let Some(dir) = &setup.downloads {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Нарисовать экран программным рендерером и сохранить в PNG. Окно не открывается.
 pub fn screenshot(screen: &str, width: u32, height: u32, file: &Path) -> Result<(), PlatformError> {
     let (app, canvas) = play(screen, width, height, steps(screen))?;
@@ -349,6 +488,7 @@ pub fn screenshot(screen: &str, width: u32, height: u32, file: &Path) -> Result<
     let saved =
         image::save_buffer(file, &bytes, width, height, image::ExtendedColorType::Rgb8).map_err(|e| PlatformError::Other(e.to_string()));
     app.stop();
+    clean(&setup_for(screen));
     saved
 }
 

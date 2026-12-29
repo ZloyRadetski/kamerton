@@ -2,33 +2,41 @@
 //! действия пользователя → команды и вызовы сервиса. Slint здесь не нужен.
 
 mod build;
+mod downloads;
+pub(crate) mod film;
+pub(crate) mod listens;
 mod login;
 pub mod model;
-mod prefs;
+mod pages;
+pub(crate) mod prefs;
 #[cfg(test)]
 mod tests;
 
 use crate::i18n::{Catalog, Language};
 use crate::lyrics::timed;
+use crate::video::Moving;
 use crate::{
     covers::Registry,
     errors,
-    ui::{ErrorFix, Screen},
+    ui::{ErrorFix, Screen, Turn},
 };
 use kamerton_core::{
     arrange::{CollectionSort, CollectionSortKey, Sort, SortKey, fold, matches},
     blocklist::{filter_autoplay, filter_shelves},
+    gate::background,
     AuthState, Capabilities, Collection, CollectionPage, Command, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection,
     LoginProgress, LoginStep, Lyrics, MediaId, Page, PlayerState, Repeat, Result, SearchResults, Service, SessionHandle, Shelf, Track,
 };
 use model::PositionModel;
-pub use prefs::{CloseAction, Prefs};
+use pages::{Body, Key, Pages, What, same_list};
+pub use prefs::{CloseAction, LyricsProvider, LyricsProviderPref, Prefs};
 use std::{
+    cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{runtime::Handle, task::AbortHandle};
 
@@ -37,8 +45,10 @@ const TOAST_TIME: Duration = Duration::from_millis(2200);
 const ERROR_TOAST_TIME: Duration = Duration::from_secs(5);
 const CONFIRM_TIME: Duration = Duration::from_secs(4);
 const RECENT_LIMIT: usize = 8;
+/// Полка, которую сервис отдаёт отдельно, см. `Service::late`.
+const LATE_SHELF: &str = "@shelf-collaborators";
 const WIDE_FROM: f32 = 720.0;
-const SIDE_FROM: f32 = 1080.0;
+pub(crate) const SIDE_FROM: f32 = 1080.0;
 /// Специальный идентификатор виртуального плейлиста «Любимые треки».
 pub(crate) const LIKED_RAW: &str = "__kamerton_liked__";
 
@@ -56,6 +66,49 @@ async fn open_collection(service: Arc<dyn Service>, card: Collection) -> Result<
     } else {
         service.open(&card.id).await
     }
+}
+
+/// Перечитанная страница приходит без нижних полок: оставляем уже показанные.
+fn carry_late(old: &[Shelf], new: &mut Vec<Shelf>) {
+    if !new.iter().any(|s| s.title == LATE_SHELF) {
+        new.extend(old.iter().filter(|s| s.title == LATE_SHELF).cloned());
+    }
+}
+
+/// Перечитать показанную страницу. Начало списка прежнее — хвост оставляем, иначе собираем его
+/// заново и отдаём целиком, чтобы список на экране не укорачивался.
+async fn reread_collection(service: Arc<dyn Service>, card: Collection, old: CollectionPage) -> Result<CollectionPage> {
+    let mut page = open_collection(service.clone(), card).await?;
+    if same_list(&old, &page) {
+        page.tracks = old.tracks;
+        page.next = None;
+    } else if old.next.is_none() {
+        while let Some(next) = page.next.take() {
+            let more = more_tracks(service.clone(), source_of(&page.info.id), next).await?;
+            page.tracks.extend(more.items);
+            page.next = more.next;
+        }
+    }
+    Ok(page)
+}
+
+/// Перечитывание того, что уже на экране, уступает очередь остальным запросам.
+async fn when_free<T>(quiet: bool, page: impl Future<Output = T>) -> T {
+    if quiet { background(page).await } else { page.await }
+}
+
+/// Чей это ответ: по нему страница ляжет в память, даже если её уже закрыли.
+pub struct Fetched {
+    key: Option<Key>,
+    /// Часть запросов не удалась, и страница могла прийти неполной.
+    partial: bool,
+}
+
+/// Дождаться страницы и заметить, не потерялось ли что-то по дороге.
+async fn fetched<T>(service: &Arc<dyn Service>, key: Option<Key>, page: impl Future<Output = Result<T>>) -> (Fetched, Result<T>) {
+    let before = service.failures();
+    let result = page.await;
+    (Fetched { key, partial: service.failures() != before }, result)
 }
 
 /// Действия пользователя.
@@ -90,9 +143,13 @@ pub enum Action {
     Toggle,
     Next,
     Previous,
+    /// Прошлый трек, даже если текущий играет давно.
+    PreviousTrack,
     Seek(f32),
     SeekBy(i32),
     Like,
+    /// Меню «куда сохранить» для играющего трека.
+    SaveCurrent { x: f32, y: f32 },
     Shuffle,
     Repeat,
     Volume(f32),
@@ -102,7 +159,10 @@ pub enum Action {
     Logout(String),
     ToggleTint,
     ToggleWords,
-    ToggleNetease,
+    ToggleClips,
+    ToggleMotion,
+    ToggleLyricsProvider(String),
+    MoveLyricsProvider { id: String, delta: i32 },
     ToggleBlockFeatured,
     ToggleAutoplay,
     Unblock(String),
@@ -134,14 +194,35 @@ pub enum Action {
     FocusFind,
     /// Поиск внутри открытого списка.
     Find(String),
-    /// Порядок списка; повторный выбор переворачивает.
+    /// Порядок списка; повторный выбор переворачивает, третий — сбрасывает.
     Sort(SortKey),
     SortMenuOpen { x: f32, y: f32 },
     SortMenuClose,
+    ColumnsMenuOpen { x: f32, y: f32 },
+    ColumnsMenuClose,
+    ColumnToggle(i32),
+    ColumnsSaveWidths([f32; 6]),
+    ColumnsReset,
     /// Страница альбома или исполнителя трека.
     Link { place: Place, to: LinkTo },
     ToastAct(ErrorFix),
     ToastUndo,
+    MenuDownload,
+    MenuUndownload,
+    MenuRetryDownload,
+    PageDownload,
+    DownloadsToggle,
+    DownloadsPause,
+    DownloadsRetry,
+    DownloadsClear,
+    DownloadsAuto,
+    DownloadsCount(i32),
+    DownloadsLimit(i32),
+    DownloadsFolder,
+    DownloadsFolderReset,
+    DownloadsAnswer(bool),
+    /// Удалить не до конца скачанный список.
+    DownloadsDiscard,
 }
 
 /// Чей это ответ: сервис и номер запроса.
@@ -156,14 +237,15 @@ pub enum Msg {
     Ui(Action),
     State(Box<PlayerState>),
     Restored(String, Result<AuthState>),
-    Home(Ticket, bool, Result<HomeFeed>),
-    RelatedLoaded(Ticket, Result<Vec<Shelf>>),
+    Home(Ticket, bool, Fetched, Result<HomeFeed>),
+    RelatedLoaded(Ticket, Fetched, Result<Vec<Shelf>>),
+    LateShelves(Ticket, Fetched, Result<Vec<Shelf>>),
     SearchDue(Ticket),
-    Found(Ticket, Result<SearchResults>),
-    Opened(Ticket, Result<CollectionPage>),
+    Found(Ticket, Fetched, Result<SearchResults>),
+    Opened(Ticket, Fetched, Result<CollectionPage>),
     More(Ticket, Result<Page<Track>>),
     Fed(Ticket, Result<Page<Track>>),
-    PlayNow(Ticket, Result<CollectionPage>),
+    PlayNow(Ticket, Fetched, Result<CollectionPage>),
     LibraryLoaded(Ticket, usize, Result<LibraryPage>),
     Sidebar(Ticket, Result<LibraryPage>),
     Playlists(Ticket, Result<LibraryPage>),
@@ -171,7 +253,10 @@ pub enum Msg {
     LikesBatch(Ticket, Vec<MediaId>, Result<Vec<bool>>),
     LikeSaved(Ticket, MediaId, bool, Result<()>),
     Lyrics(Ticket, Result<Option<Lyrics>>),
-    Added(Ticket, String, Result<()>),
+    Film(Ticket, Result<Option<Moving>>),
+    /// Картинка с этим номером не показалась.
+    FilmFailed(u64),
+    Added(Ticket, MediaId, String, Result<()>),
     RadioLoaded(Ticket, Option<Track>, String, Result<Vec<Track>>),
     AutoplayLoaded(Ticket, Result<Vec<Track>>),
     LoginStarted(u64, Result<LoginStep>),
@@ -180,6 +265,14 @@ pub enum Msg {
     LoggedOut(String, Result<()>),
     ToastExpired(u64),
     ConfirmExpired(u64),
+    /// Состояние загрузок изменилось.
+    Downloads,
+    DownloadsTick,
+    ListSized(Ticket, Collection, Result<Vec<Track>>),
+    ListRefreshed(String, Collection, Result<Vec<Track>>),
+    LyricsStored(Ticket, MediaId, Result<Option<Lyrics>>),
+    FolderPicked(String, Option<PathBuf>),
+    Relocated(bool),
 }
 
 /// Где нажали на ссылку.
@@ -204,8 +297,9 @@ pub enum LinkTo {
 
 pub type Sink = Arc<dyn Fn(Msg) + Send + Sync>;
 
-/// Где искать текст, если сам сервис его не дал. Второе — можно ли спрашивать NetEase.
-pub type LyricsFinder = Arc<dyn Fn(Track, bool) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<Lyrics>>> + Send>> + Send + Sync>;
+/// Поиск текста во внешнем провайдере (LRCLIB, Karalyr, KuGou, NetEase).
+pub type LyricsFinder =
+    Arc<dyn Fn(Track, LyricsProvider) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<Lyrics>>> + Send>> + Send + Sync>;
 
 /// Окно выбора файла. `None` — на платформе его нет, путь вписывают руками.
 pub type FilePicker = Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>> + Send + Sync>;
@@ -253,16 +347,31 @@ struct ArrangedCache {
     len: usize,
     sort: Sort,
     query: String,
+    listens_sum: u64,
     order: Vec<usize>,
     shown: Vec<usize>,
+}
+
+/// Полки в конце страницы, которые грузятся, когда до них долистали.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Late {
+    #[default]
+    Waiting,
+    Loading(u64),
+    Done,
 }
 
 struct CollectionState {
     card: Collection,
     page: Slot<CollectionPage>,
+    /// Страница из памяти устарела, её перечитывают.
+    refresh: Option<u64>,
+    /// Начало списка из памяти: продолжение к нему могло уже не подойти.
+    remembered: bool,
     more: Option<u64>,
     /// Продолжение так и не загрузилось.
     cut: bool,
+    late: Late,
     /// Трек, со ссылки которого открыли альбом.
     focus: Option<MediaId>,
     /// Поиск внутри списка.
@@ -273,28 +382,38 @@ struct CollectionState {
 
 impl CollectionState {
     /// Обновить кэш порядка и фильтра только если изменились треки, сортировка или запрос.
-    pub(crate) fn ensure_arranged(&mut self) {
+    pub(crate) fn ensure_arranged(&mut self, listens: &listens::Listens) {
         let Load::Ready(page) = &self.page.load else {
             self.cache = None;
             return;
         };
         let len = page.tracks.len();
-        if self.cache.as_ref().is_some_and(|c| c.len == len && c.sort == self.sort && c.query == self.query) {
+        let listens_sum = if self.sort.key == SortKey::Plays { listens.checksum() } else { 0 };
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|c| c.len == len && c.sort == self.sort && c.query == self.query && c.listens_sum == listens_sum)
+        {
             return;
         }
-        let order = self.sort.order(&page.tracks);
+        let order = if self.sort.key == SortKey::Plays {
+            let my_plays: Vec<u32> = page.tracks.iter().map(|t| listens.count(&t.id)).collect();
+            self.sort.order_with_plays(&page.tracks, &my_plays)
+        } else {
+            self.sort.order(&page.tracks)
+        };
         let query = fold(&self.query);
         let shown: Vec<usize> = if query.is_empty() {
             (0..order.len()).collect()
         } else {
             (0..order.len()).filter(|&pos| matches(&page.tracks[order[pos]], &query)).collect()
         };
-        self.cache = Some(ArrangedCache { len, sort: self.sort, query: self.query.clone(), order, shown });
+        self.cache = Some(ArrangedCache { len, sort: self.sort, query: self.query.clone(), listens_sum, order, shown });
     }
 
     /// Порядок всех треков и номера видимых в нём (для запуска воспроизведения).
-    fn arranged(&mut self) -> (Vec<Track>, Vec<usize>) {
-        self.ensure_arranged();
+    fn arranged(&mut self, listens: &listens::Listens) -> (Vec<Track>, Vec<usize>) {
+        self.ensure_arranged(listens);
         let (Load::Ready(page), Some(cache)) = (&self.page.load, &self.cache) else { return Default::default() };
         let tracks: Vec<Track> = cache.order.iter().map(|&i| page.tracks[i].clone()).collect();
         (tracks, cache.shown.clone())
@@ -308,6 +427,10 @@ pub(crate) enum Source {
     Liked,
 }
 
+fn source_of(id: &MediaId) -> Source {
+    if is_liked_playlist(id) { Source::Liked } else { Source::Collection(id.clone()) }
+}
+
 /// Остаток списка, который уже играет: догружается прямо в очередь, даже если страницу закрыли.
 struct Feed {
     source: Source,
@@ -318,18 +441,55 @@ struct Feed {
 const MORE_TRIES: u32 = 8;
 const MORE_WAIT: Duration = Duration::from_secs(2);
 
-/// Сначала спрашиваем сам сервис. Нет текста или он без времени строк — ищем в общей базе.
-async fn find_lyrics(service: Arc<dyn Service>, finder: Option<LyricsFinder>, netease: bool, track: Track) -> Result<Option<Lyrics>> {
-    let own = if service.info().capabilities.lyrics { service.lyrics(&track).await } else { Ok(None) };
-    match (&own, finder) {
-        (Ok(Some(lyrics)), _) if timed(lyrics) => own,
-        (_, None) => own,
-        (Ok(Some(plain)), Some(find)) if !plain.lines.is_empty() => match find(track, netease).await {
-            Ok(Some(better)) if timed(&better) => Ok(Some(better)),
-            _ => own,
-        },
-        (_, Some(find)) => find(track, netease).await,
+/// Идём по включённым провайдерам в выбранном порядке с приоритетом: Live > Обычный > Нет текста.
+async fn find_lyrics(
+    service: Arc<dyn Service>,
+    finder: Option<LyricsFinder>,
+    providers: Vec<LyricsProvider>,
+    track: Track,
+) -> Result<Option<Lyrics>> {
+    let mut plain: Option<Lyrics> = None;
+    let mut last_err: Option<Error> = None;
+    let mut succeeded = false;
+
+    for provider in providers {
+        let result = match provider {
+            LyricsProvider::Service => {
+                if service.info().capabilities.lyrics {
+                    service.lyrics(&track).await
+                } else {
+                    continue;
+                }
+            }
+            other => {
+                let Some(find) = &finder else { continue };
+                find(track.clone(), other).await
+            }
+        };
+        match result {
+            Ok(Some(lyrics)) if timed(&lyrics) => return Ok(Some(lyrics)),
+            Ok(Some(lyrics)) if !lyrics.lines.is_empty() => {
+                succeeded = true;
+                plain.get_or_insert(lyrics);
+            }
+            Ok(_) => {
+                succeeded = true;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
     }
+
+    if let Some(lyrics) = plain {
+        return Ok(Some(lyrics));
+    }
+    if !succeeded
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+    Ok(None)
 }
 
 /// Следующая порция треков. Обрыв сети и просьбу подождать переживаем сами.
@@ -363,6 +523,8 @@ async fn more_tracks(service: Arc<dyn Service>, source: Source, next: String) ->
 struct RelatedState {
     seed: Track,
     shelves: Slot<Vec<Shelf>>,
+    late: Late,
+    refresh: Option<u64>,
 }
 
 struct Entry {
@@ -373,11 +535,13 @@ struct Entry {
     collection: Option<Box<CollectionState>>,
     related: Option<Box<RelatedState>>,
     shelf: Option<Box<Shelf>>,
+    /// Если открыли «Показать все» популярных треков артиста — читаем их живьём со страницы артиста на стеке.
+    artist_tracks_of: Option<MediaId>,
 }
 
 impl Entry {
     fn new(screen: Screen) -> Self {
-        Self { screen, scroll: 0.0, from_player: false, collection: None, related: None, shelf: None }
+        Self { screen, scroll: 0.0, from_player: false, collection: None, related: None, shelf: None, artist_tracks_of: None }
     }
 }
 
@@ -385,6 +549,8 @@ impl Entry {
 struct HomeState {
     shelves: Vec<Shelf>,
     next: Option<String>,
+    /// Когда её прислал сервис.
+    at: Option<SystemTime>,
 }
 
 enum Auth {
@@ -436,6 +602,7 @@ struct MenuState {
     x: f32,
     y: f32,
     picking: bool,
+    saving: bool,
     playlist_query: String,
     playlists: Slot<Vec<Collection>>,
 }
@@ -514,6 +681,8 @@ pub struct Controller {
     lyrics_expanded: bool,
     size: (f32, f32),
     scroll_request: i32,
+    turn: (u32, Turn),
+    swap: (u32, bool),
     search_focus: i32,
     find_focus: i32,
 
@@ -521,7 +690,11 @@ pub struct Controller {
     home_chips: Vec<HomeChip>,
     home_chip: Option<String>,
     home_more: Option<u64>,
+    home_refresh: Option<u64>,
+    pages: Pages,
     search: SearchState,
+    /// Идущий поиск: новый запрос его отменяет.
+    search_task: Option<AbortHandle>,
     library: [Slot<LibraryState>; 4],
     library_more: Option<u64>,
     library_tab: usize,
@@ -532,8 +705,10 @@ pub struct Controller {
     likes: HashMap<MediaId, Like>,
     lyrics_of: Option<MediaId>,
     lyrics: Slot<Option<Lyrics>>,
+    film: film::Film,
     menu: Option<MenuState>,
     sort_menu: Option<(f32, f32)>,
+    columns_menu: Option<(f32, f32)>,
     toast: Option<Toast>,
     login: Option<login::Flow>,
     cards: Cards,
@@ -554,6 +729,12 @@ pub struct Controller {
     /// Активный запрос автопродолжения и трек, для которого его уже просили.
     autoplay_req: Option<u64>,
     autoplay_seed: Option<MediaId>,
+    folder_picker: Option<FilePicker>,
+    loads: downloads::Loads,
+    pub(crate) listens: listens::Listens,
+    meter: listens::Meter,
+    /// Части страницы загрузок: с какого трека начинаются и как называются.
+    sections: Vec<(usize, String)>,
 }
 
 impl Controller {
@@ -570,6 +751,8 @@ impl Controller {
         let auth = session.services().map(|s| (s.info().id, Auth::Pending)).collect();
         let prefs = data.as_deref().map(Prefs::load).unwrap_or_default();
         let catalog = Catalog::new(prefs.language.resolve());
+        let pages = data.as_deref().map(|d| Pages::saved_in(d.join("cache/pages"))).unwrap_or_default();
+        let listens = data.as_deref().map(listens::Listens::load).unwrap_or_default();
         Self {
             session,
             runtime,
@@ -592,13 +775,18 @@ impl Controller {
             lyrics_expanded: false,
             size: (1280.0, 800.0),
             scroll_request: 0,
+            turn: (0, Turn::None),
+            swap: (0, false),
             search_focus: 0,
             find_focus: 0,
             home: Slot::default(),
             home_chips: Vec::new(),
             home_chip: None,
             home_more: None,
+            home_refresh: None,
+            pages,
             search: SearchState::default(),
+            search_task: None,
             library: Default::default(),
             library_more: None,
             library_tab: 0,
@@ -609,8 +797,10 @@ impl Controller {
             likes: HashMap::new(),
             lyrics_of: None,
             lyrics: Slot::default(),
+            film: film::Film::default(),
             menu: None,
             sort_menu: None,
+            columns_menu: None,
             toast: None,
             login: None,
             cards: Cards::default(),
@@ -625,7 +815,16 @@ impl Controller {
             recent_played: VecDeque::new(),
             autoplay_req: None,
             autoplay_seed: None,
+            folder_picker: None,
+            loads: downloads::Loads::default(),
+            listens,
+            meter: listens::Meter::default(),
+            sections: Vec::new(),
         }
+    }
+
+    pub fn set_folder_picker(&mut self, picker: Option<FilePicker>) {
+        self.folder_picker = picker;
     }
 
     pub fn session(&self) -> SessionHandle {
@@ -698,6 +897,7 @@ impl Controller {
         for id in ids {
             self.restore(id);
         }
+        self.start_downloads();
     }
 
     fn restore(&mut self, id: &str) {
@@ -742,11 +942,19 @@ impl Controller {
         F: FnOnce(Arc<dyn Service>, Ticket) -> Fut,
         Fut: Future<Output = Msg> + Send + 'static,
     {
+        self.launch(task).map(|(seq, _)| seq)
+    }
+
+    /// То же, но запрос можно бросить на полпути.
+    fn launch<F, Fut>(&mut self, task: F) -> Option<(u64, AbortHandle)>
+    where
+        F: FnOnce(Arc<dyn Service>, Ticket) -> Fut,
+        Fut: Future<Output = Msg> + Send + 'static,
+    {
         let service = self.service()?;
         let seq = self.next_seq();
         let ticket = Ticket { service: service.info().id.to_owned(), seq };
-        self.spawn(task(service, ticket));
-        Some(seq)
+        Some((seq, self.spawn(task(service, ticket))))
     }
 
     fn current_ticket(&self, ticket: &Ticket) -> bool {
@@ -761,6 +969,16 @@ impl Controller {
         self.stack.last_mut().expect("стек экранов не пуст")
     }
 
+    /// Раздел библиотеки. `None` — открыта вкладка загрузок.
+    fn section(&self) -> Option<LibrarySection> {
+        SECTIONS.get(self.library_tab).copied()
+    }
+
+    /// Страница сменилась действием человека: интерфейс проиграет переход.
+    fn turn(&mut self, turn: Turn) {
+        self.turn = (self.turn.0.wrapping_add(1), turn);
+    }
+
     fn show_from_top(&mut self) {
         self.scroll_request += 1;
     }
@@ -773,31 +991,31 @@ impl Controller {
                 self.set_scroll(y);
                 return false;
             }
-            Msg::State(state) => return self.on_state(*state),
-            Msg::Ui(action) => self.act(action),
-            Msg::Restored(id, result) => self.on_restored(&id, result),
-            Msg::Home(t, more, result) => self.on_home(t, more, result),
-            Msg::RelatedLoaded(t, result) => {
-                if self.current_ticket(&t)
-                    && let Some(r) = self.stack.iter_mut().filter_map(|e| e.related.as_mut()).find(|r| r.shelves.seq == t.seq)
-                {
-                    let tracks: Vec<Track> = result
-                        .as_ref()
-                        .ok()
-                        .map(|shelves| shelves.iter().flat_map(|s| s.tracks.iter().cloned()).collect())
-                        .unwrap_or_default();
-                    r.shelves.accept(t.seq, result);
-                    if !tracks.is_empty() {
-                        self.check_likes(&tracks, false);
-                    }
+            Msg::State(state) => {
+                let changed = self.on_state(*state);
+                self.load_film();
+                return changed;
+            }
+            Msg::Film(t, result) => {
+                if self.current_ticket(&t) {
+                    self.on_film(t.seq, result);
                 }
             }
+            Msg::FilmFailed(seq) => self.film_failed(seq),
+            Msg::Ui(action) => self.act(action),
+            Msg::Restored(id, result) => self.on_restored(&id, result),
+            Msg::Home(t, more, from, result) => self.on_home(t, more, from, result),
+            Msg::RelatedLoaded(t, from, result) => self.on_related(t, from, result),
+            Msg::LateShelves(t, from, result) => self.on_late(t, from, result),
             Msg::SearchDue(t) => {
                 if self.current_ticket(&t) && self.search.found.seq == t.seq {
                     self.run_search();
                 }
             }
-            Msg::Found(t, result) => {
+            Msg::Found(t, from, result) => {
+                if let Ok(found) = &result {
+                    self.keep_page(&from, || Body::Search(found.clone()));
+                }
                 if self.current_ticket(&t) {
                     let tracks = result.as_ref().ok().map(|r| r.tracks.clone());
                     self.search.found.accept(t.seq, result);
@@ -806,48 +1024,16 @@ impl Controller {
                     }
                 }
             }
-            Msg::Opened(t, result) => {
-                if self.current_ticket(&t)
-                    && let Some(c) = self.stack.iter_mut().filter_map(|e| e.collection.as_mut()).find(|c| c.page.seq == t.seq)
-                {
-                    let liked_list = is_liked_playlist(&c.card.id);
-                    let tracks = result.as_ref().ok().map(|p| p.tracks.clone());
-                    c.page.accept(t.seq, result);
-                    if let Some(tracks) = tracks {
-                        self.check_likes(&tracks, liked_list);
-                    }
-                    self.fill_collections();
-                    if self.top().collection.as_ref().is_some_and(|c| c.page.seq == t.seq) {
-                        self.show_focus();
-                    }
-                }
-            }
+            Msg::Opened(t, from, result) => self.on_opened(t, from, result),
             Msg::More(t, result) => self.on_more(t, result),
             Msg::Fed(t, result) => self.on_fed(t, result),
-            Msg::PlayNow(t, result) => {
+            Msg::PlayNow(t, from, result) => {
+                if let Ok(page) = &result {
+                    self.keep_page(&from, || Body::Collection(page.clone()));
+                }
                 if self.current_ticket(&t) && self.play_request == t.seq {
                     match result {
-                        Ok(page) => {
-                            let source = if is_liked_playlist(&page.info.id) {
-                                Source::Liked
-                            } else {
-                                Source::Collection(page.info.id)
-                            };
-                            let rest = page.next.map(|next| (source, next));
-                            let from = self.starting.take();
-                            let had_any = !page.tracks.is_empty();
-                            let tracks: Vec<Track> =
-                                page.tracks.into_iter().filter(|t| !self.prefs.blocklist.is_track_blocked(t)).collect();
-                            if tracks.is_empty() && had_any {
-                                let msg = self.catalog.get("toast-all-blocked");
-                                self.toast(&msg);
-                            } else {
-                                let empty = tracks.is_empty();
-                                self.play(page.info.title, tracks, 0, rest, from.clone());
-                                // Ждём, пока сессия возьмёт этот список.
-                                self.starting = from.filter(|_| !empty);
-                            }
-                        }
+                        Ok(page) => self.play_page(page),
                         Err(error) => {
                             self.starting = None;
                             self.toast_error(error);
@@ -903,7 +1089,10 @@ impl Controller {
                     self.lyrics.accept(t.seq, result);
                 }
             }
-            Msg::Added(t, title, result) => {
+            Msg::Added(t, playlist, title, result) => {
+                if result.is_ok() {
+                    self.pages.forget_collection(&playlist);
+                }
                 if self.current_ticket(&t) {
                     match result {
                         Ok(()) => {
@@ -929,7 +1118,7 @@ impl Controller {
                                 let msg = self.catalog.get("toast-radio-empty");
                                 self.toast(&msg);
                             } else {
-                                let title = format!("{}: {}", self.catalog.get("action-radio"), name);
+                                let title = format!("{}: {}", self.catalog.get("queue-radio-title"), name);
                                 self.play_radio(title, tracks, before);
                                 let msg = self.catalog.get("toast-radio-started");
                                 self.toast(&msg);
@@ -968,12 +1157,27 @@ impl Controller {
                     self.confirm = None;
                 }
             }
+            Msg::Downloads => return self.refresh_downloads(),
+            Msg::DownloadsTick => {
+                self.on_downloads_tick();
+                return false;
+            }
+            Msg::ListSized(t, card, result) => self.on_list_sized(t, card, result),
+            Msg::ListRefreshed(id, card, result) => self.on_list_refreshed(&id, &card, result),
+            Msg::LyricsStored(t, id, result) => {
+                self.on_lyrics_stored(t, id, result);
+                return false;
+            }
+            Msg::FolderPicked(id, folder) => self.on_folder(&id, folder),
+            Msg::Relocated(ok) => self.on_relocated(ok),
         }
+        self.load_film();
         true
     }
 
     /// Возвращает `false`, если обновилась только позиция трека и полная пересборка модели не нужна.
     fn on_state(&mut self, state: PlayerState) -> bool {
+        self.count_listening(&state);
         let same_shape = state.service == self.player.service
             && state.switching == self.player.switching
             && state.playing == self.player.playing
@@ -997,6 +1201,14 @@ impl Controller {
             self.failed_switch = None;
         }
         let notice = state.notice.clone().filter(|n| n.seq > self.notice);
+        if let (Some(old), Some(new)) = (&self.player.current, &state.current)
+            && old.uid != new.uid
+        {
+            // Назад — это когда прежний трек снова первый на очереди, а новый не был следующим.
+            let was_next = self.player.upcoming.first().is_some_and(|i| i.uid == new.uid);
+            let back = !was_next && state.upcoming.first().is_some_and(|i| i.uid == old.uid);
+            self.swap = (self.swap.0.wrapping_add(1), back);
+        }
         self.player = state;
         if self.starting.is_some() && self.playing_from() == self.starting.as_ref() {
             self.starting = None;
@@ -1035,13 +1247,17 @@ impl Controller {
         self.settle();
         self.ensure_loaded();
         self.track_changed();
+        self.refresh_lists();
     }
 
     fn sync_active(&mut self) {
+        self.sync_ready();
         let target = self.player.service.clone().filter(|id| matches!(self.auth.get(id.as_str()), Some(Auth::In { .. } | Auth::Failed(_))));
         if target != self.active {
             self.active = target;
             self.reset_data();
+            self.reset_downloads();
+            self.refresh_lists();
             self.ensure_loaded();
         }
     }
@@ -1069,11 +1285,31 @@ impl Controller {
         self.session.services().map(|s| s.info().id).filter(|id| matches!(self.auth.get(id), Some(Auth::In { .. }))).collect()
     }
 
+    /// Имя страницы в памяти. Без входа ничего не помним.
+    fn page_key(&self, what: What) -> Option<Key> {
+        let service = self.active.clone()?;
+        let Some(Auth::In { account, .. }) = self.auth.get(service.as_str()) else { return None };
+        Some(Key { account: account.clone(), service, what })
+    }
+
+    /// Запомнить ответ, если этот аккаунт ещё подключён. Возвращает время ответа.
+    fn keep_page(&mut self, from: &Fetched, body: impl FnOnce() -> Body) -> SystemTime {
+        let now = SystemTime::now();
+        if let Some(key) = from.key.clone()
+            && matches!(self.auth.get(key.service.as_str()), Some(Auth::In { account, .. }) if *account == key.account)
+        {
+            self.pages.put(key, body(), now, from.partial);
+        }
+        now
+    }
+
     fn reset_data(&mut self) {
+        self.stop_search();
         self.home = Slot::default();
         self.home_chips.clear();
         self.home_chip = None;
         self.home_more = None;
+        self.home_refresh = None;
         self.search = SearchState { set_query: self.search.set_query + 1, ..SearchState::default() };
         self.library = Default::default();
         self.library_more = None;
@@ -1086,8 +1322,10 @@ impl Controller {
         self.lyrics = Slot::default();
         self.menu = None;
         self.sort_menu = None;
+        self.columns_menu = None;
         self.visible.clear();
         self.visible.shrink_to_fit();
+        self.sections.clear();
         self.cards = Cards::default();
         self.context = None;
         self.feed = None;
@@ -1115,22 +1353,86 @@ impl Controller {
         }
         match self.top().screen {
             Screen::Home | Screen::Search if self.home.idle() => self.load_home(),
-            Screen::Library if self.library[self.library_tab].idle() => self.load_library(),
+            Screen::Library if self.library.get(self.library_tab).is_some_and(Slot::idle) => self.load_library(),
             _ => {}
         }
     }
 
+    /// Показать главную: из памяти сразу, иначе запросить.
     fn load_home(&mut self) {
-        self.home.load = Load::Loading;
         self.home_more = None;
-        let chip = self.home_chip.clone();
-        self.home.seq = self
-            .request(|s, t| async move { Msg::Home(t, false, s.home_feed(chip.as_deref(), None).await) })
-            .unwrap_or_default();
+        self.home_refresh = None;
+        // Ответ на прежний фильтр больше не ждём.
+        self.home.seq = self.next_seq();
+        let key = self.page_key(What::Home(self.home_chip.clone()));
+        match key.and_then(|k| self.pages.home(&k)) {
+            Some(hit) => {
+                self.show_home(hit.page, hit.at);
+                if hit.stale {
+                    self.home_refresh = self.request_home(true);
+                }
+            }
+            None => self.fetch_home(),
+        }
     }
 
-    fn on_home(&mut self, t: Ticket, more: bool, result: Result<HomeFeed>) {
+    fn fetch_home(&mut self) {
+        self.home.load = Load::Loading;
+        self.home_more = None;
+        self.home_refresh = None;
+        self.home.seq = self.request_home(false).unwrap_or_default();
+    }
+
+    fn request_home(&mut self, quiet: bool) -> Option<u64> {
+        let chip = self.home_chip.clone();
+        let key = self.page_key(What::Home(chip.clone()));
+        self.request(|s, t| async move {
+            let (from, result) = fetched(&s, key, when_free(quiet, s.home_feed(chip.as_deref(), None))).await;
+            Msg::Home(t, false, from, result)
+        })
+    }
+
+    /// На главную вернулись: взять то, что пришло, пока её листали, а старое перечитать.
+    fn refresh_home(&mut self) {
+        let Load::Ready(state) = &self.home.load else { return };
+        let shown = state.at;
+        if self.home_refresh.is_some() || self.home_more.is_some() {
+            return;
+        }
+        let key = self.page_key(What::Home(self.home_chip.clone()));
+        let hit = key.and_then(|k| self.pages.home(&k));
+        let stale = hit.as_ref().is_none_or(|h| h.stale);
+        if let Some(hit) = hit
+            && Some(hit.at) != shown
+            && self.top().scroll == 0.0
+        {
+            self.show_home(hit.page, hit.at);
+        }
+        if stale {
+            self.home_refresh = self.request_home(true);
+        }
+    }
+
+    fn show_home(&mut self, feed: HomeFeed, at: SystemTime) {
+        if self.home_chip.is_none() && !feed.chips.is_empty() {
+            self.home_chips = feed.chips;
+        }
+        let tracks: Vec<Track> = feed.shelves.iter().flat_map(|s| s.tracks.iter().cloned()).collect();
+        self.home.load = Load::Ready(HomeState { shelves: feed.shelves, next: feed.next, at: Some(at) });
+        self.check_likes(&tracks, false);
+    }
+
+    fn on_home(&mut self, t: Ticket, more: bool, from: Fetched, result: Result<HomeFeed>) {
+        let at = match &result {
+            Ok(feed) if !more => self.keep_page(&from, || Body::Home(feed.clone())),
+            _ => SystemTime::now(),
+        };
         if !self.current_ticket(&t) {
+            return;
+        }
+        if self.home_refresh == Some(t.seq) {
+            self.home_refresh = None;
+            self.on_home_refreshed(result, at);
             return;
         }
         let new_tracks: Vec<Track> = result
@@ -1148,6 +1450,13 @@ impl Controller {
                     Ok(feed) => {
                         state.shelves.extend(feed.shelves);
                         state.next = feed.next;
+                        let chips = if self.home_chip.is_none() { self.home_chips.clone() } else { Vec::new() };
+                        let whole = HomeFeed { chips, shelves: state.shelves.clone(), next: state.next.clone() };
+                        let at = state.at;
+                        // Нижние полки пришли не все: в следующий раз догрузим их снова.
+                        if let Some(key) = self.page_key(What::Home(self.home_chip.clone())).filter(|_| !from.partial) {
+                            self.pages.grow(key, Body::Home(whole), at);
+                        }
                     }
                     Err(error) => {
                         state.next = None;
@@ -1158,10 +1467,8 @@ impl Controller {
         } else if self.home.seq == t.seq {
             match result {
                 Ok(feed) => {
-                    if self.home_chip.is_none() && !feed.chips.is_empty() {
-                        self.home_chips = feed.chips;
-                    }
-                    self.home.load = Load::Ready(HomeState { shelves: feed.shelves, next: feed.next });
+                    self.show_home(feed, at);
+                    return;
                 }
                 Err(error) => {
                     self.home.load = Load::Failed(error);
@@ -1173,9 +1480,27 @@ impl Controller {
         }
     }
 
+    /// Свежая главная вместо показанной. Не пришла — остаётся прежняя.
+    fn on_home_refreshed(&mut self, result: Result<HomeFeed>, at: SystemTime) {
+        let (Ok(feed), Load::Ready(state)) = (result, &mut self.home.load) else { return };
+        if state.shelves.starts_with(&feed.shelves) {
+            state.at = Some(at);
+            return;
+        }
+        // Человек уже листает: не выдёргиваем полки из-под пальцев, покажем в следующий раз.
+        if self.top().screen == Screen::Home && self.top().scroll > 0.0 {
+            return;
+        }
+        let waiting = self.home_more.take().is_some();
+        self.show_home(feed, at);
+        if waiting && self.top().screen == Screen::Home {
+            self.load_more();
+        }
+    }
+
     fn load_library(&mut self) {
         let tab = self.library_tab;
-        let section = SECTIONS[tab];
+        let Some(section) = self.section() else { return };
         self.library[tab].load = Load::Loading;
         self.library_more = None;
         self.library[tab].seq =
@@ -1253,10 +1578,14 @@ impl Controller {
                     return;
                 }
                 let chip = self.home_chip.clone();
-                self.home_more = self.request(|s, t| async move { Msg::Home(t, true, s.home_feed(chip.as_deref(), Some(&next)).await) });
+                self.home_more = self.request(|s, t| async move {
+                    let (from, result) = fetched(&s, None, s.home_feed(chip.as_deref(), Some(&next))).await;
+                    Msg::Home(t, true, from, result)
+                });
             }
             Screen::Library => {
                 let tab = self.library_tab;
+                let Some(section) = self.section() else { return };
                 let Load::Ready(state) = &self.library[tab].load else {
                     return;
                 };
@@ -1266,14 +1595,82 @@ impl Controller {
                 if self.library_more.is_some() {
                     return;
                 }
-                let section = SECTIONS[tab];
                 self.library_more = self.request(|s, t| async move { Msg::LibraryLoaded(t, tab, s.library(section, Some(&next)).await) });
             }
             Screen::Collection => {
                 self.fill_collections();
+                self.load_late();
             }
             _ => {}
         }
+    }
+
+    /// Метка нижних полок открытой страницы, если их ещё нет.
+    fn late_of_top(&self) -> Option<String> {
+        let service = self.service()?;
+        let has = |shelves: &[Shelf]| shelves.iter().any(|s| s.title == LATE_SHELF);
+        if let Some(r) = &self.top().related {
+            let Load::Ready(shelves) = &r.shelves.load else { return None };
+            if r.late == Late::Done || has(shelves) {
+                return None;
+            }
+            let tracks: Vec<Track> = shelves.iter().flat_map(|s| s.tracks.iter().cloned()).collect();
+            return service.late(r.seed.artists.first().and_then(|a| a.id.as_ref()), &tracks);
+        }
+        let c = self.top().collection.as_ref()?;
+        let Load::Ready(page) = &c.page.load else { return None };
+        if c.late == Late::Done || page.info.id.kind != Kind::Artist || has(&page.shelves) {
+            return None;
+        }
+        service.late(Some(&page.info.id), &page.tracks)
+    }
+
+    fn load_late(&mut self) {
+        let top = self.top();
+        let late = top.related.as_ref().map(|r| r.late).or(top.collection.as_ref().map(|c| c.late));
+        if late != Some(Late::Waiting) {
+            return;
+        }
+        let Some(token) = self.late_of_top() else { return };
+        let started = self.request(|s, t| async move {
+            let (from, result) = fetched(&s, None, s.late_shelves(&token)).await;
+            Msg::LateShelves(t, from, result)
+        });
+        let Some(seq) = started else { return };
+        let top = self.top_mut();
+        if let Some(r) = &mut top.related {
+            r.late = Late::Loading(seq);
+        } else if let Some(c) = &mut top.collection {
+            c.late = Late::Loading(seq);
+        }
+    }
+
+    fn on_late(&mut self, t: Ticket, from: Fetched, result: Result<Vec<Shelf>>) {
+        if !self.current_ticket(&t) {
+            return;
+        }
+        // Без этих полок страница и так цела, об ошибке не сообщаем.
+        let new = result.unwrap_or_default();
+        let mut grown = None;
+        for entry in &mut self.stack {
+            if let Some(r) = entry.related.as_mut().filter(|r| r.late == Late::Loading(t.seq)) {
+                r.late = Late::Done;
+                if let Load::Ready(shelves) = &mut r.shelves.load {
+                    shelves.extend(new);
+                    grown = Some((What::Related(r.seed.id.clone()), Body::Related(shelves.clone())));
+                }
+                break;
+            }
+            if let Some(c) = entry.collection.as_mut().filter(|c| c.late == Late::Loading(t.seq)) {
+                c.late = Late::Done;
+                if let Load::Ready(page) = &mut c.page.load {
+                    page.shelves.extend(new);
+                    grown = Some((What::Collection(c.card.id.clone()), Body::Collection(page.clone())));
+                }
+                break;
+            }
+        }
+        self.keep_carried(grown.filter(|_| !from.partial));
     }
 
     /// Открытые плейлисты и альбомы догружаются сами до конца, порция за порцией.
@@ -1285,11 +1682,12 @@ impl Controller {
             let Load::Ready(page) = &c.page.load else {
                 continue;
             };
-            let (Some(next), None) = (page.next.clone(), c.more) else {
+            // Начало перечитывают: продолжение к старому не нужно.
+            let (Some(next), None, None) = (page.next.clone(), c.more, c.refresh) else {
                 continue;
             };
-            let source = if is_liked_playlist(&page.info.id) { Source::Liked } else { Source::Collection(page.info.id.clone()) };
-            let seq = self.request(|s, t| async move { Msg::More(t, more_tracks(s, source, next).await) });
+            let source = source_of(&page.info.id);
+            let seq = self.request(|s, t| async move { Msg::More(t, background(more_tracks(s, source, next)).await) });
             if let Some(c) = &mut self.stack[i].collection {
                 c.more = seq;
             }
@@ -1324,30 +1722,171 @@ impl Controller {
         }
     }
 
+    fn on_opened(&mut self, t: Ticket, from: Fetched, result: Result<CollectionPage>) {
+        if let Ok(page) = &result {
+            self.keep_page(&from, || Body::Collection(page.clone()));
+        }
+        if !self.current_ticket(&t) {
+            return;
+        }
+        let waits = |c: &CollectionState| c.page.seq == t.seq || c.refresh == Some(t.seq);
+        let Some(c) = self.stack.iter_mut().filter_map(|e| e.collection.as_mut()).find(|c| waits(c)) else { return };
+        let liked_list = is_liked_playlist(&c.card.id);
+        let refreshed = c.refresh == Some(t.seq);
+        let mut carried = None;
+        let tracks = result.as_ref().ok().map(|p| p.tracks.clone());
+        if refreshed {
+            c.refresh = None;
+            // Не вышло перечитать — на экране остаётся прежняя страница.
+            if let Ok(mut page) = result {
+                if let Load::Ready(old) = &c.page.load {
+                    carry_late(&old.shelves, &mut page.shelves);
+                }
+                carried = Some((What::Collection(c.card.id.clone()), Body::Collection(page.clone())));
+                c.page.load = Load::Ready(page);
+                c.cut = false;
+                c.cache = None;
+            }
+        } else {
+            c.page.accept(t.seq, result);
+        }
+        self.keep_carried(carried);
+        if let Some(tracks) = tracks {
+            self.check_likes(&tracks, liked_list);
+        }
+        self.fill_collections();
+        if !refreshed && self.top().collection.as_ref().is_some_and(|c| c.page.seq == t.seq) {
+            self.show_focus();
+        }
+    }
+
+    /// Перечитать страницу из стека, не убирая её с экрана.
+    fn refresh_collection(&mut self, at: usize) {
+        let Some(CollectionState { card, page: Slot { load: Load::Ready(old), .. }, .. }) = self.stack[at].collection.as_deref() else {
+            return;
+        };
+        let (card, old) = (card.clone(), old.clone());
+        let key = self.page_key(What::Collection(card.id.clone()));
+        let seq = self.request(|s, t| async move {
+            let (from, result) = fetched(&s, key, background(reread_collection(s.clone(), card, old))).await;
+            Msg::Opened(t, from, result)
+        });
+        if let Some(c) = &mut self.stack[at].collection {
+            c.refresh = seq;
+        }
+    }
+
+    fn on_related(&mut self, t: Ticket, from: Fetched, result: Result<Vec<Shelf>>) {
+        if let Ok(shelves) = &result {
+            self.keep_page(&from, || Body::Related(shelves.clone()));
+        }
+        if !self.current_ticket(&t) {
+            return;
+        }
+        let waits = |r: &RelatedState| r.shelves.seq == t.seq || r.refresh == Some(t.seq);
+        let Some(r) = self.stack.iter_mut().filter_map(|e| e.related.as_mut()).find(|r| waits(r)) else { return };
+        let tracks: Vec<Track> =
+            result.as_ref().map(|shelves| shelves.iter().flat_map(|s| s.tracks.iter().cloned()).collect()).unwrap_or_default();
+        let mut carried = None;
+        if r.refresh == Some(t.seq) {
+            r.refresh = None;
+            if let Ok(mut shelves) = result {
+                if let Load::Ready(old) = &r.shelves.load {
+                    carry_late(old, &mut shelves);
+                }
+                carried = Some((What::Related(r.seed.id.clone()), Body::Related(shelves.clone())));
+                r.shelves.load = Load::Ready(shelves);
+            }
+        } else {
+            r.shelves.accept(t.seq, result);
+        }
+        self.keep_carried(carried);
+        self.check_likes(&tracks, false);
+    }
+
+    /// У открытой страницы появились нижние полки: пусть они будут и в памяти.
+    fn keep_carried(&mut self, carried: Option<(What, Body)>) {
+        if let Some((what, body)) = carried
+            && let Some(key) = self.page_key(what)
+        {
+            self.pages.grow(key, body, None);
+        }
+    }
+
+    fn request_related(&mut self, id: MediaId, quiet: bool) -> Option<u64> {
+        let key = self.page_key(What::Related(id.clone()));
+        self.request(|s, t| async move {
+            let (from, result) = fetched(&s, key, when_free(quiet, s.related(&id))).await;
+            Msg::RelatedLoaded(t, from, result)
+        })
+    }
+
+    fn request_collection(&mut self, card: Collection) -> Option<u64> {
+        let key = self.page_key(What::Collection(card.id.clone()));
+        self.request(|s, t| async move {
+            let (from, result) = fetched(&s, key, open_collection(s.clone(), card)).await;
+            Msg::Opened(t, from, result)
+        })
+    }
+
+    /// Включить страницу, которую просили с карточки.
+    fn play_page(&mut self, page: CollectionPage) {
+        let rest = page.next.map(|next| (source_of(&page.info.id), next));
+        let from = self.starting.take();
+        let had_any = !page.tracks.is_empty();
+        let tracks: Vec<Track> = page.tracks.into_iter().filter(|t| !self.prefs.blocklist.is_track_blocked(t)).collect();
+        if tracks.is_empty() && had_any {
+            let msg = self.catalog.get("toast-all-blocked");
+            self.toast(&msg);
+        } else {
+            let empty = tracks.is_empty();
+            self.play(page.info.title, tracks, 0, rest, from.clone());
+            // Ждём, пока сессия возьмёт этот список.
+            self.starting = from.filter(|_| !empty);
+        }
+    }
+
     fn on_more(&mut self, t: Ticket, result: Result<Page<Track>>) {
         if !self.current_ticket(&t) {
             return;
         }
-        let Some(c) = self.stack.iter_mut().filter_map(|e| e.collection.as_mut()).find(|c| c.more == Some(t.seq)) else {
+        let Some(at) = self.stack.iter().position(|e| e.collection.as_ref().is_some_and(|c| c.more == Some(t.seq))) else {
             return;
         };
+        let Some(c) = self.stack[at].collection.as_mut() else { return };
         c.more = None;
         let liked_list = is_liked_playlist(&c.card.id);
         let Load::Ready(page) = &mut c.page.load else {
             return;
         };
         let mut added = Vec::new();
+        let mut whole = None;
         match result {
             Ok(more) => {
                 added = more.items.clone();
                 page.tracks.extend(more.items);
                 page.next = more.next;
+                c.remembered = false;
+                if page.next.is_none() {
+                    whole = Some((c.card.id.clone(), page.clone()));
+                }
+            }
+            // Продолжение из памяти устарело: берём список заново, прежний пока на экране.
+            Err(error) if c.remembered && !matches!(error, Error::Offline | Error::RateLimited { .. }) => {
+                c.remembered = false;
+                self.refresh_collection(at);
+                return;
             }
             Err(error) => {
                 page.next = None;
                 c.cut = true;
                 self.toast_error(error);
             }
+        }
+        if let Some((id, page)) = whole
+            && let Some(key) = self.page_key(What::Collection(id))
+        {
+            self.pages.grow(key, Body::Collection(page), None);
         }
         // На фоновых страницах больших плейлистов не тратим лимит на проверку лайков —
         // отмечаем только «Любимые треки» (без сетевых запросов).
@@ -1378,6 +1917,8 @@ impl Controller {
                 self.open(card(id, track.album.unwrap_or_default(), track.artwork));
                 if let Some(state) = &mut self.top_mut().collection {
                     state.focus = Some(track.id);
+                    // Страница могла быть в памяти, тогда ответа ждать не придётся.
+                    self.show_focus();
                 }
             }
             LinkTo::Artist(n) => {
@@ -1395,11 +1936,12 @@ impl Controller {
     /// Прокрутить альбом к треку, с которого пришли.
     fn show_focus(&mut self) {
         // Высоты строк те же, что в `RowView`; сверху оставляем пару соседних треков.
-        let header = if self.size.0 >= WIDE_FROM { 214.0 + 58.0 } else { 146.0 + 58.0 };
-        let entry = self.top_mut();
+        let header = if self.size.0 >= WIDE_FROM { 214.0 + 98.0 } else { 146.0 + 58.0 };
+        let listens = &self.listens;
+        let entry = self.stack.last_mut().expect("в стеке всегда есть экран");
         let Some(state) = &mut entry.collection else { return };
         let Some(focus) = state.focus.clone() else { return };
-        state.ensure_arranged();
+        state.ensure_arranged(listens);
         let (Load::Ready(page), Some(cache)) = (&state.page.load, &state.cache) else { return };
         let Some(at) = cache.shown.iter().position(|&pos| page.tracks[cache.order[pos]].id == focus) else { return };
         entry.scroll = if at < 3 { 0.0 } else { header + (at - 2) as f32 * 64.0 };
@@ -1413,21 +1955,36 @@ impl Controller {
             self.menu = None;
             return;
         }
-        let id = card.id.clone();
-        let req_card = card.clone();
-        let sort = self.prefs.sorts.get(&id.to_string()).copied().unwrap_or_default();
+        let sort = self.prefs.sorts.get(&card.id.to_string()).copied().unwrap_or_default();
+        let key = self.page_key(What::Collection(card.id.clone()));
+        let hit = key.and_then(|k| self.pages.collection(&k));
         let mut state = CollectionState {
             card,
             page: Slot { seq: 0, load: Load::Loading },
+            refresh: None,
+            remembered: false,
             more: None,
             cut: false,
+            late: Late::default(),
             focus: None,
             query: String::new(),
             sort,
             cache: None,
         };
-        state.page.seq = self.request(|s, t| async move { Msg::Opened(t, open_collection(s, req_card).await) }).unwrap_or_default();
+        let Some(hit) = hit else {
+            state.page.seq = self.request_collection(state.card.clone()).unwrap_or_default();
+            self.push(Screen::Collection, Some(Box::new(state)));
+            return;
+        };
+        let (tracks, liked_list) = (hit.page.tracks.clone(), is_liked_playlist(&state.card.id));
+        state.page = Slot { seq: self.next_seq(), load: Load::Ready(hit.page) };
+        state.remembered = true;
         self.push(Screen::Collection, Some(Box::new(state)));
+        self.check_likes(&tracks, liked_list);
+        if hit.stale {
+            self.refresh_collection(self.stack.len() - 1);
+        }
+        self.fill_collections();
     }
 
     fn push(&mut self, screen: Screen, collection: Option<Box<CollectionState>>) {
@@ -1435,29 +1992,86 @@ impl Controller {
         self.player_open = false;
         self.menu = None;
         self.sort_menu = None;
-        self.stack.push(Entry { screen, scroll: 0.0, from_player, collection, related: None, shelf: None });
+        self.columns_menu = None;
+        self.stack.push(Entry { screen, scroll: 0.0, from_player, collection, related: None, shelf: None, artist_tracks_of: None });
         self.show_from_top();
+        self.turn(Turn::Forward);
     }
 
     fn open_related(&mut self, seed: Track) {
         let id = seed.id.clone();
-        let seq = self.request(|s, t| async move { Msg::RelatedLoaded(t, s.related(&id).await) }).unwrap_or_default();
+        let key = self.page_key(What::Related(id.clone()));
+        let hit = key.and_then(|k| self.pages.related(&k));
+        let mut state = RelatedState { seed, shelves: Slot::default(), late: Late::default(), refresh: None };
+        let mut tracks: Vec<Track> = Vec::new();
+        match hit {
+            Some(hit) => {
+                tracks.extend(hit.page.iter().flat_map(|s| s.tracks.iter().cloned()));
+                state.shelves = Slot { seq: self.next_seq(), load: Load::Ready(hit.page) };
+                if hit.stale {
+                    state.refresh = self.request_related(id, true);
+                }
+            }
+            None => state.shelves = Slot { seq: self.request_related(id, false).unwrap_or_default(), load: Load::Loading },
+        }
         let from_player = self.player_open;
         self.player_open = false;
         self.menu = None;
         self.sort_menu = None;
+        self.columns_menu = None;
         self.stack.push(Entry {
             screen: Screen::Collection,
             scroll: 0.0,
             from_player,
             collection: None,
-            related: Some(Box::new(RelatedState { seed, shelves: Slot { seq, load: Load::Loading } })),
+            related: Some(Box::new(state)),
             shelf: None,
+            artist_tracks_of: None,
         });
         self.show_from_top();
+        self.turn(Turn::Forward);
+        self.check_likes(&tracks, false);
+    }
+
+    pub(super) fn live_artist_tracks(&self, artist_id: &MediaId) -> Option<(&[Track], bool)> {
+        self.stack.iter().rev().find_map(|entry| {
+            let c = entry.collection.as_ref()?;
+            if &c.card.id != artist_id {
+                return None;
+            }
+            let Load::Ready(page) = &c.page.load else { return None };
+            Some((page.tracks.as_slice(), page.next.is_some()))
+        })
     }
 
     fn open_shelf(&mut self, index: i32) {
+        if index == downloads::TOP_SHELF {
+            let shelf = self.top_shelf();
+            self.push_shelf(shelf);
+            return;
+        }
+        if index == build::ARTIST_TOP_SHELF {
+            let found = self.top().collection.as_ref().and_then(|c| {
+                let Load::Ready(page) = &c.page.load else { return None };
+                (page.info.id.kind == Kind::Artist && !page.tracks.is_empty())
+                    .then(|| (page.info.id.clone(), Shelf::tracks("@list-popular", page.tracks.clone())))
+            });
+            if let Some((artist_id, shelf)) = found {
+                self.push_shelf_with(shelf, Some(artist_id));
+            }
+            return;
+        }
+        if index >= build::ARTIST_SHELF_BASE {
+            let si = (index - build::ARTIST_SHELF_BASE) as usize;
+            let found = self.top().collection.as_ref().and_then(|c| {
+                let Load::Ready(page) = &c.page.load else { return None };
+                page.shelves.get(si).cloned()
+            });
+            if let Some(shelf) = found {
+                self.push_shelf(shelf);
+            }
+            return;
+        }
         let Ok(index) = usize::try_from(index) else {
             return;
         };
@@ -1465,15 +2079,23 @@ impl Controller {
             return;
         };
         let shelves = filter_shelves(state.shelves.clone(), &self.prefs.blocklist);
-        let Some(shelf) = shelves.into_iter().nth(index) else {
-            return;
-        };
+        if let Some(shelf) = shelves.into_iter().nth(index) {
+            self.push_shelf(shelf);
+        }
+    }
+
+    fn push_shelf(&mut self, shelf: Shelf) {
+        self.push_shelf_with(shelf, None);
+    }
+
+    fn push_shelf_with(&mut self, shelf: Shelf, artist_tracks_of: Option<MediaId>) {
         if shelf.is_empty() {
             return;
         }
         self.player_open = false;
         self.menu = None;
         self.sort_menu = None;
+        self.columns_menu = None;
         self.stack.push(Entry {
             screen: Screen::Collection,
             scroll: 0.0,
@@ -1481,13 +2103,16 @@ impl Controller {
             collection: None,
             related: None,
             shelf: Some(Box::new(shelf)),
+            artist_tracks_of,
         });
         self.show_from_top();
+        self.turn(Turn::Forward);
     }
 
     fn go(&mut self, screen: Screen) {
         self.menu = None;
         self.sort_menu = None;
+        self.columns_menu = None;
         match screen {
             Screen::Queue | Screen::Devices => {
                 if self.top().screen == screen {
@@ -1502,6 +2127,13 @@ impl Controller {
                 }
                 self.player_open = false;
                 let was = self.top().screen;
+                let order = |s| [Screen::Home, Screen::Search, Screen::Library, Screen::Settings].iter().position(|x| *x == s);
+                match order(screen).cmp(&order(self.stack[0].screen)) {
+                    Ordering::Less => self.turn(Turn::Left),
+                    Ordering::Greater => self.turn(Turn::Right),
+                    Ordering::Equal if self.stack.len() > 1 => self.turn(Turn::Back),
+                    Ordering::Equal => {}
+                }
                 let scroll = if was == screen { 0.0 } else { self.stack.iter().find(|e| e.screen == screen).map_or(0.0, |e| e.scroll) };
                 self.stack = vec![Entry { scroll, ..Entry::new(screen) }];
                 if screen == Screen::Search && was != Screen::Search && self.size.0 >= WIDE_FROM {
@@ -1509,6 +2141,9 @@ impl Controller {
                 }
                 self.show_from_top();
                 self.ensure_loaded();
+                if screen == Screen::Home {
+                    self.refresh_home();
+                }
             }
             _ => {}
         }
@@ -1517,6 +2152,10 @@ impl Controller {
     fn back(&mut self) {
         if self.close_prompt {
             self.close_prompt = false;
+        } else if self.loads.prompt.is_some() {
+            self.loads.prompt = None;
+        } else if self.columns_menu.is_some() {
+            self.columns_menu = None;
         } else if self.sort_menu.is_some() {
             self.sort_menu = None;
         } else if self.menu.is_some() {
@@ -1535,15 +2174,20 @@ impl Controller {
             if let Some(c) = &mut self.top_mut().collection {
                 c.query.clear();
             }
-        } else if self.top().screen == Screen::Library && !self.library_query[self.library_tab].is_empty() {
+        } else if self.top().screen == Screen::Library && self.library_query.get(self.library_tab).is_some_and(|q| !q.is_empty()) {
             self.library_query[self.library_tab].clear();
         } else if self.stack.len() > 1 {
             let entry = self.stack.pop().expect("длина проверена");
             self.player_open = entry.from_player;
             self.show_from_top();
+            self.turn(Turn::Back);
             self.ensure_loaded();
         } else if self.top().screen != Screen::Home {
             self.go(Screen::Home);
+        } else {
+            // Дальше некуда: сворачиваемся, но музыку не обрываем.
+            #[cfg(target_os = "android")]
+            crate::android::to_background();
         }
     }
 
@@ -1619,7 +2263,7 @@ impl Controller {
                 }
                 _ => None,
             },
-            Screen::Library if SECTIONS[self.library_tab] == LibrarySection::Tracks => match &self.library[self.library_tab].load {
+            Screen::Library if self.section() == Some(LibrarySection::Tracks) => match &self.library[self.library_tab].load {
                 Load::Ready(state) => Some((Source::Liked, state.next.clone()?)),
                 _ => None,
             },
@@ -1651,7 +2295,13 @@ impl Controller {
     /// Упорядоченные и отфильтрованные треки вкладки «Треки» библиотеки.
     pub(crate) fn library_tracks_arranged(&self) -> (Vec<Track>, Vec<usize>) {
         let Load::Ready(state) = &self.library[3].load else { return Default::default() };
-        let tracks: Vec<Track> = self.library_tracks_sort.order(&state.tracks).into_iter().map(|i| state.tracks[i].clone()).collect();
+        let order = if self.library_tracks_sort.key == SortKey::Plays {
+            let my_plays: Vec<u32> = state.tracks.iter().map(|t| self.listens.count(&t.id)).collect();
+            self.library_tracks_sort.order_with_plays(&state.tracks, &my_plays)
+        } else {
+            self.library_tracks_sort.order(&state.tracks)
+        };
+        let tracks: Vec<Track> = order.into_iter().map(|i| state.tracks[i].clone()).collect();
         let query = fold(&self.library_query[3]);
         let shown = (0..tracks.len()).filter(|&i| query.is_empty() || matches(&tracks[i], &query)).collect();
         (tracks, shown)
@@ -1697,9 +2347,25 @@ impl Controller {
         self.top().collection.as_ref().map(|c| c.card.id.clone())
     }
 
+    /// Метка для страниц без своей карточки («Похожее», вся полка): по ней кнопка
+    /// узнаёт, что играет именно эта страница.
+    fn loose_page_id(&self) -> Option<MediaId> {
+        let top = self.top();
+        if let Some(r) = top.related.as_ref() {
+            return Some(r.seed.id.clone());
+        }
+        let shelf = top.shelf.as_ref()?;
+        let service = &shelf.tracks.first()?.id.service;
+        Some(MediaId::new(service.clone(), Kind::Playlist, format!("@shelf:{}", shelf.title)))
+    }
+
+    fn page_source(&self) -> Option<MediaId> {
+        self.page_id().or_else(|| self.loose_page_id())
+    }
+
     fn page_tracks(&mut self) -> Vec<Track> {
-        if let Some(c) = self.top_mut().collection.as_mut() {
-            return c.arranged().0;
+        if let Some(c) = self.stack.last_mut().and_then(|e| e.collection.as_mut()) {
+            return c.arranged(&self.listens).0;
         }
         if let Some(r) = self.top().related.as_ref()
             && let Load::Ready(shelves) = &r.shelves.load
@@ -1708,6 +2374,11 @@ impl Controller {
                 .into_iter()
                 .flat_map(|s| s.tracks)
                 .collect();
+        }
+        if let Some(artist_id) = self.top().artist_tracks_of.as_ref()
+            && let Some((tracks, _)) = self.live_artist_tracks(artist_id)
+        {
+            return tracks.iter().filter(|t| !self.prefs.blocklist.is_track_blocked(t)).cloned().collect();
         }
         if let Some(shelf) = self.top().shelf.as_ref() {
             return shelf.tracks.iter().filter(|t| !self.prefs.blocklist.is_track_blocked(t)).cloned().collect();
@@ -1731,12 +2402,16 @@ impl Controller {
     }
 
     fn set_query(&mut self, query: String, debounce: bool) {
+        self.stop_search();
         self.search.query = query;
         self.search.filter = 0;
         self.top_mut().scroll = 0.0;
         self.show_from_top();
         if self.search.query.trim().is_empty() {
             self.search.found = Slot::default();
+            return;
+        }
+        if self.search_from_memory() {
             return;
         }
         if debounce {
@@ -1754,12 +2429,37 @@ impl Controller {
         }
     }
 
+    /// Ответ на прежний запрос уже не нужен: не держим им очередь.
+    fn stop_search(&mut self) {
+        if let Some(task) = self.search_task.take() {
+            task.abort();
+        }
+    }
+
     fn run_search(&mut self) {
+        self.stop_search();
         let query = self.search.query.trim().to_owned();
         if !matches!(self.search.found.load, Load::Ready(_)) {
             self.search.found.load = Load::Loading;
         }
-        self.search.found.seq = self.request(|s, t| async move { Msg::Found(t, s.search(&query).await) }).unwrap_or_default();
+        let key = self.page_key(What::search(&query));
+        let started = self.launch(|s, t| async move {
+            let (from, result) = fetched(&s, key, s.search(&query)).await;
+            Msg::Found(t, from, result)
+        });
+        let (seq, task) = started.unzip();
+        self.search.found.seq = seq.unwrap_or_default();
+        self.search_task = task;
+    }
+
+    /// То же самое недавно уже искали.
+    fn search_from_memory(&mut self) -> bool {
+        let key = self.page_key(What::search(&self.search.query));
+        let Some(hit) = key.and_then(|k| self.pages.search(&k)).filter(|h| !h.stale) else { return false };
+        let tracks = hit.page.tracks.clone();
+        self.search.found = Slot { seq: self.next_seq(), load: Load::Ready(hit.page) };
+        self.check_likes(&tracks, false);
+        true
     }
 
     fn current_track(&self) -> Option<&Track> {
@@ -1807,9 +2507,14 @@ impl Controller {
         if !self.can_lyrics() || !self.prefs.words || !self.lyrics.idle() {
             return;
         }
+        if let Some(Some(lyrics)) = self.store().and_then(|s| s.lyrics(&track.id)) {
+            self.lyrics.load = Load::Ready(Some(lyrics));
+            return;
+        }
         self.lyrics.load = Load::Loading;
-        let (finder, netease) = (self.finder.clone(), self.prefs.netease);
-        self.lyrics.seq = self.request(|s, t| async move { Msg::Lyrics(t, find_lyrics(s, finder, netease, track).await) }).unwrap_or_default();
+        let (finder, providers) = (self.finder.clone(), self.prefs.enabled_lyrics_providers());
+        self.lyrics.seq =
+            self.request(|s, t| async move { Msg::Lyrics(t, find_lyrics(s, finder, providers, track).await) }).unwrap_or_default();
     }
 
     /// Проверить лайки для списка треков пачкой (или отметить сразу, если это «Любимые треки»).
@@ -1901,6 +2606,7 @@ impl Controller {
         like.sending = false;
         match result {
             Ok(()) => {
+                self.pages.forget_liked(&t.service);
                 like.confirmed = wanted;
                 // Пока отправляли, могли передумать.
                 if like.shown != wanted {
@@ -1937,11 +2643,12 @@ impl Controller {
             return;
         }
         self.autoplay_seed = Some(seed.clone());
-        self.autoplay_req = self.request(|s, t| async move { Msg::AutoplayLoaded(t, s.radio(&seed).await) });
+        self.autoplay_req = self.request(|s, t| async move { Msg::AutoplayLoaded(t, background(s.radio(&seed)).await) });
     }
 
     /// Убрать заблокированные треки из текущей очереди и пропустить играющий, если он попал под блокировку.
     fn enforce_blocklist_on_queue(&mut self) {
+        self.sync_top();
         let blocked_uids: Vec<u64> = self
             .player
             .upcoming
@@ -2001,6 +2708,7 @@ impl Controller {
                 if (self.size.0 >= WIDE_FROM) != (width >= WIDE_FROM) {
                     self.menu = None;
                     self.sort_menu = None;
+                    self.columns_menu = None;
                 }
                 self.size = (width, height);
                 if width >= 320.0 && height >= 480.0 {
@@ -2023,8 +2731,19 @@ impl Controller {
                     if self.starting.as_ref() == Some(&id) || self.toggle_if_playing(&id) {
                         return;
                     }
-                    self.starting = self.service().map(|_| id);
-                    self.play_request = self.request(|s, t| async move { Msg::PlayNow(t, open_collection(s, card).await) }).unwrap_or_default();
+                    self.starting = self.service().map(|_| id.clone());
+                    let key = self.page_key(What::Collection(id));
+                    if let Some(hit) = key.as_ref().and_then(|k| self.pages.collection(k)).filter(|h| !h.stale) {
+                        // Опоздавший ответ на прежнюю карточку уже не нужен.
+                        self.play_request = self.next_seq();
+                        self.play_page(hit.page);
+                        return;
+                    }
+                    let seq = self.request(|s, t| async move {
+                        let (from, result) = fetched(&s, key, open_collection(s.clone(), card)).await;
+                        Msg::PlayNow(t, from, result)
+                    });
+                    self.play_request = seq.unwrap_or_default();
                 }
             }
             Action::PlayTrack(index) => {
@@ -2043,6 +2762,9 @@ impl Controller {
                             self.remember_query();
                             Some(self.catalog.get("nav-search"))
                         }
+                        Screen::Library if self.library_tab == downloads::TAB => {
+                            self.sections.iter().rev().find(|(from, _)| *from <= index).map(|(_, title)| title.clone())
+                        }
                         Screen::Library => Some(self.catalog.get("library-liked-title")),
                         _ => None,
                     };
@@ -2050,15 +2772,22 @@ impl Controller {
                     // Из найденного играет весь список, начиная с выбранного трека.
                     let (tracks, index) = match screen {
                         Screen::Collection if self.top().collection.is_some() => {
-                            let Some(state) = self.top_mut().collection.as_mut() else { return };
-                            let (tracks, shown) = state.arranged();
+                            let Some(state) = self.stack.last_mut().and_then(|e| e.collection.as_mut()) else { return };
+                            let (tracks, shown) = state.arranged(&self.listens);
                             let Some(&start) = shown.get(index) else { return };
                             (tracks, start)
                         }
-                        Screen::Library if SECTIONS[self.library_tab] == LibrarySection::Tracks => {
+                        Screen::Library if self.section() == Some(LibrarySection::Tracks) => {
                             let (tracks, shown) = self.library_tracks_arranged();
                             let Some(&start) = shown.get(index) else { return };
                             (tracks, start)
+                        }
+                        // На странице загрузок играет только та часть, где нажали.
+                        Screen::Library if self.library_tab == downloads::TAB => {
+                            let at = self.sections.iter().rposition(|(from, _)| *from <= index);
+                            let from = at.map_or(0, |i| self.sections[i].0);
+                            let to = at.and_then(|i| self.sections.get(i + 1)).map_or(self.visible.len(), |s| s.0);
+                            (self.visible[from..to].to_vec(), index - from)
                         }
                         _ => (self.visible.clone(), index),
                     };
@@ -2076,8 +2805,8 @@ impl Controller {
                         }
                     }
                     let rest = self.page_rest();
-                    let from = self.page_id().or_else(|| {
-                        (self.top().screen == Screen::Library && SECTIONS[self.library_tab] == LibrarySection::Tracks)
+                    let from = self.page_source().or_else(|| {
+                        (self.top().screen == Screen::Library && self.section() == Some(LibrarySection::Tracks))
                             .then(|| self.liked_card().map(|c| c.id))
                             .flatten()
                     });
@@ -2097,6 +2826,7 @@ impl Controller {
                         x,
                         y,
                         picking: false,
+                        saving: false,
                         playlist_query: String::new(),
                         playlists: Slot::default(),
                     });
@@ -2109,13 +2839,14 @@ impl Controller {
                         x,
                         y,
                         picking: false,
+                        saving: false,
                         playlist_query: String::new(),
                         playlists: Slot::default(),
                     });
                 }
             }
             Action::PlayAll { shuffle } => {
-                let from = self.page_id();
+                let from = self.page_source();
                 if !shuffle && from.as_ref().is_some_and(|id| self.toggle_if_playing(id)) {
                     return;
                 }
@@ -2194,19 +2925,34 @@ impl Controller {
             }
             Action::QueryAccepted => {
                 if !self.search.query.trim().is_empty() {
-                    self.run_search();
+                    if !self.search_from_memory() {
+                        self.run_search();
+                    }
                     self.remember_query();
                 }
             }
             Action::SearchFilter(filter) => {
+                match filter.cmp(&self.search.filter) {
+                    Ordering::Less => self.turn(Turn::InnerLeft),
+                    Ordering::Greater => self.turn(Turn::InnerRight),
+                    Ordering::Equal => {}
+                }
                 self.search.filter = filter;
                 self.top_mut().scroll = 0.0;
                 self.show_from_top();
             }
             Action::LibraryTab(tab) => {
-                self.library_tab = usize::try_from(tab).unwrap_or(0).min(SECTIONS.len() - 1);
+                let last = if self.has_downloads_tab() { downloads::TAB } else { SECTIONS.len() - 1 };
+                let tab = usize::try_from(tab).unwrap_or(0).min(last);
+                match tab.cmp(&self.library_tab) {
+                    Ordering::Less => self.turn(Turn::InnerLeft),
+                    Ordering::Greater => self.turn(Turn::InnerRight),
+                    Ordering::Equal => {}
+                }
+                self.library_tab = tab;
                 self.library_more = None;
                 self.sort_menu = None;
+                self.columns_menu = None;
                 self.top_mut().scroll = 0.0;
                 self.show_from_top();
                 self.ensure_loaded();
@@ -2218,6 +2964,7 @@ impl Controller {
             }
             Action::Next => self.session.send(Command::Next),
             Action::Previous => self.session.send(Command::Previous),
+            Action::PreviousTrack => self.session.send(Command::PreviousTrack),
             Action::Seek(fraction) => {
                 if let Some(duration) = self.duration() {
                     self.session.send(Command::Seek((duration as f64 * fraction.clamp(0.0, 1.0) as f64) as u64));
@@ -2230,6 +2977,24 @@ impl Controller {
                 }
             }
             Action::Like => self.like(),
+            Action::SaveCurrent { x, y } => {
+                let caps = self.capabilities();
+                if !(caps.edit_playlists && caps.library) {
+                    return self.like();
+                }
+                if let Some(track) = self.current_track().cloned() {
+                    self.menu = Some(MenuState {
+                        target: MenuTarget::Track(track),
+                        x,
+                        y,
+                        picking: true,
+                        saving: true,
+                        playlist_query: String::new(),
+                        playlists: Slot::default(),
+                    });
+                    self.act(Action::ChoosePlaylist);
+                }
+            }
             Action::Shuffle => self.session.send(Command::SetShuffle(!self.player.shuffle)),
             Action::Repeat => self.session.send(Command::SetRepeat(match self.player.repeat {
                 Repeat::Off => Repeat::All,
@@ -2262,11 +3027,33 @@ impl Controller {
                 self.save();
                 self.load_lyrics();
             }
-            Action::ToggleNetease => {
-                self.prefs.netease = !self.prefs.netease;
+            Action::ToggleClips => {
+                self.prefs.clips = !self.prefs.clips;
                 self.save();
-                self.lyrics = Slot::default();
-                self.load_lyrics();
+                self.film.reset();
+            }
+            Action::ToggleMotion => {
+                self.prefs.motion = !self.prefs.motion;
+                self.save();
+                self.film.reset();
+            }
+            Action::ToggleLyricsProvider(id) => {
+                if let Some(provider) = LyricsProvider::parse(&id)
+                    && self.prefs.toggle_lyrics_provider(provider)
+                {
+                    self.save();
+                    self.lyrics = Slot::default();
+                    self.load_lyrics();
+                }
+            }
+            Action::MoveLyricsProvider { id, delta } => {
+                if let Some(provider) = LyricsProvider::parse(&id)
+                    && self.prefs.move_lyrics_provider(provider, delta)
+                {
+                    self.save();
+                    self.lyrics = Slot::default();
+                    self.load_lyrics();
+                }
             }
             Action::ToggleBlockFeatured => {
                 self.prefs.blocklist.block_featured = !self.prefs.blocklist.block_featured;
@@ -2383,6 +3170,7 @@ impl Controller {
             Action::HomeChip(token) => {
                 let next = if self.home_chip.as_deref() == Some(token.as_str()) { None } else { Some(token) };
                 self.home_chip = next;
+                self.turn(Turn::Inner);
                 self.top_mut().scroll = 0.0;
                 self.show_from_top();
                 self.load_home();
@@ -2474,7 +3262,10 @@ impl Controller {
                         self.save();
                     }
                     let track = track.id;
-                    self.request(|s, t| async move { Msg::Added(t, title, s.add_to_playlist(&playlist, &track).await) });
+                    self.request(|s, t| async move {
+                        let result = s.add_to_playlist(&playlist, &track).await;
+                        Msg::Added(t, playlist, title, result)
+                    });
                 }
             }
             Action::MenuPlayCard => {
@@ -2513,23 +3304,60 @@ impl Controller {
                     }
                 }
                 Screen::Library => {
-                    self.library_query[self.library_tab] = query;
+                    if let Some(q) = self.library_query.get_mut(self.library_tab) {
+                        *q = query;
+                    }
                 }
                 _ => {}
             },
             Action::SortMenuOpen { x, y } => {
                 self.menu = None;
+                self.columns_menu = None;
                 self.sort_menu = if self.sort_menu.is_some() { None } else { Some((x, y)) };
             }
             Action::SortMenuClose => {
                 self.sort_menu = None;
             }
+            Action::ColumnsMenuOpen { x, y } => {
+                self.menu = None;
+                self.sort_menu = None;
+                self.columns_menu = if self.columns_menu.is_some() { None } else { Some((x, y)) };
+            }
+            Action::ColumnsMenuClose => {
+                self.columns_menu = None;
+            }
+            Action::ColumnToggle(col) => {
+                if self.prefs.track_columns.toggle(col) {
+                    self.save();
+                }
+            }
+            Action::ColumnsSaveWidths(widths) => {
+                self.prefs.track_columns.set_widths(widths);
+                self.save();
+            }
+            Action::ColumnsReset => {
+                self.prefs.track_columns = prefs::TrackColumnsPref::default();
+                self.columns_menu = None;
+                self.save();
+            }
             Action::Sort(key) => {
                 self.sort_menu = None;
+                self.columns_menu = None;
+                let next_track_sort = |cur: Sort, key: SortKey| -> Sort {
+                    if key == SortKey::Listed {
+                        Sort { key, reversed: cur.key == SortKey::Listed && !cur.reversed }
+                    } else if cur.key != key {
+                        Sort { key, reversed: false }
+                    } else if !cur.reversed {
+                        Sort { key, reversed: true }
+                    } else {
+                        Sort::default()
+                    }
+                };
                 match self.top().screen {
                     Screen::Collection => {
                         let Some(state) = &mut self.top_mut().collection else { return };
-                        state.sort = Sort { key, reversed: state.sort.key == key && !state.sort.reversed };
+                        state.sort = next_track_sort(state.sort, key);
                         let (id, sort) = (state.card.id.to_string(), state.sort);
                         if sort == Sort::default() {
                             self.prefs.sorts.remove(&id);
@@ -2541,9 +3369,8 @@ impl Controller {
                     Screen::Library => {
                         let tab = self.library_tab;
                         if tab == 3 {
-                            self.library_tracks_sort =
-                                Sort { key, reversed: self.library_tracks_sort.key == key && !self.library_tracks_sort.reversed };
-                        } else {
+                            self.library_tracks_sort = next_track_sort(self.library_tracks_sort, key);
+                        } else if tab < 3 {
                             let ckey = match key {
                                 SortKey::Title => CollectionSortKey::Title,
                                 SortKey::Artist => CollectionSortKey::Subtitle,
@@ -2575,8 +3402,10 @@ impl Controller {
                         }
                     }
                     self.save();
+                    self.sync_top();
                 }
             }
+            action => self.act_downloads(action),
         }
     }
 
@@ -2619,23 +3448,25 @@ impl Controller {
             return;
         }
         match self.top().screen {
-            Screen::Home => self.load_home(),
+            Screen::Home => self.fetch_home(),
             Screen::Search => self.run_search(),
             Screen::Library => self.load_library(),
             Screen::Collection => {
                 if let Some(seed) = self.top().related.as_ref().map(|r| r.seed.id.clone()) {
-                    let seq = self.request(|s, t| async move { Msg::RelatedLoaded(t, s.related(&seed).await) });
+                    let seq = self.request_related(seed, false);
                     if let (Some(r), Some(seq)) = (&mut self.top_mut().related, seq) {
                         r.shelves = Slot { seq, load: Load::Loading };
+                        (r.refresh, r.late) = (None, Late::default());
                     }
                     return;
                 }
                 let Some(card) = self.top().collection.as_ref().map(|c| c.card.clone()) else {
                     return;
                 };
-                let seq = self.request(|s, t| async move { Msg::Opened(t, open_collection(s, card).await) });
+                let seq = self.request_collection(card);
                 if let (Some(c), Some(seq)) = (&mut self.top_mut().collection, seq) {
                     c.page = Slot { seq, load: Load::Loading };
+                    (c.refresh, c.more, c.remembered, c.late) = (None, None, false, Late::default());
                 }
             }
             _ => {}
