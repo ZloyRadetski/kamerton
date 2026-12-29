@@ -82,6 +82,7 @@ pub enum Action {
     QueueClear,
     Recent(String),
     ClearRecent,
+    OpenShelf(i32),
     Query(String),
     QueryAccepted,
     SearchFilter(i32),
@@ -371,11 +372,12 @@ struct Entry {
     from_player: bool,
     collection: Option<Box<CollectionState>>,
     related: Option<Box<RelatedState>>,
+    shelf: Option<Box<Shelf>>,
 }
 
 impl Entry {
     fn new(screen: Screen) -> Self {
-        Self { screen, scroll: 0.0, from_player: false, collection: None, related: None }
+        Self { screen, scroll: 0.0, from_player: false, collection: None, related: None, shelf: None }
     }
 }
 
@@ -1398,7 +1400,7 @@ impl Controller {
         self.player_open = false;
         self.menu = None;
         self.sort_menu = None;
-        self.stack.push(Entry { screen, scroll: 0.0, from_player, collection, related: None });
+        self.stack.push(Entry { screen, scroll: 0.0, from_player, collection, related: None, shelf: None });
         self.show_from_top();
     }
 
@@ -1415,6 +1417,35 @@ impl Controller {
             from_player,
             collection: None,
             related: Some(Box::new(RelatedState { seed, shelves: Slot { seq, load: Load::Loading } })),
+            shelf: None,
+        });
+        self.show_from_top();
+    }
+
+    fn open_shelf(&mut self, index: i32) {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let Load::Ready(state) = &self.home.load else {
+            return;
+        };
+        let shelves = filter_shelves(state.shelves.clone(), &self.prefs.blocklist);
+        let Some(shelf) = shelves.into_iter().nth(index) else {
+            return;
+        };
+        if shelf.is_empty() {
+            return;
+        }
+        self.player_open = false;
+        self.menu = None;
+        self.sort_menu = None;
+        self.stack.push(Entry {
+            screen: Screen::Collection,
+            scroll: 0.0,
+            from_player: false,
+            collection: None,
+            related: None,
+            shelf: Some(Box::new(shelf)),
         });
         self.show_from_top();
     }
@@ -1628,6 +1659,9 @@ impl Controller {
                 .into_iter()
                 .flat_map(|s| s.tracks)
                 .collect();
+        }
+        if let Some(shelf) = self.top().shelf.as_ref() {
+            return shelf.tracks.iter().filter(|t| !self.prefs.blocklist.is_track_blocked(t)).cloned().collect();
         }
         Vec::new()
     }
@@ -1954,7 +1988,8 @@ impl Controller {
                             .collection
                             .as_ref()
                             .map(|c| c.card.title.clone())
-                            .or_else(|| self.top().related.as_ref().map(|r| self.catalog.fmt("related-title", &[("title", &r.seed.title)]))),
+                            .or_else(|| self.top().related.as_ref().map(|r| self.catalog.fmt("related-title", &[("title", &r.seed.title)])))
+                            .or_else(|| self.top().shelf.as_ref().map(|s| self.shelf_title(&s.title))),
                         Screen::Search => {
                             self.remember_query();
                             Some(self.catalog.get("nav-search"))
@@ -2050,6 +2085,7 @@ impl Controller {
                         .as_ref()
                         .map(|c| c.card.title.clone())
                         .or_else(|| self.top().related.as_ref().map(|r| self.catalog.fmt("related-title", &[("title", &r.seed.title)])))
+                        .or_else(|| self.top().shelf.as_ref().map(|s| self.shelf_title(&s.title)))
                         .unwrap_or_default();
                     let start = if shuffle {
                         self.session.send(Command::SetShuffle(true));
@@ -2101,6 +2137,7 @@ impl Controller {
                     self.save();
                 }
             }
+            Action::OpenShelf(index) => self.open_shelf(index),
             Action::Query(query) => {
                 if query != self.search.query {
                     self.set_query(query, true);

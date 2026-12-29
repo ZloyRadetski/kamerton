@@ -240,16 +240,269 @@ component TrackLine inherits Rectangle {
 component CardButton inherits RoundButton {
     in property <int> key;
     in property <string> title;
+    in property <bool> accent-always;
     private property <bool> current: root.key == Player.source;
     private property <bool> starting: root.key == Player.starting;
     icon: root.current && Player.playing ? Icons.pause : Icons.play;
     filled: true;
     weight: 1.6;
     icon-color: #000000.with-alpha(root.starting ? 0.25 + 0.75 * abs(sin(animation-tick() / 1s * 180deg)) : 1);
-    background: root.current || root.starting ? Theme.accent : Theme.light;
+    background: root.accent-always || root.current || root.starting ? Theme.accent : Theme.light;
     ring: #000000;
     label: root.current && Player.playing ? Strings.action-pause : Strings.listen-card(root.title);
     clicked => { Page.play-card(root.key); }
+}
+
+component CarouselArrow inherits Press {
+    in property <bool> right;
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: #141414dc;
+    border-width: 1px;
+    border-color: #ffffff24;
+    label: root.right ? Strings.player-next : Strings.player-previous;
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: root.right ? Icons.chevron-right : Icons.chevron-left;
+        size: 18px;
+        color: Theme.text;
+    }
+}
+
+component CarouselCard inherits Rectangle {
+    in property <CardData> card;
+    private property <length> art: self.width - 16px;
+    private property <bool> active: root.card.key == Player.source || root.card.key == Player.starting;
+    private property <bool> hot: tile.hovered || tile.has-focus || play-btn.hovered || play-btn.has-focus;
+    height: art + 76px;
+    tile := Press {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        label: root.card.title + ", " + root.card.info;
+        border-radius: 12px;
+        background: root.hot ? Theme.panel : transparent;
+        animate background { duration: 120ms; }
+        flat: true;
+        clicked => { Page.open-card(root.card.key); }
+        context(x, y) => { Page.card-menu(root.card.key, x, y); }
+        Cover {
+            x: 8px;
+            y: 8px;
+            width: root.art;
+            height: root.art;
+            radius: root.card.round ? self.width / 2 : 10px;
+            cover: root.card.cover;
+        }
+        Text {
+            x: 8px;
+            y: 8px + root.art + 10px;
+            width: root.art;
+            height: 21px;
+            text: root.card.title;
+            color: root.card.key == Player.source ? Theme.accent : Theme.text;
+            font-size: 15px;
+            font-weight: 700;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: root.card.round ? center : left;
+            accessible-role: none;
+        }
+        Text {
+            x: 8px;
+            y: 8px + root.art + 33px;
+            width: root.art;
+            height: 34px;
+            text: root.card.info;
+            color: Theme.dim;
+            font-size: 13px;
+            wrap: word-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+            horizontal-alignment: root.card.round ? center : left;
+            accessible-role: none;
+        }
+    }
+    play-btn := CardButton {
+        x: 8px + root.art - self.width - 8px;
+        y: 8px + root.art - self.height - 8px;
+        enabled: root.hot || root.active;
+        opacity: root.hot || root.active ? 1.0 : 0.0;
+        animate opacity { duration: 120ms; }
+        key: root.card.key;
+        title: root.card.title;
+        accent-always: true;
+    }
+}
+
+component CardCarousel inherits Rectangle {
+    in property <[CardData]> cards;
+    private property <length> tile-w: Nav.wide ? 188px : 154px;
+    private property <length> gap: Nav.wide ? 6px : 4px;
+    private property <length> tile-h: tile-w + 60px;
+    private property <length> total-w: root.cards.length > 0 ? root.cards.length * (tile-w + gap) - gap : 0px;
+    private property <length> step: max(tile-w + gap, flick.width - tile-w);
+    height: tile-h + 8px;
+    flick := Flickable {
+        x: -8px;
+        y: 0;
+        width: parent.width + 16px;
+        height: root.tile-h;
+        content-width: max(self.width, root.total-w);
+        content-height: root.tile-h;
+        interactive: true;
+        for card[i] in root.cards: CarouselCard {
+            x: i * (root.tile-w + root.gap);
+            y: 0;
+            width: root.tile-w;
+            card: card;
+        }
+    }
+    if Nav.wide && flick.content-x < -2px: CarouselArrow {
+        x: 4px;
+        y: 8px + (root.tile-w - 16px - self.height) / 2;
+        right: false;
+        clicked => {
+            flick.content-x = min(0px, flick.content-x + root.step);
+        }
+    }
+    if Nav.wide && flick.content-width > flick.width + 2px && -flick.content-x < flick.content-width - flick.width - 2px: CarouselArrow {
+        x: parent.width - self.width - 4px;
+        y: 8px + (root.tile-w - 16px - self.height) / 2;
+        right: true;
+        clicked => {
+            flick.content-x = max(flick.width - flick.content-width, flick.content-x - root.step);
+        }
+    }
+}
+
+component QuickTrackRow inherits Rectangle {
+    in property <TrackData> track;
+    private property <bool> current: root.track.id == Player.id;
+    private property <bool> linked;
+    private property <bool> hot: line.hovered || line.has-focus || more-btn.hovered || more-btn.has-focus || root.linked;
+    height: 60px;
+    line := Press {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        border-radius: 10px;
+        background: root.hot ? #ffffff12 : transparent;
+        opacity: root.track.blocked ? 0.42 : 1.0;
+        flat: true;
+        label: root.track.title + ", " + root.track.artist;
+        clicked => {
+            if root.current {
+                Player.toggle();
+            } else {
+                Page.play-track(root.track.index);
+            }
+        }
+        context(x, y) => { Page.menu(root.track.index, x, y); }
+        Cover {
+            x: 6px;
+            y: 6px;
+            width: 48px;
+            height: 48px;
+            radius: 8px;
+            cover: root.track.cover;
+            if root.hot || root.current: CoverAction {
+                border-radius: 8px;
+                pause: root.current && Player.playing;
+            }
+        }
+        VerticalLayout {
+            x: 64px;
+            y: 0;
+            width: max(60px, parent.width - 64px - 46px);
+            height: parent.height;
+            alignment: center;
+            HorizontalLayout {
+                height: 21px;
+                alignment: start;
+                LinkText {
+                    height: 21px;
+                    text: root.track.title;
+                    enabled: Nav.wide && root.track.album;
+                    ink: root.current ? Theme.accent : Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    clicked => { Page.link(root.track.index, -1); }
+                    context(x, y) => { line.context(x, y); }
+                    hover(on) => { root.linked = on; }
+                }
+            }
+            if Nav.wide: ArtistLinks {
+                height: 19px;
+                artists: root.track.artists;
+                clicked(n) => { Page.link(root.track.index, n); }
+                context(x, y) => { line.context(x, y); }
+                changed hovered => { root.linked = self.hovered; }
+            }
+            if !Nav.wide: Label {
+                height: 19px;
+                text: root.track.artist;
+                accessible-role: none;
+            }
+        }
+    }
+    more-btn := RoundButton {
+        x: parent.width - 44px;
+        y: 8px;
+        icon: Icons.more;
+        weight: 3.5;
+        label: Strings.action-track-actions;
+        clicked => { Page.menu(root.track.index, self.absolute-position.x + self.width, self.absolute-position.y); }
+    }
+}
+
+component TrackCarousel inherits Rectangle {
+    in property <[TrackData]> tracks;
+    private property <int> per-col: min(4, max(1, root.tracks.length));
+    private property <int> cols: floor((root.tracks.length + 3) / 4);
+    private property <length> col-gap: 12px;
+    private property <length> col-w: Nav.wide
+        ? clamp((root.width - 24px) / 2.35, 280px, 370px)
+        : max(240px, root.width - 44px);
+    private property <length> row-h: 62px;
+    private property <length> total-w: root.cols > 0 ? root.cols * (col-w + col-gap) - col-gap + 6px : 0px;
+    private property <length> step: col-w + col-gap;
+    height: per-col * row-h + 8px;
+    flick := Flickable {
+        x: -6px;
+        y: 0;
+        width: parent.width + 12px;
+        height: root.per-col * root.row-h;
+        content-width: max(self.width, root.total-w);
+        content-height: root.per-col * root.row-h;
+        interactive: true;
+        for track[i] in root.tracks: QuickTrackRow {
+            x: floor(i / 4) * (root.col-w + root.col-gap);
+            y: mod(i, 4) * root.row-h;
+            width: root.col-w;
+            track: track;
+        }
+    }
+    if Nav.wide && flick.content-x < -2px: CarouselArrow {
+        x: 4px;
+        y: (flick.height - self.height) / 2;
+        right: false;
+        clicked => {
+            flick.content-x = min(0px, flick.content-x + root.step);
+        }
+    }
+    if Nav.wide && flick.content-width > flick.width + 2px && -flick.content-x < flick.content-width - flick.width - 2px: CarouselArrow {
+        x: parent.width - self.width - 4px;
+        y: (flick.height - self.height) / 2;
+        right: true;
+        clicked => {
+            flick.content-x = max(flick.width - flick.content-width, flick.content-x - root.step);
+        }
+    }
 }
 
 component CardView inherits Press {
@@ -590,6 +843,8 @@ export component RowView inherits Rectangle {
     height: item.kind == RowKind.hero ? (Nav.wide ? 380px : 190px)
         : item.kind == RowKind.section ? (item.flag ? 40px : Nav.wide ? 64px : 60px)
         : item.kind == RowKind.cards ? card-width + (item.boxed ? 64px + 12px : 48px + 16px)
+        : item.kind == RowKind.card-carousel ? ((Nav.wide ? 188px : 154px) + 68px)
+        : item.kind == RowKind.track-carousel ? (min(4, max(1, item.tracks.length)) * 62px + 8px)
         : item.kind == RowKind.header ? (Nav.wide ? 214px : 146px)
         : item.kind == RowKind.artist-hit ? 108px
         : item.kind == RowKind.recent ? 52px
@@ -631,7 +886,13 @@ export component RowView inherits Rectangle {
                 border-radius: 8px;
                 label: root.item.info;
                 flat: true;
-                clicked => { Page.clear-recent(); }
+                clicked => {
+                    if root.item.index >= 0 {
+                        Page.open-shelf(root.item.index);
+                    } else {
+                        Page.clear-recent();
+                    }
+                }
                 action-text := Label {
                     text: root.item.info;
                     font-weight: 600;
@@ -647,6 +908,14 @@ export component RowView inherits Rectangle {
                 card: card;
                 boxed: root.item.boxed;
             }
+        }
+        if root.item.kind == RowKind.card-carousel: CardCarousel {
+            width: parent.width;
+            cards: root.item.cards;
+        }
+        if root.item.kind == RowKind.track-carousel: TrackCarousel {
+            width: parent.width;
+            tracks: root.item.tracks;
         }
         if root.item.kind == RowKind.tools: ToolsRow {
             y: 0;

@@ -7,7 +7,7 @@ export enum ErrorKind {
 }
 export enum ErrorFix { none, retry, login, update, settings, back }
 export enum RowKind {
-    hero, section, cards, track, queue-item, now-playing, header, artist-hit, recent, message, more, tools,
+    hero, section, cards, card-carousel, track-carousel, track, queue-item, now-playing, header, artist-hit, recent, message, more, tools,
 }
 export enum LyricsState { hidden, loading, missing, synced, plain }
 export enum LoginFieldKind { none, text, secret, file }
@@ -54,6 +54,7 @@ export struct Row {
     index: int,
     track: TrackData,
     cards: [CardData],
+    tracks: [TrackData],
     color: color,
 }
 

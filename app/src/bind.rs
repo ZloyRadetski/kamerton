@@ -510,8 +510,24 @@ fn link(place: Place, to: i32) -> Action {
     Action::Link { place, to: usize::try_from(to).map_or(LinkTo::Album, |n| LinkTo::Artist(Some(n))) }
 }
 
+fn track_data(t: &TrackSpec) -> ui::TrackData {
+    ui::TrackData {
+        id: t.id.as_str().into(),
+        index: t.index,
+        title: t.title.as_str().into(),
+        artist: t.artist.as_str().into(),
+        artists: artists(&t.artists),
+        album: t.album,
+        album_name: t.album_name.as_str().into(),
+        added: t.added.as_str().into(),
+        length: t.length.as_str().into(),
+        cover: t.cover,
+        liked: t.liked,
+        blocked: t.blocked,
+    }
+}
+
 fn row(spec: &RowSpec) -> ui::Row {
-    let t = &spec.track;
     ui::Row {
         kind: spec.kind,
         title: spec.title.as_str().into(),
@@ -521,20 +537,7 @@ fn row(spec: &RowSpec) -> ui::Row {
         boxed: spec.boxed,
         flag: spec.flag,
         index: spec.index,
-        track: ui::TrackData {
-            id: t.id.as_str().into(),
-            index: t.index,
-            title: t.title.as_str().into(),
-            artist: t.artist.as_str().into(),
-            artists: artists(&t.artists),
-            album: t.album,
-            album_name: t.album_name.as_str().into(),
-            added: t.added.as_str().into(),
-            length: t.length.as_str().into(),
-            cover: t.cover,
-            liked: t.liked,
-            blocked: t.blocked,
-        },
+        track: track_data(&spec.track),
         cards: ModelRc::new(
             spec.cards
                 .iter()
@@ -547,6 +550,7 @@ fn row(spec: &RowSpec) -> ui::Row {
                 })
                 .collect::<VecModel<_>>(),
         ),
+        tracks: ModelRc::new(spec.tracks.iter().map(track_data).collect::<VecModel<_>>()),
         color: Default::default(),
     }
 }
@@ -596,6 +600,7 @@ fn callbacks(ui: &AppWindow) {
     on!(Page.on_queue_clear() => Action::QueueClear);
     on!(Page.on_recent(query) => Action::Recent(query.into()));
     on!(Page.on_clear_recent() => Action::ClearRecent);
+    on!(Page.on_open_shelf(index) => Action::OpenShelf(index));
     on!(Search.on_edited(query) => Action::Query(query.into()));
     on!(Search.on_accepted() => Action::QueryAccepted);
     on!(Search.on_set_filter(filter) => Action::SearchFilter(filter));
@@ -726,6 +731,7 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_action_remove_queue(g("action-remove-queue"));
     s.set_action_track_actions(g("action-track-actions"));
     s.set_action_clear(g("action-clear"));
+    s.set_action_show_all(g("action-show-all"));
     s.set_action_close(g("action-close"));
     s.set_action_like(g("action-like"));
     s.set_action_unlike(g("action-unlike"));

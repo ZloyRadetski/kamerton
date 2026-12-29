@@ -76,6 +76,7 @@ action-move-down = Move down
 action-remove-queue = Remove from queue
 action-track-actions = Track actions
 action-clear = Clear
+action-show-all = Show all
 action-close = Close
 action-like = Add to liked
 action-unlike = Remove from liked

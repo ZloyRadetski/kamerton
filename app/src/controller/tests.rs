@@ -476,7 +476,15 @@ fn logout_needs_second_press_then_moves_to_other_service() {
 }
 
 fn titles(model: &Model) -> Vec<&str> {
-    model.page.rows.iter().filter(|r| r.kind == RowKind::Track).map(|r| r.track.title.as_str()).collect()
+    let mut out = Vec::new();
+    for r in &model.page.rows {
+        match r.kind {
+            RowKind::Track => out.push(r.track.title.as_str()),
+            RowKind::TrackCarousel => out.extend(r.tracks.iter().map(|t| t.title.as_str())),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn queue(rig: &Rig) -> Vec<String> {
@@ -850,4 +858,61 @@ fn related_page_opens_and_queue_marks_autoplay_section() {
         q.page.rows.iter().any(|r| r.kind == RowKind::Section && r.title == "Дальше похожее"),
         "в очереди должен быть заголовок автопродолжения"
     );
+}
+
+#[test]
+fn home_hero_always_first_and_carousels_open_shelf() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    let _ = rig.until("главная", |m| hero(m).is_some());
+
+    // Первая полка — только треки (6 штук), вторая — только коллекции (6 штук).
+    // Широкая плашка (Hero) всё равно обязана стоять самой первой (rows[0]).
+    let tracks: Vec<_> = (1..=6).map(|n| a.track(&format!("t{n}"))).collect();
+    let cards: Vec<_> = (1..=6)
+        .map(|n| Collection {
+            id: MediaId::new("a", Kind::Playlist, format!("p{n}")),
+            title: format!("Плейлист {n}"),
+            subtitle: format!("Описание {n}"),
+            artwork: Artwork::default(),
+            track_count: Some(10),
+            url: None,
+        })
+        .collect();
+    rig.controller.home.load = Load::Ready(HomeState {
+        shelves: vec![
+            Shelf { title: "Быстрые подборки".into(), items: Vec::new(), tracks },
+            Shelf { title: "Новые релизы".into(), items: cards, tracks: Vec::new() },
+        ],
+        next: None,
+    });
+    let model = rig.controller.model();
+    assert_eq!(model.page.rows[0].kind, RowKind::Hero, "Hero всегда строго наверху");
+    assert_eq!(model.page.rows[0].title, "Плейлист 1");
+
+    // Треки на главной — каруселью колонок, коллекции — каруселью карточек, у обеих есть «Показать все».
+    let track_section = model.page.rows.iter().find(|r| r.kind == RowKind::Section && r.title == "Быстрые подборки").unwrap();
+    assert_eq!(track_section.index, 0);
+    assert!(!track_section.info.is_empty());
+    assert!(model.page.rows.iter().any(|r| r.kind == RowKind::TrackCarousel && r.tracks.len() == 6));
+
+    let card_section = model.page.rows.iter().find(|r| r.kind == RowKind::Section && r.title == "Новые релизы").unwrap();
+    assert_eq!(card_section.index, 1);
+    assert!(!card_section.info.is_empty());
+    assert!(model.page.rows.iter().any(|r| r.kind == RowKind::CardCarousel && r.cards.len() == 5));
+
+    // «Показать все» для полки треков открывает полный список, «Назад» возвращает на главную.
+    rig.ui(Action::OpenShelf(0));
+    let opened = rig.controller.model();
+    assert_eq!(opened.screen, Screen::Collection);
+    assert_eq!(opened.page.rows.iter().filter(|r| r.kind == RowKind::Track).count(), 6);
+    rig.ui(Action::Back);
+    assert_eq!(rig.controller.model().screen, Screen::Home);
+
+    // «Показать все» для полки коллекций открывает полную сетку карточек.
+    rig.ui(Action::OpenShelf(1));
+    let opened_cards = rig.controller.model();
+    assert_eq!(opened_cards.screen, Screen::Collection);
+    let shown: usize = opened_cards.page.rows.iter().filter(|r| r.kind == RowKind::Cards).map(|r| r.cards.len()).sum();
+    assert_eq!(shown, 6);
 }

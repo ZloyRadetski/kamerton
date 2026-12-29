@@ -159,6 +159,24 @@ impl Controller {
         }
     }
 
+    /// Подготовить данные треков и запомнить их в `self.visible` для запуска и меню.
+    fn track_specs(&mut self, tracks: &[Track]) -> Vec<TrackSpec> {
+        if tracks.is_empty() {
+            return Vec::new();
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let page_id = self.page_id();
+        let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(tracks.len());
+        self.visible.reserve(tracks.len());
+        for track in tracks {
+            let spec = self.track_with(track, self.visible.len(), now, page_id.as_ref(), &mut covers);
+            self.visible.push(track.clone());
+            out.push(spec);
+        }
+        out
+    }
+
     /// Строки треков. Заодно запоминаем их, чтобы играть по номеру.
     fn track_rows(&mut self, rows: &mut Vec<RowSpec>, tracks: &[Track]) {
         if tracks.is_empty() {
@@ -213,7 +231,7 @@ impl Controller {
         }
     }
 
-    fn shelf_title(&self, title: &str) -> String {
+    pub(super) fn shelf_title(&self, title: &str) -> String {
         title.strip_prefix('@').map_or_else(|| title.to_owned(), |key| self.catalog.get(key))
     }
 
@@ -241,40 +259,50 @@ impl Controller {
             .collect()
     }
 
-    fn home_page(&mut self, wide: bool, columns: usize) -> PageModel {
+    fn home_page(&mut self, wide: bool, _columns: usize) -> PageModel {
         let (shelves, has_more) = match &self.home.load {
             Load::Ready(state) => (filter_shelves(state.shelves.clone(), &self.prefs.blocklist), state.next.is_some()),
             Load::Failed(error) => return failed(error),
             _ => return loading(),
         };
         let mut rows = Vec::new();
-        let mut hero_done = self.home_chip.is_some();
-        for shelf in &shelves {
-            let mut items = &shelf.items[..];
-            if !hero_done && !items.is_empty() {
-                hero_done = true;
-                let hero = &items[0];
-                let count = hero.track_count.map(|n| text::tracks(&self.catalog, n as u64));
-                let subtitle = (!hero.subtitle.is_empty()).then(|| hero.subtitle.clone());
-                let info = if wide { subtitle.or(count) } else { count.or(subtitle) };
-                let card = self.card(hero);
-                rows.push(RowSpec {
-                    title: card.title,
-                    info: info.unwrap_or_default(),
-                    cover: card.cover,
-                    index: card.key,
-                    ..RowSpec::new(RowKind::Hero)
-                });
-                items = &items[1..];
+        // Широкая плашка всегда строго наверху — выше неё не должно быть ни одной полки.
+        let hero_pos = shelves.iter().enumerate().find_map(|(si, s)| (!s.items.is_empty()).then_some(si));
+        if let Some(si) = hero_pos {
+            let hero = &shelves[si].items[0];
+            let count = hero.track_count.map(|n| text::tracks(&self.catalog, n as u64));
+            let subtitle = (!hero.subtitle.is_empty()).then(|| hero.subtitle.clone());
+            let info = if wide { subtitle.or(count) } else { count.or(subtitle) };
+            let card = self.card(hero);
+            rows.push(RowSpec {
+                title: card.title,
+                info: info.unwrap_or_default(),
+                cover: card.cover,
+                index: card.key,
+                ..RowSpec::new(RowKind::Hero)
+            });
+        }
+        let card_limit = if wide { 4 } else { 2 };
+        for (si, shelf) in shelves.iter().enumerate() {
+            let items = if hero_pos == Some(si) { &shelf.items[1..] } else { &shelf.items[..] };
+            if shelf.tracks.is_empty() && items.is_empty() {
+                continue;
             }
-            if !shelf.tracks.is_empty() || !items.is_empty() {
-                rows.push(RowSpec::section(&self.shelf_title(&shelf.title)));
-                if !shelf.tracks.is_empty() {
-                    self.track_rows(&mut rows, &shelf.tracks);
-                }
-                if !items.is_empty() {
-                    self.card_rows(&mut rows, items, columns, true);
-                }
+            let show_all = shelf.tracks.len() > 4 || items.len() > card_limit;
+            let action = if show_all { self.catalog.get("action-show-all") } else { String::new() };
+            rows.push(RowSpec {
+                title: self.shelf_title(&shelf.title),
+                info: action,
+                index: if show_all { si as i32 } else { -1 },
+                ..RowSpec::new(RowKind::Section)
+            });
+            if !shelf.tracks.is_empty() {
+                let tracks = self.track_specs(&shelf.tracks);
+                rows.push(RowSpec { tracks, ..RowSpec::new(RowKind::TrackCarousel) });
+            }
+            if !items.is_empty() {
+                let cards = items.iter().map(|c| self.card(c)).collect();
+                rows.push(RowSpec { cards, ..RowSpec::new(RowKind::CardCarousel) });
             }
         }
         if has_more {
@@ -458,9 +486,51 @@ impl Controller {
         PageModel { can_radio: self.capabilities().radio, ..ready(rows) }
     }
 
+    fn shelf_page(&mut self, columns: usize) -> PageModel {
+        let Some(raw) = self.top().shelf.as_deref().cloned() else {
+            return PageModel::default();
+        };
+        let title = self.shelf_title(&raw.title);
+        let shelf = filter_shelves(vec![raw], &self.prefs.blocklist).into_iter().next().unwrap_or(Shelf {
+            title: String::new(),
+            items: Vec::new(),
+            tracks: Vec::new(),
+        });
+        let mut rows = Vec::new();
+        if !shelf.tracks.is_empty() {
+            let cover = shelf.tracks.first().map(|t| self.cover(&t.artwork)).unwrap_or(0);
+            rows.push(RowSpec {
+                title: title.clone(),
+                info: text::tracks(&self.catalog, shelf.tracks.len() as u64),
+                cover,
+                round: false,
+                index: -1,
+                flag: true,
+                boxed: false,
+                ..RowSpec::new(RowKind::Header)
+            });
+            self.track_rows(&mut rows, &shelf.tracks);
+            if !shelf.items.is_empty() {
+                rows.push(RowSpec::small_section(&self.catalog.get("search-albums-playlists"), ""));
+                self.card_rows(&mut rows, &shelf.items, columns, false);
+            }
+        } else {
+            rows.push(RowSpec::section(&title));
+            if !shelf.items.is_empty() {
+                self.card_rows(&mut rows, &shelf.items, columns, false);
+            } else {
+                rows.push(RowSpec::message("", &self.catalog.get("list-empty")));
+            }
+        }
+        ready(rows)
+    }
+
     fn collection_page(&mut self, columns: usize) -> PageModel {
         if self.top().related.is_some() {
             return self.related_page(columns);
+        }
+        if self.top().shelf.is_some() {
+            return self.shelf_page(columns);
         }
         let Some(state) = self.top_mut().collection.as_mut() else {
             return PageModel::default();

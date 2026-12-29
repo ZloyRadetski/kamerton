@@ -44,6 +44,7 @@ pub struct RowSpec {
     pub index: i32,
     pub track: TrackSpec,
     pub cards: Vec<CardSpec>,
+    pub tracks: Vec<TrackSpec>,
 }
 
 impl RowSpec {
@@ -52,7 +53,7 @@ impl RowSpec {
     }
 
     pub fn section(title: &str) -> Self {
-        Self { title: title.into(), ..Self::new(RowKind::Section) }
+        Self { title: title.into(), index: -1, ..Self::new(RowKind::Section) }
     }
 
     pub fn small_section(title: &str, action: &str) -> Self {

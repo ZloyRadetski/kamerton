@@ -76,6 +76,7 @@ action-move-down = Опустить ниже
 action-remove-queue = Убрать из очереди
 action-track-actions = Действия с треком
 action-clear = Очистить
+action-show-all = Показать все
 action-close = Закрыть
 action-like = В любимые
 action-unlike = Убрать из любимых
