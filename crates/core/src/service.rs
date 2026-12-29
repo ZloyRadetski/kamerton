@@ -16,6 +16,8 @@ pub struct Capabilities {
     pub download: bool,
     /// У треков бывают клипы: `Service::clip`.
     pub clips: bool,
+    /// Звук играем мы сами, поэтому можем плавно приглушать его и накладывать треки.
+    pub transitions: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,8 +167,17 @@ pub trait Service: Send + Sync {
     async fn set_liked(&self, _track: &MediaId, _liked: bool) -> Result<()> {
         Err(Error::Unsupported)
     }
-    async fn add_to_playlist(&self, _playlist: &MediaId, _track: &MediaId) -> Result<()> {
+    /// `false` — трек там уже был, второй раз не добавляем.
+    async fn add_to_playlist(&self, _playlist: &MediaId, _track: &MediaId) -> Result<bool> {
         Err(Error::Unsupported)
+    }
+    /// Убрать трек из своего плейлиста, все его повторы сразу.
+    async fn remove_from_playlist(&self, _playlist: &MediaId, _track: &MediaId) -> Result<()> {
+        Err(Error::Unsupported)
+    }
+    /// В каких своих плейлистах трек уже есть. Пусто и тогда, когда сервис этого не говорит.
+    async fn playlists_with(&self, _track: &MediaId) -> Result<Vec<MediaId>> {
+        Ok(Vec::new())
     }
     async fn lyrics(&self, _track: &Track) -> Result<Option<Lyrics>> {
         Ok(None)
@@ -212,6 +223,15 @@ pub enum EngineEvent {
 ///
 /// `load`, `play`, `pause`, `seek`, `set_next` не ждут сеть: команда принята, результат
 /// приходит событием. `activate` и `release` ждут по-настоящему.
+/// Как звук начинается, замолкает и переходит от трека к треку.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Transitions {
+    /// Пауза, продолжение и смена трека вручную — с коротким затуханием.
+    pub smooth: bool,
+    /// Сколько конец трека звучит вместе с началом следующего. 0 — встык.
+    pub crossfade_ms: u32,
+}
+
 #[async_trait]
 pub trait Engine: Send + Sync {
     /// Подготовиться к работе, например запустить процесс.
@@ -228,6 +248,10 @@ pub trait Engine: Send + Sync {
     async fn seek(&self, position_ms: u64) -> Result<()>;
     /// От 0.0 до 1.0.
     async fn set_volume(&self, volume: f32) -> Result<()>;
+    /// Можно звать и до `activate`. Движок без такой возможности ничего не делает.
+    async fn set_transitions(&self, _wanted: Transitions) -> Result<()> {
+        Ok(())
+    }
 
     fn events(&self) -> broadcast::Receiver<EngineEvent>;
 }

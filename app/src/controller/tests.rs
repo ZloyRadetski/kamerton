@@ -56,6 +56,11 @@ struct Fake {
     offline: AtomicBool,
     /// Что ответить на вопрос о клипе.
     clip: std::sync::Mutex<Result<Option<Clip>>>,
+    /// В библиотеке есть плейлисты «Мой» и «Другой».
+    has_library: AtomicBool,
+    /// Что добавляли в плейлисты и что из них убирали.
+    added: std::sync::Mutex<Vec<(String, String)>>,
+    removed: std::sync::Mutex<Vec<(String, String)>>,
     /// Какие размеры клипа спрашивали.
     clip_sizes: std::sync::Mutex<Vec<u32>>,
     calls: Calls,
@@ -86,7 +91,7 @@ impl Fake {
                 id,
                 name,
                 login_hint: "",
-                capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true, download: false, clips: false },
+                capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true, download: false, clips: false, transitions: false },
             },
             signed_in: AtomicBool::new(signed_in),
             hold_home: AtomicBool::new(false),
@@ -103,6 +108,9 @@ impl Fake {
             store: std::sync::OnceLock::new(),
             offline: AtomicBool::new(false),
             clip: std::sync::Mutex::new(Ok(None)),
+            has_library: AtomicBool::new(false),
+            added: Default::default(),
+            removed: Default::default(),
             clip_sizes: Default::default(),
             calls: Calls::default(),
         })
@@ -299,6 +307,7 @@ impl Service for Fake {
                     Shelf::collections("Альбомы", albums),
                     Shelf::collections("Синглы и мини-альбомы", singles),
                 ],
+                editable: false,
             });
         }
         let info = Collection {
@@ -309,8 +318,9 @@ impl Service for Fake {
             artwork: Artwork::default(),
             url: None,
         };
-        let tracks = vec![self.track("1"), self.track("2")];
-        Ok(CollectionPage { info, tracks, next: Some("2".into()), shelves: Vec::new() })
+        let mut tracks = vec![self.track("1"), self.track("2")];
+        tracks.retain(|t| !self.removed.lock().unwrap().iter().any(|(_, raw)| *raw == t.id.raw));
+        Ok(CollectionPage { info, tracks, next: Some("2".into()), shelves: Vec::new(), editable: true })
     }
 
     async fn open_more(&self, _id: &MediaId, next: &str) -> Result<Page<Track>> {
@@ -329,8 +339,37 @@ impl Service for Fake {
     async fn library(&self, section: LibrarySection, _next: Option<&str>) -> Result<LibraryPage> {
         match section {
             LibrarySection::Tracks => Ok(LibraryPage::Tracks(Page { items: vec![self.track("1")], next: None })),
+            LibrarySection::Playlists if self.has_library.load(Ordering::SeqCst) => {
+                let items = [("my", "Мой"), ("other", "Другой")].map(|(raw, title)| Collection {
+                    id: MediaId::new(self.info.id, Kind::Playlist, raw),
+                    title: title.into(),
+                    subtitle: String::new(),
+                    track_count: None,
+                    artwork: Artwork::default(),
+                    url: None,
+                });
+                Ok(LibraryPage::Collections(Page { items: items.into(), next: None }))
+            }
             _ => Ok(LibraryPage::Collections(Page { items: Vec::new(), next: None })),
         }
+    }
+
+    /// Песня «2» есть в обоих плейлистах, но сервис заранее говорит только про «Мой».
+    async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<bool> {
+        self.added.lock().unwrap().push((playlist.raw.clone(), track.raw.clone()));
+        Ok(track.raw != "2")
+    }
+
+    async fn remove_from_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+        if self.like_fails.load(Ordering::SeqCst) {
+            return Err(Error::Offline);
+        }
+        self.removed.lock().unwrap().push((playlist.raw.clone(), track.raw.clone()));
+        Ok(())
+    }
+
+    async fn playlists_with(&self, track: &MediaId) -> Result<Vec<MediaId>> {
+        Ok(if track.raw == "2" { vec![MediaId::new(self.info.id, Kind::Playlist, "my")] } else { Vec::new() })
     }
 
     async fn is_liked(&self, _track: &MediaId) -> Result<bool> {
@@ -513,6 +552,27 @@ fn like_is_shown_at_once_and_rolled_back_on_error() {
     a.like_fails.store(false, Ordering::SeqCst);
     rig.ui(Action::Like);
     assert!(rig.settle(PAUSE).player.liked);
+}
+
+#[test]
+fn mute_brings_back_the_previous_volume() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| m.service_name == "A");
+    rig.ui(Action::Volume(0.8));
+    rig.until("громко", |m| m.player.volume == 0.8);
+
+    rig.ui(Action::ToggleMute);
+    rig.until("тишина", |m| m.player.volume == 0.0);
+    rig.ui(Action::ToggleMute);
+    rig.until("прежняя громкость", |m| m.player.volume == 0.8);
+
+    // Ползунок увели в ноль: по дороге он был почти на нуле, возвращаться туда незачем.
+    rig.ui(Action::Volume(0.01));
+    rig.ui(Action::Volume(0.0));
+    rig.until("увели в ноль", |m| m.player.volume == 0.0);
+    rig.ui(Action::ToggleMute);
+    rig.until("слышно", |m| m.player.volume == 0.8);
 }
 
 #[test]
@@ -1543,11 +1603,88 @@ fn changed_playlist_is_forgotten() {
     let mut rig = open_playlist(&a);
     (0..2).for_each(|_| a.more_gate.open());
     rig.until("все треки", |m| titles(m).len() == 5);
-    let playlist = MediaId::new("a", Kind::Playlist, "p");
+    let playlist = rig.controller.top().collection.as_ref().unwrap().card.clone();
+    // Пока плейлист закрыт, перечитывать его незачем: возьмём заново, когда откроют.
+    rig.ui(Action::Back);
     let ticket = Ticket { service: "a".into(), seq: 0 };
-    rig.controller.handle(Msg::Added(ticket, playlist, "Список".into(), Ok(())));
+    rig.controller.handle(Msg::Added(ticket, playlist, Ok(true)));
     open_hero(&mut rig);
     rig.until("заново", |m| titles(m) == ["1", "2"]);
+    assert_eq!(count(&a.calls.open), 2);
+}
+
+#[test]
+fn picker_marks_playlists_that_have_the_track() {
+    let a = Fake::new("a", "A", true);
+    a.has_library.store(true, Ordering::SeqCst);
+    let mut rig = open_playlist(&a);
+    let pick = |rig: &mut Rig, index: i32| {
+        rig.ui(Action::Menu { index, x: 0.0, y: 0.0 });
+        rig.ui(Action::ChoosePlaylist);
+        rig.until("плейлисты", |m| m.menu.playlists.len() == 2);
+        rig.settle(PAUSE).menu.playlists
+    };
+    let key = |list: &[super::model::CardSpec], title: &str| list.iter().find(|c| c.title == title).unwrap().key;
+
+    let list = pick(&mut rig, 1);
+    assert_eq!(list.iter().filter(|c| c.added).map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Мой"]);
+    // Про этот плейлист всё известно заранее: сервис не трогаем.
+    rig.ui(Action::AddTo(key(&list, "Мой")));
+    let toast = rig.settle(PAUSE).toast;
+    assert!(toast.text.contains("Уже в «Мой»") && toast.error.is_none(), "{toast:?}");
+    assert!(a.added.lock().unwrap().is_empty());
+
+    // Здесь трек есть, но узнаём об этом только из ответа: это тоже не ошибка.
+    let list = pick(&mut rig, 1);
+    rig.ui(Action::AddTo(key(&list, "Другой")));
+    let toast = rig.until("ответ", |m| m.toast.text.contains("Другой")).toast;
+    assert!(toast.text.contains("Уже в") && toast.error.is_none(), "{toast:?}");
+    assert_eq!(*a.added.lock().unwrap(), [("other".to_owned(), "2".to_owned())]);
+
+    let list = pick(&mut rig, 0);
+    assert!(list.iter().all(|c| !c.added));
+    rig.ui(Action::AddTo(key(&list, "Мой")));
+    rig.until("добавлен", |m| m.toast.text.contains("Добавлено в «Мой»"));
+}
+
+#[test]
+fn track_is_removed_from_own_playlist() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    (0..2).for_each(|_| a.more_gate.open());
+    rig.until("все треки", |m| titles(m).len() == 5);
+
+    // Не вышло — список прежний.
+    a.like_fails.store(true, Ordering::SeqCst);
+    rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
+    assert!(rig.controller.model().menu.can_remove);
+    rig.ui(Action::MenuRemove);
+    let model = rig.until("ошибка", |m| m.toast.error.is_some());
+    assert_eq!(titles(&model).len(), 5);
+
+    a.like_fails.store(false, Ordering::SeqCst);
+    rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
+    rig.ui(Action::MenuRemove);
+    let model = rig.until("убран", |m| titles(m) == ["2", "3", "4", "5"]);
+    assert!(model.toast.text.contains("Убрано из"), "{:?}", model.toast);
+    let open = rig.controller.top().collection.as_ref().unwrap().card.id.raw.clone();
+    assert_eq!(*a.removed.lock().unwrap(), [(open, "1".to_owned())]);
+    // Прежняя страница забыта вместе с треком.
+    rig.ui(Action::Back);
+    open_hero(&mut rig);
+    rig.until("заново", |m| titles(m) == ["2"]);
+}
+
+/// Список ещё не догружен: его хвост сдвинулся, поэтому страницу перечитываем.
+#[test]
+fn removal_from_half_loaded_playlist_rereads_it() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = open_playlist(&a);
+    rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
+    rig.ui(Action::MenuRemove);
+    rig.until("убран", |m| titles(m) == ["2"]);
+    (0..4).for_each(|_| a.more_gate.open());
+    rig.until("все треки", |m| titles(m) == ["2", "3", "4", "5"]);
     assert_eq!(count(&a.calls.open), 2);
 }
 
@@ -1944,4 +2081,20 @@ fn service_without_clips_keeps_the_still_cover() {
     let model = rig.settle(PAUSE);
     assert_eq!(shown(&model), None);
     assert!(!model.settings.has_clips && a.clip_sizes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn fade_settings_are_offered_only_where_we_play_the_sound() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    let model = rig.until("вход", |m| m.service_name == "A");
+    assert!(!model.settings.has_fades && model.settings.no_fades);
+
+    assert!(model.settings.smooth, "плавная пауза включена сразу");
+    assert_eq!(model.settings.crossfade, 0);
+    rig.ui(Action::ToggleSmooth);
+    rig.ui(Action::SetCrossfade(99));
+    let model = rig.controller.model();
+    assert!(!model.settings.smooth);
+    assert_eq!(model.settings.crossfade, 12, "длиннее предела не бывает");
 }

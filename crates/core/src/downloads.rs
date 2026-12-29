@@ -492,6 +492,22 @@ impl Store {
         self.flush(false);
     }
 
+    /// Список сменил имя: его треки остаются на диске под новым.
+    pub fn rename_owner(&self, from: &Owner, to: &Owner) {
+        if !self.lock().entries.values().any(|e| e.owners.contains(from)) {
+            return;
+        }
+        self.edit(|inner| {
+            for entry in inner.entries.values_mut() {
+                if entry.owners.remove(from) {
+                    entry.owners.insert(to.clone());
+                    inner.dirty = true;
+                }
+            }
+        });
+        self.flush(false);
+    }
+
     /// Удалить всё: и музыку, и память о ней. Настройки остаются.
     pub fn clear(&self) {
         self.edit(|inner| {

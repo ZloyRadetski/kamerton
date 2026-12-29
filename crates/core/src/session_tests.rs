@@ -79,6 +79,10 @@ impl Engine for FakeEngine {
     async fn set_volume(&self, _: f32) -> Result<()> {
         Ok(())
     }
+    async fn set_transitions(&self, wanted: Transitions) -> Result<()> {
+        // Настройки по умолчанию остальным проверкам не интересны.
+        if wanted == Transitions::default() { Ok(()) } else { self.log(format!("transitions {} {}", wanted.smooth, wanted.crossfade_ms).as_str()) }
+    }
     fn events(&self) -> broadcast::Receiver<EngineEvent> {
         self.tx.subscribe()
     }
@@ -293,4 +297,18 @@ async fn rejects_foreign_tracks_and_forgets_account() {
     assert!(s.service.is_none() && s.current.is_none());
     assert_eq!(r.take(), ["a release"]);
     assert_eq!(r.run(Command::Play).await.notice.unwrap().error, Error::AuthRequired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transitions_reach_the_running_engine_and_every_next_one() {
+    let r = rig(None);
+    // Настройки приходят при запуске приложения, до входа в сервис.
+    let s = r.run(Command::SetTransitions(Transitions { smooth: true, crossfade_ms: 5000 })).await;
+    assert!(s.notice.is_none());
+    r.run(Command::Switch("a".into())).await;
+    assert_eq!(r.take(), ["a activate", "a transitions true 5000"]);
+    r.run(Command::SetTransitions(Transitions { smooth: false, crossfade_ms: 3000 })).await;
+    assert_eq!(r.take(), ["a transitions false 3000"]);
+    r.run(Command::Switch("b".into())).await;
+    assert_eq!(r.take(), ["a release", "b activate", "b transitions false 3000"]);
 }

@@ -127,6 +127,20 @@ fn owners_decide_what_stays() {
 }
 
 #[test]
+fn renamed_list_keeps_its_files() {
+    let dir = Dir::new("rename");
+    let store = store(&dir);
+    let [old, new] = ["old", "new"].map(|n| Owner::List(n.into()));
+    store.assign(&old, vec![track("a")]);
+    finish(&store, 10);
+    store.rename_owner(&old, &new);
+    store.assign(&old, Vec::new());
+    assert!(store.file(&track("a").id).is_some(), "старое имя файл больше не держит");
+    store.assign(&new, Vec::new());
+    assert!(store.file(&track("a").id).is_none());
+}
+
+#[test]
 fn limit_stops_new_downloads_and_keeps_files() {
     let dir = Dir::new("limit");
     let store = store(&dir);

@@ -87,12 +87,14 @@ action-unlike = Убрать из любимых
 action-play-next = Играть следующим
 action-enqueue = В очередь
 action-to-playlist = В плейлист
+action-remove-from-playlist = Убрать из плейлиста
 action-to-album = К альбому
 action-to-artist = К исполнителю
 action-open-in = Открыть в { $service }
 menu-loading-playlists = Загружаем плейлисты…
 menu-find-playlist = Найти плейлист
 menu-no-playlists = Ничего не нашлось.
+menu-already-added = трек уже здесь
 
 # Queue
 queue-empty-title = Очередь пуста
@@ -134,6 +136,14 @@ settings-source = Источник музыки
 settings-connect = Подключить { $service }
 settings-source-note = Играет один сервис. Очередь у каждого своя.
 settings-player = Плеер
+settings-smooth-title = Плавная пауза
+settings-smooth-info = Звук мягко затихает и возвращается, а при смене трека не обрывается
+settings-crossfade-title = Плавный переход между треками
+settings-crossfade-info = Конец трека звучит вместе с началом следующего. Треки одного альбома идут подряд без наложения
+settings-crossfade-off = Выключен
+settings-crossfade-seconds = { $seconds } с
+settings-fades-title = Плавные переходы
+settings-fades-info = Доступны для YouTube Music. В Spotify звуком управляет его собственный плеер
 settings-tint-title = Цвет от обложки
 settings-tint-info = Кнопки и полоса перемотки меняются вместе с треком
 settings-words-title = Текст песни
@@ -186,6 +196,8 @@ toast-unliked = Убрано из «Любимого»
 toast-play-next = Сыграет следующим
 toast-enqueued = Добавлено в очередь
 toast-added-playlist = Добавлено в «{ $title }»
+toast-already-in-playlist = Уже в «{ $title }»
+toast-removed-playlist = Убрано из «{ $title }»
 
 # Errors
 error-auth-title = Нужно войти

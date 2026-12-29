@@ -512,6 +512,11 @@ impl App {
         set!(Settings, set_tint, settings.tint);
         set!(Settings, set_autoplay, settings.autoplay);
         set!(Settings, set_words, settings.words);
+        set!(Settings, set_has_fades, settings.has_fades);
+        set!(Settings, set_no_fades, settings.no_fades);
+        set!(Settings, set_smooth, settings.smooth);
+        set!(Settings, set_crossfade, settings.crossfade);
+        set!(Settings, set_crossfade_text, settings.crossfade_text);
         set!(Settings, set_has_clips, settings.has_clips);
         set!(Settings, set_clips, settings.clips);
         set!(Settings, set_motion, settings.motion);
@@ -616,6 +621,7 @@ impl App {
         set!(Menu, set_can_album, menu.can_album);
         set!(Menu, set_url, menu.url);
         set!(Menu, set_open_label, menu.open_label);
+        set!(Menu, set_can_remove, menu.can_remove);
         set!(Menu, set_picking, menu.picking);
         set!(Menu, set_saving, menu.saving);
         set!(Menu, set_loading, menu.loading);
@@ -704,6 +710,7 @@ fn playlist(c: &CardSpec) -> ui::PlaylistItem {
         cover: c.cover,
         round: c.round,
         pinned: c.pinned,
+        added: c.added,
         fresh: false,
         leaving: false,
     }
@@ -966,11 +973,14 @@ fn callbacks(ui: &AppWindow) {
     on!(Player.on_toggle_shuffle() => Action::Shuffle);
     on!(Player.on_cycle_repeat() => Action::Repeat);
     on!(Player.on_set_volume(volume) => Action::Volume(volume));
+    on!(Player.on_toggle_mute() => Action::ToggleMute);
     on!(Player.on_line_clicked(line) => Action::LyricLine(line));
     on!(Settings.on_select(id) => Action::Select(id.into()));
     on!(Settings.on_connect(id) => Action::Connect(id.into()));
     on!(Settings.on_logout(id) => Action::Logout(id.into()));
     on!(Settings.on_toggle_tint() => Action::ToggleTint);
+    on!(Settings.on_toggle_smooth() => Action::ToggleSmooth);
+    on!(Settings.on_set_crossfade(seconds) => Action::SetCrossfade(seconds));
     on!(Settings.on_toggle_autoplay() => Action::ToggleAutoplay);
     on!(Settings.on_toggle_words() => Action::ToggleWords);
     on!(Settings.on_toggle_clips() => Action::ToggleClips);
@@ -1023,6 +1033,7 @@ fn callbacks(ui: &AppWindow) {
     on!(Menu.on_choose_playlist() => Action::ChoosePlaylist);
     on!(Menu.on_filter_playlists(query) => Action::FilterPlaylists(query.into()));
     on!(Menu.on_add_to(key) => Action::AddTo(key));
+    on!(Menu.on_remove() => Action::MenuRemove);
     on!(Menu.on_open_artist() => Action::Link { place: Place::Menu, to: LinkTo::Artist(None) });
     on!(Menu.on_open_album() => Action::Link { place: Place::Menu, to: LinkTo::Album });
     on!(Menu.on_play_card() => Action::MenuPlayCard);
@@ -1117,6 +1128,8 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_action_play_next(g("action-play-next"));
     s.set_action_enqueue(g("action-enqueue"));
     s.set_action_to_playlist(g("action-to-playlist"));
+    s.set_action_remove_from_playlist(g("action-remove-from-playlist"));
+    s.set_menu_already_added(g("menu-already-added"));
     s.set_action_to_album(g("action-to-album"));
     s.set_action_to_artist(g("action-to-artist"));
     s.set_menu_loading_playlists(g("menu-loading-playlists"));
@@ -1139,6 +1152,8 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_player_repeat_all(g("player-repeat-all"));
     s.set_player_repeat_one(g("player-repeat-one"));
     s.set_player_volume(g("player-volume"));
+    s.set_player_mute(g("tray-mute"));
+    s.set_player_unmute(g("tray-unmute"));
 
     s.set_devices_this_phone(g("devices-this-phone"));
     s.set_devices_this_pc(g("devices-this-pc"));
@@ -1147,6 +1162,12 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_settings_source(g("settings-source"));
     s.set_settings_source_note(g("settings-source-note"));
     s.set_settings_player(g("settings-player"));
+    s.set_settings_smooth_title(g("settings-smooth-title"));
+    s.set_settings_smooth_info(g("settings-smooth-info"));
+    s.set_settings_crossfade_title(g("settings-crossfade-title"));
+    s.set_settings_crossfade_info(g("settings-crossfade-info"));
+    s.set_settings_fades_title(g("settings-fades-title"));
+    s.set_settings_fades_info(g("settings-fades-info"));
     s.set_settings_tint_title(g("settings-tint-title"));
     s.set_settings_tint_info(g("settings-tint-info"));
     s.set_settings_words_title(g("settings-words-title"));

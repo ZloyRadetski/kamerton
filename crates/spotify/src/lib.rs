@@ -25,7 +25,7 @@ const INFO: ServiceInfo = ServiceInfo {
     id: "spotify",
     name: "Spotify",
     login_hint: "Нужен Premium. Четыре шага",
-    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true, download: false, clips: false },
+    capabilities: Capabilities { library: true, likes: true, edit_playlists: true, lyrics: false, radio: true, related: true, download: false, clips: false, transitions: false },
 };
 
 /// Адреса и сроки. Менять нужно только в тестах.
@@ -165,8 +165,11 @@ impl Service for Spotify {
     async fn set_liked(&self, track: &MediaId, liked: bool) -> Result<()> {
         self.check(self.api.set_liked(track, liked).await)
     }
-    async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+    async fn add_to_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<bool> {
         self.check(self.api.add_to_playlist(playlist, track).await)
+    }
+    async fn remove_from_playlist(&self, playlist: &MediaId, track: &MediaId) -> Result<()> {
+        self.check(self.api.remove_from_playlist(playlist, track).await)
     }
     async fn radio(&self, seed: &MediaId) -> Result<Vec<Track>> {
         let soloist = if seed.kind == Kind::Track { self.engine.autoplay_for(&seed.raw) } else { Vec::new() };

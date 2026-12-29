@@ -25,7 +25,7 @@ use kamerton_core::{
     blocklist::{filter_autoplay, filter_shelves},
     gate::background,
     AuthState, Capabilities, Collection, CollectionPage, Command, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection,
-    LoginProgress, LoginStep, Lyrics, MediaId, Page, PlayerState, Repeat, Result, SearchResults, Service, SessionHandle, Shelf, Track,
+    LoginProgress, LoginStep, Lyrics, MediaId, Page, PlayerState, Repeat, Result, SearchResults, Service, SessionHandle, Shelf, Track, Transitions,
 };
 use model::PositionModel;
 use pages::{Body, Key, Pages, What, same_list};
@@ -49,6 +49,8 @@ const RECENT_LIMIT: usize = 8;
 const LATE_SHELF: &str = "@shelf-collaborators";
 const WIDE_FROM: f32 = 720.0;
 pub(crate) const SIDE_FROM: f32 = 1080.0;
+/// Тише этого громкость не запоминаем: ползунок, уводимый в ноль, проходит через неё.
+const QUIETEST: f32 = 0.05;
 /// Специальный идентификатор виртуального плейлиста «Любимые треки».
 pub(crate) const LIKED_RAW: &str = "__kamerton_liked__";
 
@@ -56,11 +58,18 @@ pub(crate) fn is_liked_playlist(id: &MediaId) -> bool {
     id.kind == Kind::Playlist && id.raw == LIKED_RAW
 }
 
+/// У YouTube «Понравившиеся» ещё и обычный плейлист.
+pub(crate) const LIKED_YOUTUBE: &str = "LM";
+
+pub(crate) fn is_liked_youtube(id: &MediaId) -> bool {
+    id.service == "ytmusic" && id.kind == Kind::Playlist && id.raw == LIKED_YOUTUBE
+}
+
 /// Открыть коллекцию или виртуальный плейлист «Любимые треки».
 async fn open_collection(service: Arc<dyn Service>, card: Collection) -> Result<CollectionPage> {
     if is_liked_playlist(&card.id) {
         match service.library(LibrarySection::Tracks, None).await? {
-            LibraryPage::Tracks(page) => Ok(CollectionPage { info: card, tracks: page.items, next: page.next, shelves: Vec::new() }),
+            LibraryPage::Tracks(page) => Ok(CollectionPage { info: card, tracks: page.items, next: page.next, shelves: Vec::new(), editable: false }),
             LibraryPage::Collections(_) => Err(Error::ServiceChanged("вместо треков пришло другое".into())),
         }
     } else {
@@ -153,11 +162,15 @@ pub enum Action {
     Shuffle,
     Repeat,
     Volume(f32),
+    /// Выключить звук или вернуть прежнюю громкость.
+    ToggleMute,
     LyricLine(i32),
     Select(String),
     Connect(String),
     Logout(String),
     ToggleTint,
+    ToggleSmooth,
+    SetCrossfade(i32),
     ToggleWords,
     ToggleClips,
     ToggleMotion,
@@ -185,6 +198,8 @@ pub enum Action {
     ChoosePlaylist,
     FilterPlaylists(String),
     AddTo(i32),
+    /// Убрать трек из плейлиста, в котором открыли меню.
+    MenuRemove,
     MenuPlayCard,
     MenuTogglePin,
     MenuMovePin(i32),
@@ -256,7 +271,11 @@ pub enum Msg {
     Film(Ticket, Result<Option<Moving>>),
     /// Картинка с этим номером не показалась.
     FilmFailed(u64),
-    Added(Ticket, MediaId, String, Result<()>),
+    /// `false` — трек в этом плейлисте уже был.
+    Added(Ticket, Collection, Result<bool>),
+    Removed(Ticket, Collection, MediaId, Result<()>),
+    /// В каких плейлистах уже есть трек.
+    PlaylistsWith(Ticket, MediaId, Result<Vec<MediaId>>),
     RadioLoaded(Ticket, Option<Track>, String, Result<Vec<Track>>),
     AutoplayLoaded(Ticket, Result<Vec<Track>>),
     LoginStarted(u64, Result<LoginStep>),
@@ -605,6 +624,10 @@ struct MenuState {
     saving: bool,
     playlist_query: String,
     playlists: Slot<Vec<Collection>>,
+    /// Свой плейлист, из которого открыли меню: трек можно оттуда убрать.
+    within: Option<Collection>,
+    /// Плейлисты, в которых трек уже есть.
+    inside: HashSet<MediaId>,
 }
 
 impl MenuState {
@@ -683,6 +706,8 @@ pub struct Controller {
     scroll_request: i32,
     turn: (u32, Turn),
     swap: (u32, bool),
+    /// Последняя слышимая громкость: к ней возвращает значок динамика.
+    loudness: f32,
     search_focus: i32,
     find_focus: i32,
 
@@ -749,8 +774,9 @@ impl Controller {
     ) -> Self {
         let player = session.state().borrow().clone();
         let auth = session.services().map(|s| (s.info().id, Auth::Pending)).collect();
-        let prefs = data.as_deref().map(Prefs::load).unwrap_or_default();
+        let mut prefs = data.as_deref().map(Prefs::load).unwrap_or_default();
         let catalog = Catalog::new(prefs.language.resolve());
+        prefs.rename_liked(&catalog.get("library-liked-title"), &catalog.get("library-liked-subtitle"));
         let pages = data.as_deref().map(|d| Pages::saved_in(d.join("cache/pages"))).unwrap_or_default();
         let listens = data.as_deref().map(listens::Listens::load).unwrap_or_default();
         Self {
@@ -777,6 +803,7 @@ impl Controller {
             scroll_request: 0,
             turn: (0, Turn::None),
             swap: (0, false),
+            loudness: 0.5,
             search_focus: 0,
             find_focus: 0,
             home: Slot::default(),
@@ -893,6 +920,7 @@ impl Controller {
                 }
             }
         });
+        self.send_transitions();
         let ids: Vec<&'static str> = self.auth.keys().copied().collect();
         for id in ids {
             self.restore(id);
@@ -930,6 +958,10 @@ impl Controller {
     fn service(&self) -> Option<Arc<dyn Service>> {
         let id = self.active.as_deref()?;
         matches!(self.auth.get(id), Some(Auth::In { .. })).then(|| self.session.service(id)).flatten()
+    }
+
+    fn send_transitions(&self) {
+        self.session.send(Command::SetTransitions(Transitions { smooth: self.prefs.smooth, crossfade_ms: self.prefs.crossfade * 1000 }));
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1089,18 +1121,46 @@ impl Controller {
                     self.lyrics.accept(t.seq, result);
                 }
             }
-            Msg::Added(t, playlist, title, result) => {
-                if result.is_ok() {
-                    self.pages.forget_collection(&playlist);
+            Msg::Added(t, playlist, result) => {
+                if matches!(result, Ok(true)) {
+                    self.pages.forget_collection(&playlist.id);
                 }
                 if self.current_ticket(&t) {
                     match result {
-                        Ok(()) => {
-                            let text = self.catalog.fmt("toast-added-playlist", &[("title", &title)]);
+                        Ok(added) => {
+                            if added {
+                                self.reread_playlist(&playlist);
+                            }
+                            let key = if added { "toast-added-playlist" } else { "toast-already-in-playlist" };
+                            let text = self.catalog.fmt(key, &[("title", &playlist.title)]);
                             self.toast(&text);
                         }
                         Err(error) => self.toast_error(error),
                     }
+                }
+            }
+            Msg::Removed(t, playlist, track, result) => {
+                if result.is_ok() {
+                    self.pages.forget_collection(&playlist.id);
+                }
+                if self.current_ticket(&t) {
+                    match result {
+                        Ok(()) => {
+                            self.drop_from_playlist(&playlist, &track);
+                            let text = self.catalog.fmt("toast-removed-playlist", &[("title", &playlist.title)]);
+                            self.toast(&text);
+                        }
+                        Err(error) => self.toast_error(error),
+                    }
+                }
+            }
+            Msg::PlaylistsWith(t, track, result) => {
+                // Без отметок окно и так работает, об ошибке не сообщаем.
+                if self.current_ticket(&t)
+                    && let Some(menu) = &mut self.menu
+                    && menu.track().is_some_and(|shown| shown.id == track)
+                {
+                    menu.inside.extend(result.unwrap_or_default());
                 }
             }
             Msg::RadioLoaded(t, seed, name, result) => {
@@ -1178,6 +1238,9 @@ impl Controller {
     /// Возвращает `false`, если обновилась только позиция трека и полная пересборка модели не нужна.
     fn on_state(&mut self, state: PlayerState) -> bool {
         self.count_listening(&state);
+        if state.volume >= QUIETEST {
+            self.loudness = state.volume;
+        }
         let same_shape = state.service == self.player.service
             && state.switching == self.player.switching
             && state.playing == self.player.playing
@@ -1758,6 +1821,43 @@ impl Controller {
         if !refreshed && self.top().collection.as_ref().is_some_and(|c| c.page.seq == t.seq) {
             self.show_focus();
         }
+    }
+
+    /// Открытый свой плейлист, если трек лежит в нём.
+    fn playlist_of(&self, track: &MediaId) -> Option<Collection> {
+        let c = self.top().collection.as_ref()?;
+        let Load::Ready(page) = &c.page.load else { return None };
+        let ours = page.editable && c.card.id.kind == Kind::Playlist && !is_liked_playlist(&c.card.id);
+        (ours && page.tracks.iter().any(|t| t.id == *track)).then(|| c.card.clone())
+    }
+
+    /// В плейлисте прибавилось: обновить его на экране и на диске.
+    fn reread_playlist(&mut self, playlist: &Collection) {
+        for at in 0..self.stack.len() {
+            if self.stack[at].collection.as_ref().is_some_and(|c| c.card.id == playlist.id) {
+                self.refresh_collection(at);
+            }
+        }
+        self.sync_kept(playlist);
+    }
+
+    /// Трек убрали из плейлиста: убрать его со всех открытых страниц.
+    fn drop_from_playlist(&mut self, playlist: &Collection, track: &MediaId) {
+        for at in 0..self.stack.len() {
+            let Some(c) = self.stack[at].collection.as_mut().filter(|c| c.card.id == playlist.id) else { continue };
+            let Load::Ready(page) = &mut c.page.load else { continue };
+            let before = page.tracks.len();
+            page.tracks.retain(|t| t.id != *track);
+            let gone = u32::try_from(before - page.tracks.len()).unwrap_or(u32::MAX);
+            page.info.track_count = page.info.track_count.map(|n| n.saturating_sub(gone));
+            c.cache = None;
+            // Хвост списка сдвинулся, и продолжение к нему уже не подходит.
+            if page.next.is_some() || c.refresh.is_some() {
+                c.more = None;
+                self.refresh_collection(at);
+            }
+        }
+        self.sync_kept(playlist);
     }
 
     /// Перечитать страницу из стека, не убирая её с экрана.
@@ -2820,9 +2920,12 @@ impl Controller {
                 }
             }
             Action::Menu { index, x, y } => {
-                if let Some(track) = usize::try_from(index).ok().and_then(|i| self.visible.get(i)) {
+                if let Some(track) = usize::try_from(index).ok().and_then(|i| self.visible.get(i)).cloned() {
+                    let within = self.playlist_of(&track.id);
                     self.menu = Some(MenuState {
-                        target: MenuTarget::Track(track.clone()),
+                        inside: within.iter().map(|c| c.id.clone()).collect(),
+                        within,
+                        target: MenuTarget::Track(track),
                         x,
                         y,
                         picking: false,
@@ -2842,6 +2945,8 @@ impl Controller {
                         saving: false,
                         playlist_query: String::new(),
                         playlists: Slot::default(),
+                        within: None,
+                        inside: HashSet::new(),
                     });
                 }
             }
@@ -2991,6 +3096,8 @@ impl Controller {
                         saving: true,
                         playlist_query: String::new(),
                         playlists: Slot::default(),
+                        within: None,
+                        inside: HashSet::new(),
                     });
                     self.act(Action::ChoosePlaylist);
                 }
@@ -3002,6 +3109,10 @@ impl Controller {
                 Repeat::One => Repeat::Off,
             })),
             Action::Volume(volume) => self.session.send(Command::SetVolume(volume.clamp(0.0, 1.0))),
+            Action::ToggleMute => {
+                let volume = if self.player.volume > 0.0 { 0.0 } else { self.loudness };
+                self.session.send(Command::SetVolume(volume));
+            }
             Action::LyricLine(i) => {
                 if let Load::Ready(Some(lyrics)) = &self.lyrics.load
                     && let Some(at) = usize::try_from(i).ok().and_then(|i| lyrics.lines.get(i)).and_then(|l| l.at_ms)
@@ -3018,6 +3129,20 @@ impl Controller {
             }
             Action::Connect(id) => self.connect(&id),
             Action::Logout(id) => self.logout(id),
+            Action::ToggleSmooth => {
+                self.prefs.smooth = !self.prefs.smooth;
+                self.save();
+                self.send_transitions();
+            }
+            Action::SetCrossfade(seconds) => {
+                let seconds = seconds.clamp(0, prefs::CROSSFADE_MAX as i32) as u32;
+                // Ползунок шлёт каждое движение, а целых секунд немного.
+                if seconds != self.prefs.crossfade {
+                    self.prefs.crossfade = seconds;
+                    self.save();
+                    self.send_transitions();
+                }
+            }
             Action::ToggleTint => {
                 self.prefs.tint = !self.prefs.tint;
                 self.save();
@@ -3086,6 +3211,7 @@ impl Controller {
                 if self.prefs.language != lang {
                     self.prefs.language = lang;
                     self.catalog = Catalog::new(lang.resolve());
+                    self.prefs.rename_liked(&self.catalog.get("library-liked-title"), &self.catalog.get("library-liked-subtitle"));
                     self.save();
                 }
             }
@@ -3240,6 +3366,12 @@ impl Controller {
                         menu.playlist_query.clear();
                         menu.playlists = Slot { seq, load: Load::Loading };
                     }
+                    if let Some(track) = self.menu.as_ref().and_then(MenuState::track).map(|t| t.id.clone()) {
+                        self.request(|s, t| async move {
+                            let result = s.playlists_with(&track).await;
+                            Msg::PlaylistsWith(t, track, result)
+                        });
+                    }
                 }
             }
             Action::FilterPlaylists(query) => {
@@ -3249,13 +3381,15 @@ impl Controller {
             }
             Action::AddTo(key) => {
                 if let Some(card) = self.cards.get(key).cloned()
-                    && let Some(MenuState { target: MenuTarget::Track(track), .. }) = self.menu.take()
+                    && let Some(MenuState { target: MenuTarget::Track(track), inside, .. }) = self.menu.take()
                 {
-                    let playlist = card.id;
-                    let title = card.title;
+                    if inside.contains(&card.id) {
+                        let text = self.catalog.fmt("toast-already-in-playlist", &[("title", &card.title)]);
+                        return self.toast(&text);
+                    }
                     if let Some(service) = self.active.clone() {
                         let list = self.prefs.recent_playlists.entry(service).or_default();
-                        let id_str = playlist.to_string();
+                        let id_str = card.id.to_string();
                         list.retain(|x| x != &id_str);
                         list.insert(0, id_str);
                         list.truncate(10);
@@ -3263,8 +3397,16 @@ impl Controller {
                     }
                     let track = track.id;
                     self.request(|s, t| async move {
-                        let result = s.add_to_playlist(&playlist, &track).await;
-                        Msg::Added(t, playlist, title, result)
+                        let result = s.add_to_playlist(&card.id, &track).await;
+                        Msg::Added(t, card, result)
+                    });
+                }
+            }
+            Action::MenuRemove => {
+                if let Some(MenuState { target: MenuTarget::Track(track), within: Some(playlist), .. }) = self.menu.take() {
+                    self.request(|s, t| async move {
+                        let result = s.remove_from_playlist(&playlist.id, &track.id).await;
+                        Msg::Removed(t, playlist, track.id, result)
                     });
                 }
             }

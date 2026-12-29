@@ -184,6 +184,7 @@ impl Controller {
             cover: if is_liked_playlist(&c.id) { -1 } else { self.cover(&c.artwork) },
             round: c.id.kind == Kind::Artist,
             pinned: self.is_pinned(&c.id),
+            added: false,
         }
     }
 
@@ -974,6 +975,14 @@ impl Controller {
             tint: self.prefs.tint,
             autoplay: self.prefs.autoplay,
             words: self.prefs.words,
+            has_fades: self.capabilities().transitions,
+            no_fades: self.service().is_some() && !self.capabilities().transitions,
+            smooth: self.prefs.smooth,
+            crossfade: self.prefs.crossfade as i32,
+            crossfade_text: match self.prefs.crossfade {
+                0 => self.catalog.get("settings-crossfade-off"),
+                seconds => self.catalog.fmt("settings-crossfade-seconds", &[("seconds", &seconds.to_string())]),
+            },
             has_clips: self.has_clips(),
             clips: self.prefs.clips,
             motion: self.prefs.motion,
@@ -1053,6 +1062,7 @@ impl Controller {
             }
             MenuTarget::Track(track) => {
                 let track = track.clone();
+                let (can_remove, inside) = (menu.within.is_some(), menu.inside.clone());
                 let query = fold(&menu.playlist_query);
                 let loading = matches!(menu.playlists.load, Load::Loading);
                 let mut playlists = match &menu.playlists.load {
@@ -1104,7 +1114,8 @@ impl Controller {
                     picking,
                     saving,
                     loading,
-                    playlists: playlists.iter().map(|c| self.card(c)).collect(),
+                    can_remove,
+                    playlists: playlists.iter().map(|c| CardSpec { added: inside.contains(&c.id), ..self.card(c) }).collect(),
                     can_download,
                     load,
                     kept: false,
