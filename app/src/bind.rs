@@ -49,12 +49,20 @@ pub fn sink() -> Sink {
     })
 }
 
+/// Применить минимальный размер к текущему окну (вызывается из event loop).
+pub fn enforce_min_window_size() {
+    if let Some(app) = current() {
+        crate::apply_desktop_min_size(app.ui.window());
+    }
+}
+
 /// Показать и поднять окно (из трея, MPRIS или второго запуска).
 pub fn show_window() {
     let _ = slint::invoke_from_event_loop(|| {
         if let Some(app) = current() {
             *app.window_visible.borrow_mut() = true;
             let _ = app.ui.show();
+            let _ = slint::invoke_from_event_loop(enforce_min_window_size);
             app.refresh();
         }
     });
@@ -83,6 +91,7 @@ pub fn toggle_window() {
             } else {
                 *app.window_visible.borrow_mut() = true;
                 let _ = app.ui.show();
+                let _ = slint::invoke_from_event_loop(enforce_min_window_size);
                 app.refresh();
             }
         }
@@ -557,7 +566,15 @@ fn callbacks(ui: &AppWindow) {
     on!(Nav.on_back() => Action::Back);
     on!(Nav.on_open_player(open) => Action::OpenPlayer(open));
     on!(Nav.on_toggle_lyrics_size() => Action::ToggleLyricsSize);
-    on!(Nav.on_resized(width, height) => Action::Resized { width, height });
+    ui.global::<ui::Nav>().on_resized(|width, height| {
+        #[cfg(not(target_os = "android"))]
+        if (width < crate::DESKTOP_MIN_WIDTH as f32 || height < crate::DESKTOP_MIN_HEIGHT as f32)
+            && let Some(app) = current()
+        {
+            crate::apply_desktop_min_size(app.ui.window());
+        }
+        post(Action::Resized { width, height });
+    });
     on!(Page.on_fix(fix) => Action::Fix(fix));
     // Прокрутка не меняет модель: обновляем позицию напрямую без пересборки списка.
     ui.global::<ui::Page>().on_scrolled(|y| {

@@ -34,6 +34,43 @@ use tokio::task::AbortHandle;
 
 /// Сколько ждать движок при выходе.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+/// Минимальный размер окна на десктопе (логические пиксели).
+pub(crate) const DESKTOP_MIN_WIDTH: u32 = 760;
+pub(crate) const DESKTOP_MIN_HEIGHT: u32 = 560;
+
+/// Принудительно задать минимальный размер окна winit на десктопе.
+///
+/// В Slint 1.19 на Wayland скрытие в трей (`hide` -> `suspend`) пересоздаёт
+/// `WindowAttributes` с пустым `min_inner_size`, при этом кеш ограничений
+/// (`constraints`) не сбрасывается — после повторного показа ограничение
+/// пропадает. Задаём `min_inner_size` напрямую на живом `winit::Window`.
+#[cfg(not(target_os = "android"))]
+pub(crate) fn apply_desktop_min_size(window: &slint::Window) {
+    use slint::winit_030::{WinitWindowAccessor, winit::{dpi::LogicalSize, window::WindowId}};
+    use std::cell::Cell;
+    thread_local! {
+        static APPLIED_TO: Cell<Option<WindowId>> = const { Cell::new(None) };
+    }
+    let min = LogicalSize::new(DESKTOP_MIN_WIDTH, DESKTOP_MIN_HEIGHT);
+    window.with_winit_window(|winit_window| {
+        let id = winit_window.id();
+        let first_for_window = APPLIED_TO.with(|slot| slot.replace(Some(id)) != Some(id));
+        winit_window.set_min_inner_size(Some(min));
+        if first_for_window {
+            let scale = winit_window.scale_factor();
+            let current = winit_window.inner_size().to_logical::<u32>(scale);
+            if current.width < DESKTOP_MIN_WIDTH || current.height < DESKTOP_MIN_HEIGHT {
+                let _ = winit_window.request_inner_size(LogicalSize::new(
+                    current.width.max(DESKTOP_MIN_WIDTH),
+                    current.height.max(DESKTOP_MIN_HEIGHT),
+                ));
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn apply_desktop_min_size(_window: &slint::Window) {}
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -58,6 +95,8 @@ pub fn run_with(options: Options, factory: impl FnOnce() -> Vec<Backend>) -> Res
     select_renderer(options.renderer.as_deref())?;
     let app = App::start(options.data_dir, factory, file_picker(), lyrics::finder())?;
     app.inner.ui.show()?;
+    // Применяем min_inner_size сразу после того, как event loop создаст окно winit.
+    let _ = slint::invoke_from_event_loop(bind::enforce_min_window_size);
     let result = slint::run_event_loop_until_quit();
     app.stop();
     result
@@ -110,7 +149,7 @@ impl App {
         covers::install(&ui, registry.clone(), runtime.handle().clone(), bind::cover_loaded);
         let mut controller = Controller::new(session.clone(), runtime.handle().clone(), bind::sink(), registry, data_dir, picker, finder);
         if let Some((w, h)) = controller.prefs.window_size {
-            let (min_w, min_h) = if cfg!(target_os = "android") { (320, 480) } else { (760, 560) };
+            let (min_w, min_h) = if cfg!(target_os = "android") { (320, 480) } else { (DESKTOP_MIN_WIDTH, DESKTOP_MIN_HEIGHT) };
             ui.window().set_size(slint::LogicalSize::new(w.max(min_w) as f32, h.max(min_h) as f32));
         }
         let initial_locale = controller.catalog.locale();

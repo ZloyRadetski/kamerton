@@ -368,16 +368,17 @@ export component MainView inherits Rectangle {
             }
         }
         if Nav.screen == Screen.home && Home.chips.length > 0 && (Page.status == PageStatus.ready || Page.status == PageStatus.loading): Rectangle {
-            height: Nav.wide ? 48px : 46px;
+            height: Nav.wide ? 56px : 54px;
             Flickable {
                 x: Nav.wide ? 0px : 16px;
                 y: 0px;
                 width: parent.width - (Nav.wide ? 0px : 32px);
-                height: 36px;
+                height: 44px;
                 content-width: chip-row.preferred-width;
-                content-height: 36px;
+                content-height: 44px;
                 interactive: true;
                 chip-row := HorizontalLayout {
+                    height: 44px;
                     alignment: start;
                     spacing: 6px;
                     for chip in Home.chips: Chip {

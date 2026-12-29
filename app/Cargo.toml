@@ -37,6 +37,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["unstable-winit-030"] }
 keyring = "4.2"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
 
