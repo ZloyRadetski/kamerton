@@ -19,6 +19,8 @@ pub struct TrackSpec {
     pub cover: i32,
     pub liked: bool,
     pub blocked: bool,
+    /// Подобран рекомендациями (автопродолжение или радио).
+    pub recommended: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -98,6 +100,7 @@ pub struct PlayerModel {
     pub starting: i32,
     pub playing: bool,
     pub buffering: bool,
+    pub recommended: bool,
     pub liked: bool,
     pub can_like: bool,
     pub shuffle: bool,

@@ -56,9 +56,22 @@ impl Queue {
 
     /// Новая очередь, `start` становится текущим. Повтор и перемешивание сохраняются.
     pub fn replace(&mut self, tracks: Vec<Track>, start: usize, source: Option<MediaId>) {
+        self.replace_with_auto(tracks, start, source, None);
+    }
+
+    /// То же, что `replace`, но треки начиная с индекса `auto_from` помечаются как рекомендации.
+    pub fn replace_with_auto(&mut self, tracks: Vec<Track>, start: usize, source: Option<MediaId>, auto_from: Option<usize>) {
         let shuffle = self.shuffled();
         self.original = None;
-        self.items = tracks.into_iter().map(|t| QueueItem { source: source.clone(), ..self.wrap(t) }).collect();
+        self.items = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| QueueItem {
+                source: source.clone(),
+                auto: auto_from.is_some_and(|from| i >= from),
+                ..self.wrap(t)
+            })
+            .collect();
         self.source = source;
         self.current = start.min(self.items.len().saturating_sub(1));
         if shuffle {
@@ -331,5 +344,16 @@ pub(crate) mod tests {
         assert!(q.advance(true).is_none() && q.back().is_none() && q.current().is_none());
         q.append(track("a", 1));
         assert_eq!(q.current().unwrap().track.id.raw, "1");
+    }
+
+    #[test]
+    fn replace_with_auto_marks_recommended_tracks_and_keeps_flag_on_advance() {
+        let mut q = Queue::default();
+        q.replace_with_auto(vec![track("a", 0), track("a", 1), track("a", 2)], 0, None, Some(1));
+        assert!(!q.current().unwrap().auto, "исходный seed-трек не помечается");
+        assert!(q.upcoming().iter().all(|i| i.auto), "радио-треки помечены как auto");
+
+        q.advance(false);
+        assert!(q.current().unwrap().auto, "при переходе к радио-треку флаг auto сохраняется");
     }
 }

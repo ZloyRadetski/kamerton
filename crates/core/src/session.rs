@@ -30,6 +30,11 @@ pub enum Command {
         /// Плейлист, альбом или исполнитель, из которого играем.
         source: Option<MediaId>,
     },
+    /// Запустить радио: треки с `auto_from` помечаются как подобранные рекомендациями.
+    PlayRadio {
+        tracks: Vec<Track>,
+        auto_from: usize,
+    },
     Play,
     Pause,
     Toggle,
@@ -435,6 +440,18 @@ impl Session {
                 }
                 self.failures = 0;
                 self.slot().queue.replace(tracks, start, source);
+                self.load_current(0, true).await
+            }
+            Command::PlayRadio { tracks, auto_from } => {
+                let id = self.saved.active.clone().unwrap_or_default();
+                if tracks.iter().any(|t| t.id.service != id) {
+                    return Err(Error::Other("треки другого сервиса".into()));
+                }
+                if tracks.is_empty() {
+                    return Ok(());
+                }
+                self.failures = 0;
+                self.slot().queue.replace_with_auto(tracks, 0, None, Some(auto_from));
                 self.load_current(0, true).await
             }
             Command::Play => self.play().await,

@@ -136,6 +136,7 @@ impl Controller {
             cover: covers.id(&track.artwork),
             liked: self.likes.get(&track.id).is_some_and(|l| l.shown),
             blocked: self.prefs.blocklist.is_track_blocked(track),
+            recommended: false,
         }
     }
 
@@ -654,6 +655,7 @@ impl Controller {
                         cover: covers.id(&track.artwork),
                         liked: likes.get(&track.id).is_some_and(|l| l.shown),
                         blocked: self.prefs.blocklist.is_track_blocked(track),
+                        recommended: false,
                     };
                     let focus = focus_id.as_ref() == Some(&track.id);
                     visible.push(track.clone());
@@ -704,9 +706,11 @@ impl Controller {
             rows.push(RowSpec::message(&self.catalog.get("queue-empty-title"), &self.catalog.get("queue-empty-hint")));
             return PageModel { can_radio, autoplay, ..ready(rows) };
         }
-        if let Some(track) = self.current_track() {
+        if let Some(item) = self.player.current.as_ref() {
             rows.push(RowSpec::small_section(&self.catalog.get("queue-now"), ""));
-            rows.push(RowSpec { track: self.track(track, 0), ..RowSpec::new(RowKind::NowPlaying) });
+            let mut spec = self.track(&item.track, 0);
+            spec.recommended = item.auto;
+            rows.push(RowSpec { track: spec, ..RowSpec::new(RowKind::NowPlaying) });
         }
         let mut auto_header = false;
         let has_manual = upcoming.iter().any(|i| !i.auto);
@@ -718,7 +722,9 @@ impl Controller {
                 auto_header = true;
                 rows.push(RowSpec::small_section(&self.catalog.get("queue-autoplay-section"), ""));
             }
-            rows.push(RowSpec { track: self.track(&item.track, i), flag: i == 0, ..RowSpec::new(RowKind::QueueItem) });
+            let mut spec = self.track(&item.track, i);
+            spec.recommended = item.auto;
+            rows.push(RowSpec { track: spec, flag: i == 0, ..RowSpec::new(RowKind::QueueItem) });
         }
         if upcoming.is_empty() {
             rows.push(RowSpec::message("", &self.catalog.get("queue-next-empty")));
@@ -756,6 +762,7 @@ impl Controller {
             starting: self.cards.find(self.starting.as_ref()),
             playing: p.playing,
             buffering: p.buffering,
+            recommended: p.current.as_ref().is_some_and(|i| i.auto),
             liked: track.and_then(|t| self.likes.get(&t.id)).is_some_and(|l| l.shown),
             can_like: caps.likes,
             shuffle: p.shuffle,

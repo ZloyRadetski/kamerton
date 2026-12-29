@@ -187,11 +187,13 @@ impl App {
         if single_instance {
             tasks.push(single::listen(runtime.handle()));
             tasks.push(mpris::spawn(runtime.handle(), session.clone()));
-            let (tray_task, locale_slot) = tray::spawn(runtime.handle(), session, initial_locale, |ok| {
+            let initial_tray = inner.controller.borrow().tray_snapshot(true);
+            let (tray_task, tray_tx) = tray::spawn(runtime.handle(), session, initial_tray, |ok| {
                 bind::set_tray_available(ok);
             });
-            bind::attach_tray_locale(locale_slot);
+            bind::attach_tray(tray_tx);
             tasks.push(tray_task);
+            let _ = initial_locale;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (session, initial_locale);

@@ -19,12 +19,15 @@ const NEXT_COVER: u32 = 512;
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
     #[cfg(target_os = "linux")]
-    static TRAY_LOCALE: RefCell<Option<Arc<std::sync::RwLock<Locale>>>> = const { RefCell::new(None) };
+    static TRAY_TX: RefCell<Option<tokio::sync::watch::Sender<crate::tray::TraySnapshot>>> = const { RefCell::new(None) };
 }
 
 #[cfg(target_os = "linux")]
-pub fn attach_tray_locale(slot: Arc<std::sync::RwLock<Locale>>) {
-    TRAY_LOCALE.with(|s| *s.borrow_mut() = Some(slot));
+pub fn attach_tray(tx: tokio::sync::watch::Sender<crate::tray::TraySnapshot>) {
+    TRAY_TX.with(|s| *s.borrow_mut() = Some(tx));
+    if let Some(app) = current() {
+        app.sync_tray();
+    }
 }
 
 struct View {
@@ -75,6 +78,7 @@ pub fn hide_window() {
             *app.window_visible.borrow_mut() = false;
             let _ = app.ui.hide();
             covers::drop_images();
+            app.sync_tray();
         }
     });
 }
@@ -88,6 +92,7 @@ pub fn toggle_window() {
                 *app.window_visible.borrow_mut() = false;
                 let _ = app.ui.hide();
                 covers::drop_images();
+                app.sync_tray();
             } else {
                 *app.window_visible.borrow_mut() = true;
                 let _ = app.ui.show();
@@ -170,6 +175,26 @@ pub fn uninstall() {
 }
 
 impl App {
+    #[cfg(target_os = "linux")]
+    fn sync_tray(&self) {
+        let Some(tx) = TRAY_TX.with(|s| s.borrow().clone()) else {
+            return;
+        };
+        let visible = *self.window_visible.borrow();
+        let next = self.controller.borrow().tray_snapshot(visible);
+        tx.send_if_modified(|cur| {
+            if *cur == next {
+                false
+            } else {
+                *cur = next;
+                true
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn sync_tray(&self) {}
+
     pub fn refresh(&self) {
         let (model, position, moving) = {
             let mut controller = self.controller.borrow_mut();
@@ -179,6 +204,7 @@ impl App {
         self.apply(&mut view, model);
         self.apply_position(&position);
         self.schedule(&mut view, moving);
+        self.sync_tray();
     }
 
     fn schedule(&self, view: &mut View, moving: bool) {
@@ -307,6 +333,7 @@ impl App {
         set!(Player, set_starting, player.starting);
         set!(Player, set_playing, player.playing);
         set!(Player, set_buffering, player.buffering);
+        set!(Player, set_recommended, player.recommended);
         set!(Player, set_liked, player.liked);
         set!(Player, set_can_like, player.can_like);
         set!(Player, set_shuffle, player.shuffle);
@@ -354,10 +381,6 @@ impl App {
         if fresh || old.locale != model.locale {
             if let Some(locale) = model.locale {
                 apply_strings(ui, locale);
-                #[cfg(target_os = "linux")]
-                if let Some(slot) = TRAY_LOCALE.with(|s| s.borrow().clone()) {
-                    *slot.write().unwrap_or_else(|e| e.into_inner()) = locale;
-                }
             }
         }
 
@@ -525,6 +548,7 @@ fn track_data(t: &TrackSpec) -> ui::TrackData {
         cover: t.cover,
         liked: t.liked,
         blocked: t.blocked,
+        recommended: t.recommended,
     }
 }
 
@@ -838,6 +862,7 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_action_undo(g("action-undo"));
     s.set_queue_autoplay(g("queue-autoplay"));
     s.set_queue_autoplay_info(g("queue-autoplay-info"));
+    s.set_track_recommended(g("track-recommended"));
     s.set_settings_blocklist(g("settings-blocklist"));
     s.set_settings_blocklist_featured_title(g("settings-blocklist-featured-title"));
     s.set_settings_blocklist_featured_info(g("settings-blocklist-featured-info"));

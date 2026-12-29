@@ -91,7 +91,25 @@ component TrackLine inherits Rectangle {
             HorizontalLayout {
                 height: 22px;
                 alignment: start;
+                spacing: 6px;
+                if root.track.recommended: VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 20px;
+                        height: 20px;
+                        border-radius: 6px;
+                        background: Theme.accent.with-alpha(0.18);
+                        Icon {
+                            x: 3px;
+                            y: 3px;
+                            size: 14px;
+                            commands: Icons.spark;
+                            color: Theme.accent;
+                        }
+                    }
+                }
                 title := LinkText {
+                    horizontal-stretch: 1;
                     height: 22px;
                     text: root.track.title;
                     // На телефоне строка узкая: вся она играет, переходы — в меню.
@@ -1085,14 +1103,49 @@ export component RowView inherits Rectangle {
                 x: 88px;
                 width: parent.width - self.x - 10px;
                 alignment: center;
-                Text {
+                spacing: 2px;
+                HorizontalLayout {
                     height: 22px;
-                    text: root.item.track.title;
-                    color: Theme.accent;
-                    font-size: 17px;
-                    font-weight: 700;
-                    overflow: elide;
-                    vertical-alignment: center;
+                    alignment: start;
+                    spacing: 8px;
+                    Text {
+                        height: 22px;
+                        text: root.item.track.title;
+                        color: Theme.accent;
+                        font-size: 17px;
+                        font-weight: 700;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.item.track.recommended: VerticalLayout {
+                        alignment: center;
+                        Rectangle {
+                            height: 20px;
+                            border-radius: 10px;
+                            background: Theme.accent.with-alpha(0.18);
+                            HorizontalLayout {
+                                padding-left: 7px;
+                                padding-right: 8px;
+                                spacing: 4px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon {
+                                        size: 12px;
+                                        commands: Icons.spark;
+                                        color: Theme.accent;
+                                    }
+                                }
+                                Text {
+                                    text: Strings.track-recommended;
+                                    color: Theme.accent;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    accessible-role: none;
+                                }
+                            }
+                        }
+                    }
                 }
                 Label {
                     height: 20px;

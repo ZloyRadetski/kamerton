@@ -636,6 +636,41 @@ impl Controller {
         self.has_tray = available;
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn tray_snapshot(&self, window_visible: bool) -> crate::tray::TraySnapshot {
+        let p = &self.player;
+        let caps = self.capabilities();
+        let current = p.current.as_ref();
+        let liked = current.and_then(|i| self.likes.get(&i.track.id)).is_some_and(|l| l.shown);
+        let upcoming = p
+            .upcoming
+            .iter()
+            .take(5)
+            .map(|i| crate::tray::TrayUpcoming {
+                uid: i.uid,
+                title: i.track.title.clone(),
+                artist: i.track.artist_line(),
+                recommended: i.auto,
+            })
+            .collect();
+        crate::tray::TraySnapshot {
+            locale: self.catalog.locale(),
+            window_visible,
+            playing: p.playing,
+            track_title: current.map(|i| i.track.title.clone()).unwrap_or_default(),
+            track_artist: current.map(|i| i.track.artist_line()).unwrap_or_default(),
+            recommended: current.is_some_and(|i| i.auto),
+            liked,
+            can_like: caps.likes,
+            shuffle: p.shuffle,
+            repeat: p.repeat,
+            autoplay: self.prefs.autoplay,
+            can_radio: caps.radio,
+            volume_pct: (p.volume.clamp(0.0, 1.0) * 100.0).round() as u8,
+            upcoming,
+        }
+    }
+
     pub fn has_tray(&self) -> bool {
         self.has_tray
     }
@@ -895,7 +930,7 @@ impl Controller {
                                 self.toast(&msg);
                             } else {
                                 let title = format!("{}: {}", self.catalog.get("action-radio"), name);
-                                self.play(title, tracks, 0, None, None);
+                                self.play_radio(title, tracks, before);
                                 let msg = self.catalog.get("toast-radio-started");
                                 self.toast(&msg);
                             }
@@ -1554,6 +1589,20 @@ impl Controller {
         if let Some((source, next)) = rest {
             self.feed(source, next);
         }
+    }
+
+    fn play_radio(&mut self, title: String, tracks: Vec<Track>, auto_from: usize) {
+        if tracks.is_empty() {
+            return;
+        }
+        self.play_request = 0;
+        self.starting = None;
+        self.recent_played.clear();
+        self.autoplay_req = None;
+        self.autoplay_seed = None;
+        self.context = Some((title, tracks.iter().map(|t| t.id.clone()).collect()));
+        self.session.send(Command::PlayRadio { tracks, auto_from });
+        self.feed = None;
     }
 
     /// Чего ещё нет на открытой странице.

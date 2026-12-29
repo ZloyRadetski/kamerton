@@ -789,11 +789,21 @@ fn radio_and_autoplay_extend_queue_filtering_blocked() {
     let mut rig = open_playlist(&a);
     rig.controller.prefs.blocklist.block_track(&a.track("r2"));
 
-    // Радио по треку «1» отфильтровывает заблокированный «r2».
+    // Радио по треку «1» отфильтровывает заблокированный «r2» и помечает подобранные треки.
     rig.ui(Action::Menu { index: 0, x: 0.0, y: 0.0 });
     rig.ui(Action::MenuRadio);
     rig.ui(Action::Go(Screen::Queue));
-    rig.until("радио", |m| m.player.title == "1" && queue_titles(m) == ["r1", "r3"]);
+    let radio_model = rig.until("радио", |m| m.player.title == "1" && queue_titles(m) == ["r1", "r3"]);
+    assert!(!radio_model.player.recommended, "исходный трек радио не помечен");
+    assert!(
+        radio_model.page.rows.iter().filter(|r| r.kind == RowKind::QueueItem).all(|r| r.track.recommended),
+        "подобранные треки радио должны иметь отметку recommended"
+    );
+    // Переходим к подобранному треку «r1» — плеер и строка «Сейчас играет» получают отметку.
+    rig.ui(Action::Next);
+    let playing_rec = rig.until("играет рекомендация", |m| m.player.title == "r1");
+    assert!(playing_rec.player.recommended);
+    assert!(playing_rec.page.rows.iter().any(|r| r.kind == RowKind::NowPlaying && r.track.recommended));
 
     // Автопродолжение (включено по умолчанию) догружает очередь при одиночном треке.
     rig.controller.play("Тест".into(), vec![a.track("solo")], 0, None, None);

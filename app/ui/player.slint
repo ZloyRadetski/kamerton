@@ -101,7 +101,7 @@ export component ControlBox inherits Rectangle {
         x: 16px;
         y: 16px;
         width: parent.width - 32px;
-        height: max(root.with-thumb ? 52px : 0px, root.title-size * 1.28 + 20px);
+        height: max(root.with-thumb ? 52px : 0px, root.title-size * 1.28 + 20px + (Player.recommended ? 24px : 0px));
         if root.with-thumb: Cover {
             x: 0;
             y: (parent.height - self.height) / 2;
@@ -115,6 +115,36 @@ export component ControlBox inherits Rectangle {
             width: parent.width - self.x - buttons.preferred-width - root.reserved - 12px;
             alignment: center;
             spacing: 2px;
+            if Player.recommended: HorizontalLayout {
+                alignment: start;
+                height: 22px;
+                Rectangle {
+                    height: 20px;
+                    border-radius: 10px;
+                    background: Theme.accent.with-alpha(0.18);
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 8px;
+                        spacing: 4px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                size: 12px;
+                                commands: Icons.spark;
+                                color: Theme.accent;
+                            }
+                        }
+                        Text {
+                            text: Strings.track-recommended;
+                            color: Theme.accent;
+                            font-size: 11px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            accessible-role: none;
+                        }
+                    }
+                }
+            }
             HorizontalLayout {
                 alignment: start;
                 LinkText {
@@ -467,7 +497,7 @@ export component SidePlayer inherits Rectangle {
         reserved: 56px;
         RoundButton {
             x: parent.width - 16px - 44px - (Player.can-like ? 56px : 0px);
-            y: 16px + (50px - 44px) / 2;
+            y: 16px + (50px + (Player.recommended ? 24px : 0px) - 44px) / 2;
             icon: Icons.expand;
             background: Theme.raised;
             label: Strings.player-expand;
@@ -519,15 +549,29 @@ export component MiniPlayer inherits Rectangle {
             x: 64px;
             width: parent.width - self.x;
             alignment: center;
-            Text {
+            HorizontalLayout {
                 height: 20px;
-                text: Player.title;
-                color: Theme.text;
-                font-size: 15px;
-                font-weight: 700;
-                overflow: elide;
-                vertical-alignment: center;
-                accessible-role: none;
+                alignment: start;
+                spacing: 5px;
+                if Player.recommended: VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        size: 13px;
+                        commands: Icons.spark;
+                        color: Theme.accent;
+                    }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    height: 20px;
+                    text: Player.title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
             }
             Label {
                 height: 20px;
