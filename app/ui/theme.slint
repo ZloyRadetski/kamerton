@@ -1,0 +1,22 @@
+export global Theme {
+    out property <color> bg: #111111;
+    out property <color> panel: #1f1f1f;
+    out property <color> raised: #333333;
+    out property <color> track: #4a4a4a;
+    out property <color> text: #ffffff;
+    out property <color> dim: #b4b4b4;
+    out property <color> soft: #d6d6d6;
+    out property <color> faded: #8c8c8c;
+    out property <color> light: #d9d9d9;
+    out property <color> line: #2e2e2e;
+    // Цвет от обложки; меняет только контроллер.
+    in property <color> accent: #ff5a1f;
+    out property <string> display-font: "Unbounded";
+}
+
+// Обложки загружаются по запросу: привязка спрашивает картинку только у видимых элементов.
+export global Covers {
+    in property <int> generation;
+    pure callback get(int, float, int) -> image;
+    pure callback tint(int, int) -> color;
+}

@@ -1,0 +1,376 @@
+// Первый запуск и шаги входа. Экран входа не знает, какой это сервис.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, PillButton, Label, Input } from "widgets.slint";
+import { LoginFieldKind } from "types.slint";
+import { Strings } from "strings.slint";
+import { Brand } from "main-view.slint";
+import { Nav, Settings, Login } from "state.slint";
+
+component Title inherits Text {
+    color: Theme.text;
+    font-size: Nav.wide ? 40px : 30px;
+    font-weight: 700;
+    letter-spacing: self.font-size * -0.025;
+    wrap: word-wrap;
+}
+
+component Body inherits Text {
+    color: Theme.soft;
+    font-size: 16px;
+    wrap: word-wrap;
+}
+
+component StartColumn inherits VerticalLayout {
+    Brand { }
+    if !Nav.wide: Rectangle {
+        height: min(root.width * 0.72, 260px);
+        border-radius: 20px;
+        clip: true;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: @image-url("art/start.jpg");
+            image-fit: ImageFit.cover;
+            accessible-role: none;
+        }
+    }
+    if !Nav.wide: Rectangle { height: 20px; }
+    if Nav.wide: Rectangle { vertical-stretch: 1; }
+    Title {
+        text: Strings.welcome-title;
+        font-size: Nav.wide ? 40px : 28px;
+    }
+    Rectangle { height: 12px; }
+    Body { text: Strings.welcome-body; }
+    Rectangle { height: 8px; }
+    for service in Settings.unconnected: VerticalLayout {
+        padding-top: 10px;
+        Press {
+            min-height: 84px;
+            border-radius: 20px;
+            background: Theme.panel;
+            label: service.name + ". " + service.hint;
+            clicked => { Settings.connect(service.id); }
+            HorizontalLayout {
+                padding: 14px;
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+                VerticalLayout {
+                    alignment: center;
+                    Text {
+                        text: service.name;
+                        color: Theme.text;
+                        font-size: 19px;
+                        font-weight: 700;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    Text {
+                        text: service.hint;
+                        color: Theme.dim;
+                        font-size: 14px;
+                        font-weight: 500;
+                        wrap: word-wrap;
+                        accessible-role: none;
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    Icon {
+                        commands: Icons.chevron-right;
+                        size: 22px;
+                    }
+                }
+            }
+        }
+    }
+    Rectangle { vertical-stretch: 1; }
+}
+
+component LinkButton inherits PillButton {
+    text: Login.link-label;
+    icon: Icons.external;
+    icon-size: 18px;
+    weight: 600;
+    background: Theme.raised;
+    clicked => { Platform.open-url(Login.link-url); }
+}
+
+component StepColumn inherits VerticalLayout {
+    private property <bool> has-field: Login.field-kind != LoginFieldKind.none;
+    // Cookie занимают тысячи символов: ряд точек не показал бы, что вставилось всё.
+    private property <bool> long-secret: Login.field-kind == LoginFieldKind.secret && Login.value.character-count > 64;
+    private property <bool> nothing-to-paste;
+    HorizontalLayout {
+        height: 60px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            RoundButton {
+                icon: Icons.back;
+                icon-size: 22px;
+                background: Theme.panel;
+                label: Strings.nav-back;
+                clicked => { Login.back(); }
+            }
+        }
+        HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 6px;
+            if Login.total > 1: HorizontalLayout {
+                spacing: 6px;
+                for i in Login.total: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Rectangle {
+                        height: 6px;
+                        border-radius: 3px;
+                        background: i < Login.number ? Theme.accent : Theme.track;
+                    }
+                }
+            }
+        }
+    }
+    scroll := ScrollView {
+        vertical-stretch: 1;
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        VerticalLayout {
+            width: scroll.visible-width;
+            alignment: start;
+            padding-top: 14px;
+            padding-bottom: 14px;
+            Text {
+                text: Login.total > 1 ? Strings.login-step(Login.service-name, Login.number, Login.total) : Login.service-name;
+                color: Theme.dim;
+                font-size: 15px;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Rectangle { height: 8px; }
+            Title {
+                text: Login.title;
+                font-size: 30px;
+            }
+            Rectangle { height: 12px; }
+            if Login.text != "": Body { text: Login.text; }
+            if Login.instructions.length > 0: VerticalLayout {
+                padding-top: 18px;
+                Rectangle {
+                    background: Theme.panel;
+                    border-radius: 20px;
+                    VerticalLayout {
+                        padding: 6px;
+                        padding-left: 16px;
+                        padding-right: 16px;
+                        for step[i] in Login.instructions: HorizontalLayout {
+                            padding-top: 12px;
+                            padding-bottom: 12px;
+                            spacing: 14px;
+                            Text {
+                                width: 24px;
+                                text: i + 1;
+                                color: Theme.accent;
+                                font-size: 16px;
+                                font-weight: 700;
+                            }
+                            Body {
+                                text: step;
+                                color: Theme.text;
+                            }
+                        }
+                    }
+                }
+            }
+            if Login.code != "": VerticalLayout {
+                padding-top: 18px;
+                Rectangle {
+                    height: 72px;
+                    background: Theme.panel;
+                    border-radius: 20px;
+                    Input {
+                        text: Login.code;
+                        read-only: true;
+                        color: Theme.text;
+                        font-size: 28px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-label: Strings.login-code;
+                    }
+                }
+            }
+            if root.has-field && Login.link-url != "": VerticalLayout {
+                padding-top: 18px;
+                LinkButton { }
+            }
+            if root.has-field && (Login.field-kind != LoginFieldKind.file || Login.type-path): VerticalLayout {
+                padding-top: 24px;
+                spacing: 6px;
+                Text {
+                    text: Login.field-label;
+                    color: Theme.text;
+                    font-size: 14px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 52px;
+                    border-radius: 16px;
+                    border-width: 2px;
+                    border-color: input.has-focus ? #ffffff : Theme.faded;
+                    clip: true;
+                    input := Input {
+                        x: 16px;
+                        width: parent.width - 32px - paste.width;
+                        text <=> Login.value;
+                        color: root.long-secret ? transparent : Theme.text;
+                        text-cursor-width: root.long-secret ? 0px : 2px;
+                        font-size: 16px;
+                        font-weight: 500;
+                        single-line: true;
+                        vertical-alignment: center;
+                        input-type: Login.field-kind == LoginFieldKind.secret ? InputType.password : InputType.text;
+                        accessible-label: Login.field-label;
+                        accessible-placeholder-text: Login.placeholder;
+                        accepted => { Login.submit(); }
+                    }
+                    if input.text == "" && input.preedit-text == "": Label {
+                        x: 18px;
+                        width: parent.width - 36px - paste.width;
+                        text: root.nothing-to-paste ? Strings.login-clipboard-empty : Login.placeholder;
+                        font-size: 16px;
+                        accessible-role: none;
+                    }
+                    if root.long-secret: Label {
+                        x: 18px;
+                        width: parent.width - 36px - paste.width;
+                        text: Strings.pasted-chars(Login.value.character-count);
+                        color: Theme.text;
+                        font-size: 16px;
+                    }
+                    paste := PillButton {
+                        x: parent.width - self.width - 6px;
+                        y: 6px;
+                        width: self.preferred-width;
+                        height: 40px;
+                        border-radius: 12px;
+                        pad-left: 14px;
+                        pad-right: 14px;
+                        text: Strings.login-paste;
+                        background: Theme.raised;
+                        clicked => {
+                            input.focus();
+                            input.select-all();
+                            input.paste();
+                            root.nothing-to-paste = Login.value == "";
+                        }
+                    }
+                }
+            }
+            if Login.note != "": VerticalLayout {
+                padding-top: 12px;
+                Text {
+                    text: Login.note;
+                    color: Theme.dim;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+            }
+            if Login.failed: VerticalLayout {
+                padding-top: 14px;
+                Text {
+                    text: Strings.error-title(Login.error-kind) + ". " + Strings.error-text(Login.error-kind, Login.error-detail);
+                    color: Theme.accent;
+                    font-size: 15px;
+                    font-weight: 600;
+                    wrap: word-wrap;
+                }
+            }
+            if Login.waits && Login.busy: VerticalLayout {
+                padding-top: 18px;
+                Rectangle {
+                    height: 52px;
+                    border-radius: 20px;
+                    background: Theme.panel;
+                    accessible-role: progress-indicator;
+                    accessible-label: Strings.login-waiting;
+                    Rectangle {
+                        x: 18px;
+                        y: (parent.height - self.height) / 2;
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        background: Theme.accent;
+                    }
+                    Text {
+                        x: 42px;
+                        text: Strings.login-waiting;
+                        color: Theme.text;
+                        font-size: 16px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        height: parent.height;
+                        width: self.preferred-width;
+                    }
+                }
+            }
+        }
+    }
+    VerticalLayout {
+        padding-bottom: 8px;
+        spacing: 14px;
+        if !root.has-field && Login.link-url != "": LinkButton { }
+        PillButton {
+            height: 56px;
+            font-size: 17px;
+            text: Login.busy && !Login.waits ? Strings.login-checking : Login.action;
+            ink: #000000;
+            background: #ffffff;
+            enabled: !Login.busy || Login.waits;
+            opacity: self.enabled ? 1 : 0.5;
+            clicked => { Login.submit(); }
+        }
+    }
+}
+
+export component WelcomeView inherits Rectangle {
+    in property <bool> login;
+    private property <length> art: max(0px, min(self.height - 32px, self.width - 32px - 48px - 440px));
+    private property <bool> split: Nav.wide && art >= 240px;
+    background: Theme.bg;
+    TouchArea { }
+    if root.split: Rectangle {
+        x: 16px;
+        y: (parent.height - self.height) / 2;
+        width: root.art;
+        height: root.art;
+        border-radius: 20px;
+        clip: true;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: @image-url("art/start.jpg");
+            image-fit: ImageFit.cover;
+            accessible-role: none;
+        }
+    }
+    column := Rectangle {
+        x: root.split ? 16px + root.art + 48px : Nav.wide ? (parent.width - self.width) / 2 : 16px;
+        y: 16px - (Nav.wide ? 0px : 16px);
+        width: min(440px, parent.width - (root.split ? root.art + 80px : 32px));
+        height: parent.height - self.y - (Nav.wide ? 16px : 8px);
+        if !root.login: ScrollView {
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+            horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+            StartColumn {
+                width: column.width;
+                min-height: column.height;
+            }
+        }
+        if root.login: StepColumn { }
+    }
+}

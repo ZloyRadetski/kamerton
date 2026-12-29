@@ -1,0 +1,932 @@
+//! Сборка модели интерфейса из состояния контроллера.
+
+use super::{Auth, Controller, LibraryState, Load, MenuTarget, SIDE_FROM, WIDE_FROM, is_liked_playlist, model::*};
+use crate::{
+    text,
+    ui::{ErrorFix, ErrorKind, LyricsState, PageStatus, RowKind, Screen},
+};
+use kamerton_core::{
+    arrange::{fold, matches_collection},
+    blocklist::filter_shelves,
+    Artwork, Collection, Error, HomeChip, Kind, Repeat, Shelf, Track,
+};
+
+/// Сколько карточек «Послушай ещё».
+const MORE_TO_HEAR: usize = 8;
+
+impl Controller {
+    pub fn model(&mut self) -> Model {
+        let (width, _) = self.size;
+        let wide = width >= WIDE_FROM;
+        let has_track = self.player.current.is_some();
+        let side_player = wide && width >= SIDE_FROM && has_track;
+        let main = width - if wide { 212.0 + 32.0 } else { 32.0 } - if side_player { 396.0 } else { 0.0 };
+        let columns = (((main + 12.0) / 172.0) as i32).clamp(2, 6);
+
+        let screen = self.screen();
+        let section = self
+            .stack
+            .iter()
+            .rev()
+            .map(|e| e.screen)
+            .find(|s| matches!(s, Screen::Home | Screen::Search | Screen::Library | Screen::Settings))
+            .unwrap_or(Screen::Home);
+        // На экранах очереди и устройств с телефона ни один раздел не выбран.
+        let section = if matches!(screen, Screen::Queue | Screen::Devices) { screen } else { section };
+
+        let caps = self.capabilities();
+        let service_name =
+            self.active.as_deref().and_then(|id| self.session.service(id)).map(|s| s.info().name.to_owned()).unwrap_or_default();
+        let page = self.page(screen, wide, columns as usize);
+        let sort_menu = self.sort_menu_model(&page);
+        let has_results = screen == Screen::Search
+            && !self.search.query.trim().is_empty()
+            && matches!(&self.search.found.load, Load::Ready(r) if !r.tracks.is_empty() || !r.collections.is_empty());
+
+        Model {
+            screen,
+            section,
+            wide,
+            side_player,
+            columns,
+            player_open: self.player_open && has_track,
+            lyrics_expanded: self.lyrics_expanded && !wide,
+            has_library: self.service().is_none() || caps.library,
+            can_go_back: self.stack.len() > 1,
+            service_name,
+            context: self.context_title(),
+            page,
+            home_chips: if screen == Screen::Home { self.home_chips_model() } else { Vec::new() },
+            scroll: (self.scroll_request, self.top().scroll),
+            query: (self.search.set_query, self.search.query.clone()),
+            search_filter: self.search.filter,
+            has_results,
+            search_focus: self.search_focus,
+            find_focus: self.find_focus,
+            library_tab: self.library_tab as i32,
+            sidebar_pins: self.sidebar_pins_model(),
+            sidebar: self.sidebar_model(),
+            // После страницы и меню: их карточки уже получили номера.
+            player: self.player_model(),
+            settings: self.settings_model(),
+            devices_playing: match self.current_track() {
+                Some(t) if self.player.playing => self.catalog.fmt("devices-state-playing", &[("title", &t.title)]),
+                Some(t) => self.catalog.fmt("devices-state-paused", &[("title", &t.title)]),
+                None => self.catalog.get("devices-state-idle"),
+            },
+            login: self.login_model(),
+            menu: self.menu_model(),
+            sort_menu,
+            close_prompt: self.close_prompt,
+            toast: self.toast_model(),
+            locale: Some(self.catalog.locale()),
+            next_cover: self.player.upcoming.first().map_or(0, |i| self.cover(&i.track.artwork)),
+        }
+    }
+
+    /// Входы ещё поднимаются или сервис меняется.
+    fn busy(&self) -> bool {
+        self.player.switching.is_some()
+            || self.auth.values().any(|a| matches!(a, Auth::Pending))
+            || self.asked.as_ref().is_some_and(|id| self.player.service.as_ref() != Some(id))
+    }
+
+    fn screen(&self) -> Screen {
+        if self.login.is_some() {
+            return Screen::Login;
+        }
+        let top = self.top().screen;
+        if self.active.is_none() && !self.busy() && self.failed_switch.is_none() && (self.signed_in().is_empty() || top != Screen::Settings)
+        {
+            return Screen::Start;
+        }
+        top
+    }
+
+    fn context_title(&self) -> String {
+        match (&self.context, self.current_track()) {
+            (Some((title, ids)), Some(track)) if ids.contains(&track.id) && !title.is_empty() => title.clone(),
+            _ => self.catalog.get("player-now-playing"),
+        }
+    }
+
+    fn cover(&self, art: &Artwork) -> i32 {
+        self.covers.lock().unwrap_or_else(|e| e.into_inner()).id(art)
+    }
+
+    fn track_with(&self, track: &Track, index: usize, now: i64, page_id: Option<&kamerton_core::MediaId>, covers: &mut crate::covers::Registry) -> TrackSpec {
+        let on_same_album = track.album_id.as_ref().is_some_and(|id| page_id == Some(id));
+        TrackSpec {
+            id: track.id.to_string(),
+            index: index as i32,
+            title: track.title.clone(),
+            artist: track.artist_line(),
+            artists: artist_links(track),
+            // На странице самого альбома название просто играет, а колонка альбома не нужна.
+            album: track.album_id.is_some() && !on_same_album,
+            album_name: if on_same_album { String::new() } else { track.album.clone().unwrap_or_default() },
+            added: track.added_at.map(|ts| text::added_date(&self.catalog, ts, now)).unwrap_or_default(),
+            length: track.duration_ms.map(text::clock).unwrap_or_default(),
+            cover: covers.id(&track.artwork),
+            liked: self.likes.get(&track.id).is_some_and(|l| l.shown),
+            blocked: self.prefs.blocklist.is_track_blocked(track),
+        }
+    }
+
+    fn track(&self, track: &Track, index: usize) -> TrackSpec {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let page_id = self.page_id();
+        let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+        self.track_with(track, index, now, page_id.as_ref(), &mut covers)
+    }
+
+    fn card(&mut self, c: &Collection) -> CardSpec {
+        let info = info_of(&self.catalog, c);
+        CardSpec {
+            key: self.cards.key(c),
+            title: c.title.clone(),
+            info,
+            cover: if is_liked_playlist(&c.id) { -1 } else { self.cover(&c.artwork) },
+            round: c.id.kind == Kind::Artist,
+            pinned: self.is_pinned(&c.id),
+        }
+    }
+
+    fn card_rows(&mut self, rows: &mut Vec<RowSpec>, items: &[Collection], columns: usize, boxed: bool) {
+        for chunk in items.chunks(columns.max(1)) {
+            let cards = chunk.iter().map(|c| self.card(c)).collect();
+            rows.push(RowSpec { boxed, cards, ..RowSpec::new(RowKind::Cards) });
+        }
+    }
+
+    /// Строки треков. Заодно запоминаем их, чтобы играть по номеру.
+    fn track_rows(&mut self, rows: &mut Vec<RowSpec>, tracks: &[Track]) {
+        if tracks.is_empty() {
+            return;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let page_id = self.page_id();
+        let focus_id = self.top().collection.as_ref().and_then(|c| c.focus.clone());
+        let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+        rows.reserve(tracks.len());
+        self.visible.reserve(tracks.len());
+        for track in tracks {
+            let spec = self.track_with(track, self.visible.len(), now, page_id.as_ref(), &mut covers);
+            let focus = focus_id.as_ref() == Some(&track.id);
+            self.visible.push(track.clone());
+            rows.push(RowSpec { track: spec, flag: focus, ..RowSpec::new(RowKind::Track) });
+        }
+    }
+
+    fn artist_hit(&mut self, c: &Collection) -> RowSpec {
+        let card = self.card(c);
+        RowSpec {
+            title: card.title, info: self.catalog.get("list-artist"), cover: card.cover, index: card.key, ..RowSpec::new(RowKind::ArtistHit)
+        }
+    }
+
+    fn page(&mut self, screen: Screen, wide: bool, columns: usize) -> PageModel {
+        let listed = matches!(screen, Screen::Home | Screen::Search | Screen::Library | Screen::Collection | Screen::Queue);
+        if !listed {
+            return PageModel::default();
+        }
+        self.visible.clear();
+        if screen == Screen::Queue {
+            return self.queue_page();
+        }
+        if let Some(Auth::Failed(error)) = self.active.as_deref().and_then(|id| self.auth.get(id)) {
+            return failed(error);
+        }
+        if self.active.is_none()
+            && let Some((_, error)) = &self.failed_switch
+        {
+            return failed(error);
+        }
+        if self.service().is_none() || self.player.switching.is_some() {
+            return loading();
+        }
+        match screen {
+            Screen::Home => self.home_page(wide, columns),
+            Screen::Search => self.search_page(columns),
+            Screen::Library => self.library_page(wide, columns),
+            _ => self.collection_page(columns),
+        }
+    }
+
+    fn shelf_title(&self, title: &str) -> String {
+        title.strip_prefix('@').map_or_else(|| title.to_owned(), |key| self.catalog.get(key))
+    }
+
+    fn chip_title(&self, chip: &HomeChip) -> String {
+        if !chip.title.is_empty() {
+            return chip.title.clone();
+        }
+        match chip.token.as_str() {
+            "explore" => self.catalog.get("home-explore"),
+            "period:short" => self.catalog.get("home-period-short"),
+            "period:medium" => self.catalog.get("home-period-medium"),
+            "period:long" => self.catalog.get("home-period-long"),
+            other => other.to_owned(),
+        }
+    }
+
+    fn home_chips_model(&self) -> Vec<ChipSpec> {
+        self.home_chips
+            .iter()
+            .map(|c| ChipSpec {
+                title: self.chip_title(c),
+                token: c.token.clone(),
+                active: self.home_chip.as_deref() == Some(c.token.as_str()),
+            })
+            .collect()
+    }
+
+    fn home_page(&mut self, wide: bool, columns: usize) -> PageModel {
+        let (shelves, has_more) = match &self.home.load {
+            Load::Ready(state) => (filter_shelves(state.shelves.clone(), &self.prefs.blocklist), state.next.is_some()),
+            Load::Failed(error) => return failed(error),
+            _ => return loading(),
+        };
+        let mut rows = Vec::new();
+        let mut hero_done = self.home_chip.is_some();
+        for shelf in &shelves {
+            let mut items = &shelf.items[..];
+            if !hero_done && !items.is_empty() {
+                hero_done = true;
+                let hero = &items[0];
+                let count = hero.track_count.map(|n| text::tracks(&self.catalog, n as u64));
+                let subtitle = (!hero.subtitle.is_empty()).then(|| hero.subtitle.clone());
+                let info = if wide { subtitle.or(count) } else { count.or(subtitle) };
+                let card = self.card(hero);
+                rows.push(RowSpec {
+                    title: card.title,
+                    info: info.unwrap_or_default(),
+                    cover: card.cover,
+                    index: card.key,
+                    ..RowSpec::new(RowKind::Hero)
+                });
+                items = &items[1..];
+            }
+            if !shelf.tracks.is_empty() || !items.is_empty() {
+                rows.push(RowSpec::section(&self.shelf_title(&shelf.title)));
+                if !shelf.tracks.is_empty() {
+                    self.track_rows(&mut rows, &shelf.tracks);
+                }
+                if !items.is_empty() {
+                    self.card_rows(&mut rows, items, columns, true);
+                }
+            }
+        }
+        if has_more {
+            rows.push(RowSpec::new(RowKind::More));
+        }
+        if rows.is_empty() {
+            rows.push(RowSpec::message(&self.catalog.get("library-empty-title"), &self.catalog.get("home-empty-hint")));
+        }
+        ready(rows)
+    }
+
+    fn search_page(&mut self, columns: usize) -> PageModel {
+        let mut rows = Vec::new();
+        if self.search.query.trim().is_empty() {
+            let recents = self.active.as_ref().and_then(|s| self.prefs.recents.get(s)).cloned().unwrap_or_default();
+            if !recents.is_empty() {
+                rows.push(RowSpec::small_section(&self.catalog.get("search-recent"), &self.catalog.get("search-recent-clear")));
+                rows.extend(recents.into_iter().map(|q| RowSpec { title: q, ..RowSpec::new(RowKind::Recent) }));
+            }
+            if let Load::Ready(state) = &self.home.load {
+                let items: Vec<Collection> = state.shelves.iter().flat_map(|s| &s.items).skip(1).take(MORE_TO_HEAR).cloned().collect();
+                if !items.is_empty() {
+                    rows.push(RowSpec::small_section(&self.catalog.get("search-more-to-hear"), ""));
+                    self.card_rows(&mut rows, &items, columns, false);
+                }
+            }
+            if rows.is_empty() {
+                rows.push(RowSpec::message("", &self.catalog.get("search-empty-hint")));
+            }
+            return ready(rows);
+        }
+        let found = match &self.search.found.load {
+            Load::Ready(found) => found.clone(),
+            Load::Failed(error) => return failed(error),
+            _ => return ready(vec![RowSpec::message("", &self.catalog.get("search-searching"))]),
+        };
+        let artists: Vec<&Collection> = found.collections.iter().filter(|c| c.id.kind == Kind::Artist).collect();
+        let others: Vec<Collection> = found.collections.iter().filter(|c| c.id.kind != Kind::Artist).cloned().collect();
+        match self.search.filter {
+            1 => self.track_rows(&mut rows, &found.tracks),
+            2 => {
+                for artist in &artists {
+                    let row = self.artist_hit(artist);
+                    rows.push(row);
+                }
+            }
+            _ => {
+                if let Some(artist) = artists.first() {
+                    let row = self.artist_hit(artist);
+                    rows.push(row);
+                }
+                self.track_rows(&mut rows, &found.tracks);
+                if !others.is_empty() {
+                    rows.push(RowSpec::small_section(&self.catalog.get("search-albums-playlists"), ""));
+                    self.card_rows(&mut rows, &others, columns, false);
+                }
+            }
+        }
+        if rows.is_empty() {
+            rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("search-nothing-hint")));
+        }
+        ready(rows)
+    }
+
+    fn library_page(&mut self, wide: bool, columns: usize) -> PageModel {
+        let tab = self.library_tab;
+        let (items, tracks, more) = match &self.library[tab].load {
+            Load::Ready(LibraryState { items, tracks, next }) => (items.clone(), tracks.clone(), next.is_some()),
+            Load::Failed(error) => return failed(error),
+            _ => return loading(),
+        };
+        let mut rows = Vec::new();
+        let query = self.library_query[tab].clone();
+        let folded = fold(&query);
+
+        // Бокового меню на телефоне нет.
+        let pins = if wide || !folded.is_empty() { Vec::new() } else { self.pins() };
+        if !pins.is_empty() {
+            rows.push(RowSpec::small_section(&self.catalog.get("nav-pinned"), ""));
+            self.card_rows(&mut rows, &pins, columns, false);
+            rows.push(RowSpec::small_section(&self.catalog.get("library-all"), ""));
+        }
+
+        let empty = tracks.is_empty() && items.is_empty() && (tab != 0 || self.liked_card().is_none());
+        if tab == 3 {
+            if tracks.len() > 1 {
+                let sort = self.library_tracks_sort;
+                let has_album = tracks.iter().any(|t| t.album.is_some());
+                let has_added = tracks.iter().any(|t| t.added_at.is_some());
+                rows.push(RowSpec {
+                    title: query,
+                    index: sort.key as i32,
+                    flag: sort.reversed,
+                    boxed: has_album,
+                    round: has_added,
+                    ..RowSpec::new(RowKind::Tools)
+                });
+            }
+            let (ordered, shown) = self.library_tracks_arranged();
+            let found: Vec<Track> = shown.iter().map(|&i| ordered[i].clone()).collect();
+            self.track_rows(&mut rows, &found);
+            if found.is_empty() && !tracks.is_empty() {
+                rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("list-nothing-hint")));
+            }
+        } else {
+            let mut all = items;
+            // «Любимые треки» всегда первые в списке плейлистов.
+            if tab == 0
+                && let Some(liked) = self.liked_card()
+                && !all.iter().any(|c| c.id == liked.id)
+            {
+                all.insert(0, liked);
+            }
+            if all.len() > 1 {
+                let sort = self.library_sort[tab];
+                rows.push(RowSpec {
+                    title: query,
+                    cover: 1,
+                    index: sort.key as i32,
+                    flag: sort.reversed,
+                    boxed: tab != 2,
+                    ..RowSpec::new(RowKind::Tools)
+                });
+            }
+            let ordered: Vec<Collection> = self.library_sort[tab]
+                .order(&all)
+                .into_iter()
+                .map(|i| all[i].clone())
+                .filter(|c| folded.is_empty() || matches_collection(c, &folded))
+                .collect();
+            self.card_rows(&mut rows, &ordered, columns, false);
+            if ordered.is_empty() && !all.is_empty() {
+                rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("library-nothing-hint")));
+            }
+        }
+        if empty {
+            rows.push(RowSpec::message(&self.catalog.get("library-empty-title"), &self.catalog.get("library-empty-hint")));
+        } else if more {
+            rows.push(RowSpec::new(RowKind::More));
+        }
+        ready(rows)
+    }
+
+    fn related_page(&mut self, columns: usize) -> PageModel {
+        let (seed, shelves): (Track, Vec<Shelf>) = {
+            let Some(state) = self.top().related.as_ref() else {
+                return PageModel::default();
+            };
+            match &state.shelves.load {
+                Load::Ready(shelves) => (state.seed.clone(), filter_shelves(shelves.clone(), &self.prefs.blocklist)),
+                Load::Failed(error) => return failed(error),
+                _ => return loading(),
+            }
+        };
+        let has_tracks = shelves.iter().any(|s| !s.tracks.is_empty());
+        let mut rows = Vec::new();
+        rows.push(RowSpec {
+            title: self.catalog.fmt("related-title", &[("title", &seed.title)]),
+            info: seed.artist_line(),
+            cover: self.cover(&seed.artwork),
+            round: false,
+            index: -1,
+            flag: has_tracks,
+            boxed: false,
+            ..RowSpec::new(RowKind::Header)
+        });
+        for shelf in &shelves {
+            if !shelf.tracks.is_empty() || !shelf.items.is_empty() {
+                rows.push(RowSpec::small_section(&self.shelf_title(&shelf.title), ""));
+                if !shelf.tracks.is_empty() {
+                    self.track_rows(&mut rows, &shelf.tracks);
+                }
+                if !shelf.items.is_empty() {
+                    self.card_rows(&mut rows, &shelf.items, columns, false);
+                }
+            }
+        }
+        if rows.len() == 1 {
+            rows.push(RowSpec::message("", &self.catalog.get("related-empty")));
+        }
+        PageModel { can_radio: self.capabilities().radio, ..ready(rows) }
+    }
+
+    fn collection_page(&mut self, columns: usize) -> PageModel {
+        if self.top().related.is_some() {
+            return self.related_page(columns);
+        }
+        let Some(state) = self.top_mut().collection.as_mut() else {
+            return PageModel::default();
+        };
+        match &state.page.load {
+            Load::Ready(_) => {}
+            Load::Failed(error) => return failed(error),
+            _ => return loading(),
+        }
+        state.ensure_arranged();
+
+        // Без клонирования CollectionPage и всех треков: берём только лёгкие поля и индексы.
+        let (card, state_cut, query, sort, focus_id, page_info, has_next, total_tracks, has_album, has_added, header_artists, shelves, shown_count) = {
+            let state = self.top().collection.as_ref().expect("проверено выше");
+            let Load::Ready(page) = &state.page.load else { unreachable!() };
+            let total_tracks = page.tracks.len();
+            let has_album = page.info.id.kind != Kind::Album && page.tracks.iter().any(|t| t.album.is_some());
+            let has_added = page.tracks.iter().any(|t| t.added_at.is_some());
+            let header_artists = if page.info.id.kind == Kind::Album {
+                page.tracks.first().map(artist_links).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let shown_count = state.cache.as_ref().map_or(0, |c| c.shown.len());
+            (
+                state.card.clone(),
+                state.cut,
+                state.query.clone(),
+                state.sort,
+                state.focus.clone(),
+                page.info.clone(),
+                page.next.is_some(),
+                total_tracks,
+                has_album,
+                has_added,
+                header_artists,
+                page.shelves.clone(),
+                shown_count,
+            )
+        };
+
+        let artist = page_info.id.kind == Kind::Artist;
+        let art = if page_info.artwork.0.is_empty() { &card.artwork } else { &page_info.artwork };
+        let info = if !page_info.subtitle.is_empty() {
+            page_info.subtitle.clone()
+        } else if artist {
+            let albums = shelves.iter().flat_map(|s| &s.items).filter(|c| c.id.kind == Kind::Album).count();
+            let mut parts = vec![text::tracks(&self.catalog, total_tracks as u64)];
+            if albums > 0 {
+                parts.push(text::albums(&self.catalog, albums as u64));
+            }
+            parts.join(", ")
+        } else {
+            text::tracks(&self.catalog, page_info.track_count.map_or(total_tracks as u64, u64::from))
+        };
+        let mut rows = Vec::with_capacity(shown_count + 4);
+        rows.push(RowSpec {
+            title: page_info.title.clone(),
+            info,
+            cover: if is_liked_playlist(&card.id) { -1 } else { self.cover(art) },
+            round: artist,
+            index: self.cards.key(&card),
+            flag: total_tracks > 0,
+            boxed: self.is_pinned(&card.id),
+            track: TrackSpec { artists: header_artists, ..TrackSpec::default() },
+            ..RowSpec::new(RowKind::Header)
+        });
+        if artist && total_tracks > 0 {
+            rows.push(RowSpec::small_section(&self.catalog.get("list-popular"), ""));
+        }
+        if !artist && total_tracks > 1 {
+            let partly = has_next && !query.is_empty();
+            let total = page_info.track_count.map_or(0, |n| n as usize).max(total_tracks);
+            let loaded_s = total_tracks.to_string();
+            let total_s = total.to_string();
+            rows.push(RowSpec {
+                info: if partly {
+                    self.catalog.fmt("list-searching-part", &[("loaded", &loaded_s), ("total", &total_s)])
+                } else {
+                    String::new()
+                },
+                title: query,
+                index: sort.key as i32,
+                flag: sort.reversed,
+                boxed: has_album,
+                round: has_added,
+                ..RowSpec::new(RowKind::Tools)
+            });
+        }
+        // Строим строки треков напрямую по кэшированным индексам с одним замком covers и одним SystemTime::now().
+        {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let page_id = Some(&card.id);
+            let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+            let catalog = &self.catalog;
+            let likes = &self.likes;
+            let visible = &mut self.visible;
+            if let Some(state) = self.stack.last().and_then(|e| e.collection.as_ref())
+                && let (Load::Ready(page), Some(cache)) = (&state.page.load, &state.cache)
+            {
+                visible.reserve(cache.shown.len());
+                for &pos in &cache.shown {
+                    let track = &page.tracks[cache.order[pos]];
+                    let on_same_album = track.album_id.as_ref().is_some_and(|id| page_id == Some(id));
+                    let spec = TrackSpec {
+                        id: track.id.to_string(),
+                        index: visible.len() as i32,
+                        title: track.title.clone(),
+                        artist: track.artist_line(),
+                        artists: artist_links(track),
+                        album: track.album_id.is_some() && !on_same_album,
+                        album_name: if on_same_album { String::new() } else { track.album.clone().unwrap_or_default() },
+                        added: track.added_at.map(|ts| text::added_date(catalog, ts, now)).unwrap_or_default(),
+                        length: track.duration_ms.map(text::clock).unwrap_or_default(),
+                        cover: covers.id(&track.artwork),
+                        liked: likes.get(&track.id).is_some_and(|l| l.shown),
+                        blocked: self.prefs.blocklist.is_track_blocked(track),
+                    };
+                    let focus = focus_id.as_ref() == Some(&track.id);
+                    visible.push(track.clone());
+                    rows.push(RowSpec { track: spec, flag: focus, ..RowSpec::new(RowKind::Track) });
+                }
+            }
+        }
+        if shown_count == 0 && total_tracks > 0 {
+            rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("list-nothing-hint")));
+        }
+        if has_next {
+            rows.push(RowSpec::new(RowKind::More));
+        }
+        for shelf in shelves.iter().filter(|s| !s.is_empty()) {
+            rows.push(RowSpec::small_section(&self.shelf_title(&shelf.title), ""));
+            if !shelf.tracks.is_empty() {
+                self.track_rows(&mut rows, &shelf.tracks);
+            }
+            if !shelf.items.is_empty() {
+                self.card_rows(&mut rows, &shelf.items, columns, false);
+            }
+        }
+        let hidden = page_info.track_count.map_or(0, u64::from).saturating_sub(total_tracks as u64);
+        if state_cut {
+            rows.push(RowSpec::message(&self.catalog.get("list-cut-title"), &self.catalog.get("list-cut-hint")));
+        } else if !has_next && !artist && hidden > 0 {
+            let count = text::tracks(&self.catalog, hidden);
+            rows.push(RowSpec::message(
+                &self.catalog.fmt("list-hidden-title", &[("count", &count)]),
+                &self.catalog.get("list-hidden-hint"),
+            ));
+        } else if rows.len() == 1 && page_info.id.kind == Kind::Playlist && page_info.track_count != Some(0) {
+            rows.push(RowSpec::message(&self.catalog.get("list-private-title"), &self.catalog.get("list-private-hint")));
+        } else if rows.len() == 1 {
+            rows.push(RowSpec::message("", &self.catalog.get("list-empty")));
+        }
+        let page_blocked = artist && self.prefs.blocklist.is_artist_blocked(&card.id);
+        let can_radio = self.capabilities().radio && !is_liked_playlist(&card.id);
+        PageModel { page_blocked, can_radio, ..ready(rows) }
+    }
+
+    fn queue_page(&mut self) -> PageModel {
+        let mut rows = Vec::new();
+        let upcoming = &self.player.upcoming;
+        let can_radio = self.capabilities().radio;
+        let autoplay = self.prefs.autoplay;
+        if self.player.current.is_none() && upcoming.is_empty() {
+            rows.push(RowSpec::message(&self.catalog.get("queue-empty-title"), &self.catalog.get("queue-empty-hint")));
+            return PageModel { can_radio, autoplay, ..ready(rows) };
+        }
+        if let Some(track) = self.current_track() {
+            rows.push(RowSpec::small_section(&self.catalog.get("queue-now"), ""));
+            rows.push(RowSpec { track: self.track(track, 0), ..RowSpec::new(RowKind::NowPlaying) });
+        }
+        let mut auto_header = false;
+        let has_manual = upcoming.iter().any(|i| !i.auto);
+        if has_manual || upcoming.is_empty() {
+            rows.push(RowSpec::small_section(&self.catalog.get("queue-next"), ""));
+        }
+        for (i, item) in upcoming.iter().enumerate() {
+            if item.auto && !auto_header {
+                auto_header = true;
+                rows.push(RowSpec::small_section(&self.catalog.get("queue-autoplay-section"), ""));
+            }
+            rows.push(RowSpec { track: self.track(&item.track, i), flag: i == 0, ..RowSpec::new(RowKind::QueueItem) });
+        }
+        if upcoming.is_empty() {
+            rows.push(RowSpec::message("", &self.catalog.get("queue-next-empty")));
+        }
+        PageModel { can_clear: !upcoming.is_empty(), can_radio, autoplay, queue_len: upcoming.len() as i32, ..ready(rows) }
+    }
+
+    fn player_model(&self) -> PlayerModel {
+        let p = &self.player;
+        let caps = self.capabilities();
+        let track = self.current_track();
+        let lyrics = match &self.lyrics.load {
+            Load::Ready(Some(l)) if !l.lines.is_empty() => Some(l),
+            _ => None,
+        };
+        let lyrics_state = if !self.can_lyrics() || !self.prefs.words {
+            LyricsState::Hidden
+        } else if let Some(l) = lyrics {
+            if l.lines.iter().all(|l| l.at_ms.is_some()) { LyricsState::Synced } else { LyricsState::Plain }
+        } else if matches!(self.lyrics.load, Load::Idle | Load::Loading) {
+            LyricsState::Loading
+        } else {
+            LyricsState::Missing
+        };
+        let lyrics = lyrics.filter(|_| matches!(lyrics_state, LyricsState::Synced | LyricsState::Plain));
+        PlayerModel {
+            has_track: track.is_some(),
+            id: track.map(|t| t.id.to_string()).unwrap_or_default(),
+            title: track.map(|t| t.title.clone()).unwrap_or_default(),
+            artist: track.map(Track::artist_line).unwrap_or_default(),
+            cover: track.map_or(0, |t| self.cover(&t.artwork)),
+            artists: track.map(artist_links).unwrap_or_default(),
+            album: track.is_some_and(|t| t.album_id.is_some()),
+            source: self.cards.find(self.playing_from()),
+            starting: self.cards.find(self.starting.as_ref()),
+            playing: p.playing,
+            buffering: p.buffering,
+            liked: track.and_then(|t| self.likes.get(&t.id)).is_some_and(|l| l.shown),
+            can_like: caps.likes,
+            shuffle: p.shuffle,
+            repeat: match p.repeat {
+                Repeat::Off => 0,
+                Repeat::All => 1,
+                Repeat::One => 2,
+            },
+            length: self.duration().map(text::clock).unwrap_or_default(),
+            volume: p.volume,
+            lyrics: lyrics.map(|l| l.lines.iter().map(|l| l.text.clone()).collect()).unwrap_or_default(),
+            lyrics_source: lyrics.map(|l| l.source.clone()).unwrap_or_default(),
+            lyrics_state,
+        }
+    }
+
+    fn sidebar_pins_model(&mut self) -> Vec<CardSpec> {
+        if self.service().is_none() {
+            return Vec::new();
+        }
+        self.pins().iter().map(|c| self.card(c)).collect()
+    }
+
+    fn sidebar_model(&mut self) -> Vec<CardSpec> {
+        if self.service().is_none() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        if let Some(liked) = self.liked_card()
+            && !self.is_pinned(&liked.id)
+        {
+            items.push(liked);
+        }
+        if let Load::Ready(all) = &self.sidebar.load {
+            items.extend(all.iter().filter(|c| !self.is_pinned(&c.id)).cloned());
+        }
+        items.iter().map(|c| self.card(c)).collect()
+    }
+
+    fn settings_model(&self) -> SettingsModel {
+        let blocked_items = self
+            .active
+            .as_deref()
+            .map(|service| {
+                self.prefs
+                    .blocklist
+                    .artists_for(service)
+                    .map(|e| BlockedRowModel { id: e.id.to_string(), name: e.name.clone(), artist: true })
+                    .chain(
+                        self.prefs
+                            .blocklist
+                            .tracks_for(service)
+                            .map(|e| BlockedRowModel { id: e.id.to_string(), name: e.name.clone(), artist: false }),
+                    )
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut model = SettingsModel {
+            tint: self.prefs.tint,
+            words: self.prefs.words,
+            netease: self.prefs.netease,
+            has_lyrics: self.service().is_none() || self.can_lyrics(),
+            language: self.prefs.language.to_index(),
+            close_action: self.prefs.close_action.to_index(),
+            has_tray: self.has_tray,
+            block_featured: self.prefs.blocklist.block_featured,
+            blocked_items,
+            confirm_logout: self.confirm.as_ref().map(|c| c.0.clone()).unwrap_or_default(),
+            ..SettingsModel::default()
+        };
+        for service in self.session.services() {
+            let info = service.info();
+            let row = |line: String| ServiceRowModel {
+                id: info.id.into(),
+                name: info.name.into(),
+                info: line,
+                hint: info.login_hint.into(),
+                active: self.player.switching.as_deref().or(self.active.as_deref()) == Some(info.id),
+                signed_in: true,
+            };
+            match self.auth.get(info.id) {
+                Some(Auth::In { account, premium }) => {
+                    let line = if self.active.as_deref() == Some(info.id) {
+                        self.current_track().map(|t| {
+                            let time = text::clock(self.player.position_now());
+                            self.catalog.fmt("settings-last-playing", &[("title", &t.title), ("time", &time)])
+                        })
+                    } else {
+                        self.prefs.last.get(info.id).map(|(title, at)| {
+                            let time = text::clock(*at);
+                            self.catalog.fmt("settings-last-paused", &[("title", title), ("time", &time)])
+                        })
+                    };
+                    model.services.push(row(line.unwrap_or_else(|| account.clone())));
+                    model.accounts.push(row(if *premium == Some(true) { "Premium".into() } else { account.clone() }));
+                }
+                Some(Auth::Pending) => {}
+                _ => model.unconnected.push(ServiceRowModel { signed_in: false, active: false, ..row(String::new()) }),
+            }
+        }
+        model
+    }
+
+    fn menu_model(&mut self) -> MenuModel {
+        let Some(menu) = &self.menu else {
+            return MenuModel::default();
+        };
+        let (x, y, picking) = (menu.x, menu.y, menu.picking);
+        let name = self.service().map(|s| s.info().name).unwrap_or_default();
+        match &menu.target {
+            MenuTarget::Card { card, .. } => {
+                let card = card.clone();
+                let pins = self.pins();
+                let pos = pins.iter().position(|p| p.id == card.id);
+                return MenuModel {
+                    open: true,
+                    is_card: true,
+                    pinned: pos.is_some(),
+                    can_pin_up: pos.is_some_and(|i| i > 0),
+                    can_pin_down: pos.is_some_and(|i| i + 1 < pins.len()),
+                    can_radio: self.capabilities().radio && !is_liked_playlist(&card.id),
+                    title: card.title.clone(),
+                    artist: info_of(&self.catalog, &card),
+                    cover: if is_liked_playlist(&card.id) { -1 } else { self.cover(&card.artwork) },
+                    x,
+                    y,
+                    url: card.url.unwrap_or_default(),
+                    open_label: self.catalog.fmt("action-open-in", &[("service", name)]),
+                    ..MenuModel::default()
+                };
+            }
+            MenuTarget::Track(track) => {
+                let track = track.clone();
+                let query = fold(&menu.playlist_query);
+                let loading = matches!(menu.playlists.load, Load::Loading);
+                let mut playlists = match &menu.playlists.load {
+                    Load::Ready(items) => items.clone(),
+                    _ => Vec::new(),
+                };
+                // Недавние плейлисты поднимаем вверх, затем фильтруем по запросу.
+                if let Some(recents) = self.active.as_deref().and_then(|s| self.prefs.recent_playlists.get(s)) {
+                    playlists.sort_by_key(|c| {
+                        let id = c.id.to_string();
+                        recents.iter().position(|r| r == &id).unwrap_or(usize::MAX)
+                    });
+                }
+                if !query.is_empty() {
+                    playlists.retain(|c| matches_collection(c, &query));
+                }
+                let caps = self.capabilities();
+                let liked = self.likes.get(&track.id).is_some_and(|l| l.shown);
+                let track_blocked = self.prefs.blocklist.is_track_id_blocked(&track.id);
+                let artist_blocked = track
+                    .artists
+                    .iter()
+                    .find_map(|a| a.id.as_ref())
+                    .is_some_and(|id| self.prefs.blocklist.is_artist_blocked(id));
+                MenuModel {
+                    open: true,
+                    is_card: false,
+                    pinned: false,
+                    can_pin_up: false,
+                    can_pin_down: false,
+                    title: track.title.clone(),
+                    artist: track.artist_line(),
+                    cover: self.cover(&track.artwork),
+                    x,
+                    y,
+                    can_playlist: caps.edit_playlists && caps.library,
+                    can_like: caps.likes,
+                    liked,
+                    can_radio: caps.radio,
+                    can_related: caps.related,
+                    track_blocked,
+                    artist_blocked,
+                    can_album: track.album_id.is_some(),
+                    can_artist: track.artists.iter().any(|a| a.id.is_some()),
+                    url: track.url.clone().unwrap_or_default(),
+                    open_label: self.catalog.fmt("action-open-in", &[("service", name)]),
+                    picking,
+                    loading,
+                    playlists: playlists.iter().map(|c| self.card(c)).collect(),
+                }
+            }
+        }
+    }
+
+    fn sort_menu_model(&self, page: &PageModel) -> SortMenuModel {
+        let Some((x, y)) = self.sort_menu else {
+            return SortMenuModel::default();
+        };
+        let Some(tools) = page.rows.iter().find(|r| r.kind == RowKind::Tools) else {
+            return SortMenuModel::default();
+        };
+        let collections = tools.cover == 1;
+        SortMenuModel {
+            open: true,
+            collections,
+            has_album: !collections && tools.boxed,
+            has_added: !collections && tools.round,
+            has_author: collections && tools.boxed,
+            active: tools.index,
+            reversed: tools.flag,
+            x,
+            y,
+        }
+    }
+
+    fn toast_model(&self) -> ToastModel {
+        match &self.toast {
+            None => ToastModel::default(),
+            Some(t) => ToastModel {
+                text: t.text.clone(),
+                error: t.error.as_ref().map(crate::errors::kind),
+                fix: t.error.as_ref().map_or(ErrorFix::None, |e| match e {
+                    // Из сообщения действуем только тем, что можно сделать на месте.
+                    Error::Unavailable(_) => ErrorFix::None,
+                    e => crate::errors::fix(e),
+                }),
+                can_undo: t.undo.is_some(),
+            },
+        }
+    }
+}
+
+fn info_of(cat: &crate::i18n::Catalog, c: &Collection) -> String {
+    if c.subtitle.is_empty() { c.track_count.map(|n| text::tracks(cat, n as u64)).unwrap_or_default() } else { c.subtitle.clone() }
+}
+
+fn ready(rows: Vec<RowSpec>) -> PageModel {
+    PageModel { status: PageStatus::Ready, rows, ..PageModel::default() }
+}
+
+fn loading() -> PageModel {
+    PageModel { status: PageStatus::Loading, ..PageModel::default() }
+}
+
+fn failed(error: &Error) -> PageModel {
+    let failure = Controller::failure(error);
+    let status = match failure.kind {
+        ErrorKind::Offline => PageStatus::Offline,
+        ErrorKind::Outdated => PageStatus::Outdated,
+        _ => PageStatus::Error,
+    };
+    PageModel { status, failure: Some(failure), ..PageModel::default() }
+}
+
+fn artist_links(track: &Track) -> Vec<(String, bool)> {
+    track.artists.iter().map(|a| (a.name.clone(), a.id.is_some())).collect()
+}

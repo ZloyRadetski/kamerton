@@ -1,0 +1,21 @@
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+/target
+/target-*
+
+# Локальные данные, логи и любые потенциальные секреты
+.env
+.env.*
+*.log
+*.key
+*.pem
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+cookies*.txt
+oauth*.json
+tokens*.json
+prefs.json
+queue.json
+.DS_Store
+Thumbs.db

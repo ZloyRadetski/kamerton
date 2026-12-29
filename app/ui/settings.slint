@@ -1,0 +1,377 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, PillButton, Chip, Slider, Switch, Heading, Label } from "widgets.slint";
+import { Strings } from "strings.slint";
+import { Nav, Settings, Devices, Player } from "state.slint";
+
+component Card inherits Rectangle {
+    background: Theme.panel;
+    border-radius: 20px;
+    VerticalLayout {
+        padding: 6px;
+        @children
+    }
+}
+
+// Строка настроек: название и пояснение.
+component Line inherits VerticalLayout {
+    in property <string> title;
+    in property <string> info;
+    alignment: center;
+    horizontal-stretch: 1;
+    Text {
+        text: root.title;
+        color: Theme.text;
+        font-size: 16px;
+        font-weight: 700;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.info != "": Text {
+        text: root.info;
+        color: Theme.dim;
+        font-size: 14px;
+        font-weight: 500;
+        wrap: word-wrap;
+        accessible-role: none;
+    }
+}
+
+component Option inherits Press {
+    in property <string> title;
+    in property <string> info;
+    in property <bool> on;
+    label: root.title;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    height: max(66px, opt-layout.preferred-height);
+    border-radius: 14px;
+    opt-layout := HorizontalLayout {
+        padding-top: 10px;
+        padding-bottom: 10px;
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 14px;
+        Line {
+            title: root.title;
+            info: root.info;
+        }
+        VerticalLayout {
+            alignment: center;
+            Switch { on: root.on; }
+        }
+    }
+}
+
+export component SettingsView inherits ScrollView {
+    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+    VerticalLayout {
+        alignment: start;
+        padding-left: Nav.wide ? 0px : 16px;
+        padding-right: Nav.wide ? 0px : 16px;
+        padding-bottom: 16px;
+        HorizontalLayout {
+            alignment: start;
+            VerticalLayout {
+                width: min(640px, root.visible-width - (Nav.wide ? 0px : 32px));
+                padding-top: Nav.wide ? 8px : 18px;
+                Text {
+                    text: Strings.nav-settings;
+                    color: Theme.text;
+                    font-size: Nav.wide ? 32px : 26px;
+                    font-weight: 700;
+                    letter-spacing: self.font-size * -0.025;
+                }
+                Rectangle { height: 16px; }
+                Heading { text: Strings.settings-source; }
+                Rectangle { height: 10px; }
+                Card {
+                    for service in Settings.services: Press {
+                        label: service.name + ", " + service.info;
+                        accessible-role: radio-button;
+                        accessible-checkable: true;
+                        accessible-checked: service.active;
+                        min-height: 66px;
+                        border-radius: 14px;
+                        background: service.active ? Theme.raised : transparent;
+                        clicked => { Settings.select(service.id); }
+                        HorizontalLayout {
+                            padding: 8px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 22px;
+                                    height: 22px;
+                                    border-radius: 11px;
+                                    border-width: 2px;
+                                    border-color: service.active ? Theme.accent : Theme.faded;
+                                    Rectangle {
+                                        x: 6px;
+                                        y: 6px;
+                                        width: 10px;
+                                        height: 10px;
+                                        border-radius: 5px;
+                                        background: service.active ? Theme.accent : transparent;
+                                    }
+                                }
+                            }
+                            Line {
+                                title: service.name;
+                                info: service.info;
+                            }
+                        }
+                    }
+                    for service in Settings.unconnected: Press {
+                        label: Strings.connect-service(service.name);
+                        min-height: 66px;
+                        border-radius: 14px;
+                        clicked => { Settings.connect(service.id); }
+                        HorizontalLayout {
+                            padding: 8px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon { commands: Icons.plus; size: 22px; }
+                            }
+                            Line {
+                                title: Strings.connect-service(service.name);
+                                info: service.hint;
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 10px; }
+                Label { text: Strings.settings-source-note; }
+                Rectangle { height: 20px; }
+                Heading { text: Strings.settings-player; }
+                Rectangle { height: 10px; }
+                Card {
+                    Option {
+                        title: Strings.settings-tint-title;
+                        info: Strings.settings-tint-info;
+                        on: Settings.tint;
+                        clicked => { Settings.toggle-tint(); }
+                    }
+                    if Settings.has-lyrics: Option {
+                        title: Strings.settings-words-title;
+                        info: Strings.settings-words-info;
+                        on: Settings.words;
+                        clicked => { Settings.toggle-words(); }
+                    }
+                    if Settings.has-lyrics && Settings.words: Option {
+                        title: Strings.settings-netease-title;
+                        info: Strings.settings-netease-info;
+                        on: Settings.netease;
+                        clicked => { Settings.toggle-netease(); }
+                    }
+                    VerticalLayout {
+                        padding-top: 12px;
+                        padding-bottom: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        Line { title: Strings.settings-language-title; }
+                        HorizontalLayout {
+                            alignment: Nav.wide ? start : stretch;
+                            spacing: 6px;
+                            for item in [
+                                { label: Strings.settings-language-auto, value: 0 },
+                                { label: Strings.settings-language-ru, value: 1 },
+                                { label: Strings.settings-language-en, value: 2 },
+                            ]: Chip {
+                                pad-left: Nav.wide ? 13px : 8px;
+                                pad-right: Nav.wide ? 13px : 8px;
+                                font-size: Nav.wide ? 14px : 13px;
+                                text: item.label;
+                                active: Settings.language == item.value;
+                                clicked => { Settings.set-language(item.value); }
+                            }
+                        }
+                    }
+                    if Settings.has-tray: VerticalLayout {
+                        padding-top: 12px;
+                        padding-bottom: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        Line { title: Strings.settings-close-title; }
+                        HorizontalLayout {
+                            alignment: Nav.wide ? start : stretch;
+                            spacing: 6px;
+                            for item in [
+                                { label: Strings.settings-close-ask, value: 0 },
+                                { label: Strings.settings-close-tray, value: 1 },
+                                { label: Strings.settings-close-quit, value: 2 },
+                            ]: Chip {
+                                pad-left: Nav.wide ? 13px : 8px;
+                                pad-right: Nav.wide ? 13px : 8px;
+                                font-size: Nav.wide ? 14px : 13px;
+                                text: item.label;
+                                active: Settings.close-action == item.value;
+                                clicked => { Settings.set-close-action(item.value); }
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 20px; }
+                Heading { text: Strings.settings-blocklist; }
+                Rectangle { height: 10px; }
+                Card {
+                    Option {
+                        title: Strings.settings-blocklist-featured-title;
+                        info: Strings.settings-blocklist-featured-info;
+                        on: Settings.block-featured;
+                        clicked => { Settings.toggle-block-featured(); }
+                    }
+                    if Settings.blocked-items.length == 0: HorizontalLayout {
+                        padding-top: 12px;
+                        padding-bottom: 14px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        Label { text: Strings.settings-blocklist-empty; }
+                    }
+                    for item in Settings.blocked-items: HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 6px;
+                        spacing: 12px;
+                        height: 52px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon {
+                                size: 20px;
+                                commands: item.artist ? Icons.person : Icons.block;
+                                color: Theme.dim;
+                            }
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: item.name;
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 600;
+                            overflow: elide;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            RoundButton {
+                                icon: Icons.close;
+                                label: Strings.settings-blocklist-unblock;
+                                clicked => { Settings.unblock(item.id); }
+                            }
+                        }
+                    }
+                }
+                if Settings.accounts.length > 0: VerticalLayout {
+                    padding-top: 20px;
+                    spacing: 10px;
+                    Heading { text: Strings.settings-accounts; }
+                    Card {
+                        for account in Settings.accounts: HorizontalLayout {
+                            padding: 8px;
+                            padding-left: 14px;
+                            padding-right: 14px;
+                            spacing: 14px;
+                            height: 66px;
+                            Line {
+                                title: account.name;
+                                info: account.info;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                PillButton {
+                                    height: 44px;
+                                    text: Settings.confirm-logout == account.id ? Strings.settings-logout-confirm : Strings.settings-logout;
+                                    label: Strings.logout-service(account.name);
+                                    font-size: 14px;
+                                    pad-left: 18px;
+                                    pad-right: 18px;
+                                    border-width: 2px;
+                                    border-color: Theme.faded;
+                                    clicked => { Settings.logout(account.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component DevicesView inherits ScrollView {
+    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+    private property <bool> android: Platform.os == OperatingSystemType.android;
+    private property <string> name: android ? Strings.devices-this-phone : Strings.devices-this-pc;
+    VerticalLayout {
+        alignment: start;
+        padding-left: Nav.wide ? 0px : 16px;
+        padding-right: Nav.wide ? 0px : 16px;
+        padding-bottom: 16px;
+        HorizontalLayout {
+            alignment: start;
+            VerticalLayout {
+                width: min(640px, root.visible-width - (Nav.wide ? 0px : 32px));
+                Text {
+                    text: Strings.devices-playing-here;
+                    color: Theme.dim;
+                    font-size: 15px;
+                    wrap: word-wrap;
+                }
+                Rectangle { height: 16px; }
+                Card {
+                    Rectangle {
+                        height: 72px;
+                        border-radius: 14px;
+                        background: Theme.raised;
+                        accessible-role: text;
+                        accessible-label: root.name + ". " + Devices.playing;
+                        Rectangle {
+                            x: 14px;
+                            y: 14px;
+                            width: 44px;
+                            height: 44px;
+                            border-radius: 22px;
+                            background: Theme.accent;
+                            Icon {
+                                x: 11px;
+                                y: 11px;
+                                size: 22px;
+                                color: #000000;
+                                commands: root.android ? Icons.phone : Icons.computer;
+                            }
+                        }
+                        VerticalLayout {
+                            x: 72px;
+                            width: parent.width - self.x - 14px;
+                            alignment: center;
+                            Line {
+                                title: root.name;
+                                info: Devices.playing;
+                            }
+                        }
+                    }
+                }
+                Rectangle { height: 22px; }
+                Heading { text: Strings.player-volume; }
+                Rectangle { height: 6px; }
+                Slider {
+                    height: 44px;
+                    label: Strings.player-volume;
+                    value: Player.volume;
+                    live: true;
+                    changed(v) => { Player.set-volume(v); }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,210 @@
+//! Выдуманный каталог с макетов.
+
+use kamerton_core::{ArtistRef, Artwork, ArtworkSize, Collection, Kind, LyricLine, Lyrics, MediaId, Shelf, Track};
+
+/// Название, исполнитель, длина в секундах, обложка.
+const TRACKS: [(&str, &str, u64, &str); 9] = [
+    ("Выше тона", "Ночная смена", 194, "fork"),
+    ("Кислотный май", "Лимонад 95", 168, "lime"),
+    ("Три волны", "Берег слышит", 221, "blue"),
+    ("Сердце 220", "Ток", 160, "pink"),
+    ("Семь полос", "Тише едешь", 245, "violet"),
+    ("Полдень", "Южный двор", 202, "sun"),
+    ("Без света", "Ночная смена", 182, "fork"),
+    ("Берегом", "Берег слышит", 235, "blue"),
+    ("Искра", "Ток", 178, "pink"),
+];
+
+const LYRICS: [&[&str]; 3] = [
+    &[
+        "Город гудит на одной струне",
+        "Я настраиваю тишину",
+        "Громче, пока дрожит стекло",
+        "Выше тона, чем я могу",
+        "Держи эту ноту, держи",
+        "Пусть она рвётся наружу",
+        "Мы звучим, когда всё молчит",
+        "Выше тона, ещё на полтона",
+        "И город поёт нам в ответ",
+    ],
+    &[
+        "Зелёный свет на весь квартал",
+        "Май начинается с баса",
+        "Кто-то танцует на крыше",
+        "Кто-то забыл, где живёт",
+        "Кислотный май, не выключай",
+        "Мы ещё не всё сказали",
+        "Солнце встаёт слишком рано",
+        "Дай нам ещё один круг",
+        "Кислотный май, не выключай",
+    ],
+    &[
+        "Первая смоет следы",
+        "Вторая вернёт имена",
+        "Третья накроет с головой",
+        "И станет слышно до дна",
+        "Дыши, пока держит вода",
+        "Считай до трёх и ныряй",
+        "Мы звук без берегов",
+        "Три волны, и опять тишина",
+        "Дыши, пока держит вода",
+    ],
+];
+
+fn art(name: &str) -> Artwork {
+    Artwork(vec![ArtworkSize { url: format!("demo:{name}"), width: 900 }])
+}
+
+fn artist_id(service: &str, name: &str) -> MediaId {
+    MediaId::new(service, Kind::Artist, name)
+}
+
+pub fn track(service: &str, index: usize) -> Track {
+    let (title, artist, seconds, cover) = TRACKS[index % TRACKS.len()];
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1_798_500_000, |d| d.as_secs() as i64);
+    let days_ago = match index % 6 {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3 => 12,
+        4 => 45,
+        _ => 180,
+    };
+    Track {
+        id: MediaId::new(service, Kind::Track, format!("{index}")),
+        title: title.into(),
+        artists: vec![ArtistRef { name: artist.into(), id: Some(artist_id(service, artist)) }],
+        album: Some("Выше тона".into()),
+        album_id: Some(MediaId::new(service, Kind::Album, "Выше тона")),
+        duration_ms: Some(seconds * 1000),
+        added_at: Some(now - days_ago * 86_400),
+        artwork: art(cover),
+        url: Some(format!("https://example.org/{service}/{index}")),
+    }
+}
+
+/// Длинный список для замера памяти: у каждого трека своя картинка.
+pub fn long_list(service: &str, count: usize) -> Vec<Track> {
+    (0..count)
+        .map(|i| {
+            let mut t = track(service, i);
+            t.artwork = art(&format!("{}#{i}", TRACKS[i % TRACKS.len()].3));
+            t
+        })
+        .collect()
+}
+
+/// Все треки, начиная с указанного.
+pub fn tracks_from(service: &str, first: usize) -> Vec<Track> {
+    (0..TRACKS.len()).map(|i| track(service, (first + i) % TRACKS.len())).collect()
+}
+
+pub fn lyrics(track: &Track) -> Option<Lyrics> {
+    let lines = LYRICS.get(track.id.raw.parse::<usize>().ok()?)?;
+    let length = track.duration_ms?;
+    Some(Lyrics {
+        lines: lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| LyricLine { at_ms: Some((i as u64 * length).div_ceil(lines.len() as u64)), text: (*text).into() })
+            .collect(),
+        source: "демо".into(),
+    })
+}
+
+pub fn collection(service: &str, kind: Kind, title: &str, subtitle: &str, count: u32, cover: &str) -> Collection {
+    Collection {
+        id: MediaId::new(service, kind, title),
+        title: title.into(),
+        subtitle: subtitle.into(),
+        track_count: (count > 0).then_some(count),
+        artwork: art(cover),
+        url: None,
+    }
+}
+
+fn playlist(service: &str, title: &str, count: u32, cover: &str) -> Collection {
+    collection(service, Kind::Playlist, title, "", count, cover)
+}
+
+pub fn home(service: &str) -> Vec<Shelf> {
+    let items = if service == "spotify" {
+        vec![
+            collection(service, Kind::Playlist, "Ночью вслух", "30 треков, 1 ч 52 мин. Тише едешь, Ночная смена, Ток", 30, "violet"),
+            playlist(service, "На репите", 24, "pink"),
+            playlist(service, "Кислота", 18, "lime"),
+            playlist(service, "Море рядом", 41, "blue"),
+            playlist(service, "До рассвета", 33, "sun"),
+        ]
+    } else {
+        vec![
+            collection(service, Kind::Playlist, "До рассвета", "42 трека, 2 ч 31 мин. Южный двор, Берег слышит, Ток", 42, "sun"),
+            playlist(service, "Живьём", 12, "fork"),
+            playlist(service, "Волны", 27, "blue"),
+            playlist(service, "Семь полос", 9, "violet"),
+            playlist(service, "Ток", 36, "pink"),
+        ]
+    };
+    vec![
+        Shelf::collections("@shelf-recent", items),
+        Shelf::tracks("@shelf-mix", tracks_from(service, 0).into_iter().take(5).collect()),
+    ]
+}
+
+pub fn playlists(service: &str) -> Vec<Collection> {
+    let list: [(&str, u32, &str); 6] = if service == "spotify" {
+        [
+            ("Любимое", 9, "fork"),
+            ("Дорога", 31, "blue"),
+            ("Громко", 22, "pink"),
+            ("Утро", 16, "sun"),
+            ("Ночью вслух", 30, "violet"),
+            ("Кислота", 18, "lime"),
+        ]
+    } else {
+        [
+            ("Понравилось", 9, "pink"),
+            ("Каверы", 14, "violet"),
+            ("Зелёный свет", 25, "lime"),
+            ("Концерты", 12, "fork"),
+            ("Волны", 27, "blue"),
+            ("До рассвета", 42, "sun"),
+        ]
+    };
+    list.iter().map(|&(title, count, cover)| playlist(service, title, count, cover)).collect()
+}
+
+pub fn albums(service: &str) -> Vec<Collection> {
+    [
+        ("Выше тона", "Ночная смена", "fork"),
+        ("Три волны", "Берег слышит", "blue"),
+        ("Полдень", "Южный двор", "sun"),
+        ("Семь полос", "Тише едешь", "violet"),
+    ]
+    .iter()
+    .map(|&(title, artist, cover)| collection(service, Kind::Album, title, artist, 0, cover))
+    .collect()
+}
+
+pub fn artists(service: &str) -> Vec<Collection> {
+    [
+        ("Ночная смена", 2, "fork"),
+        ("Берег слышит", 2, "blue"),
+        ("Ток", 2, "pink"),
+        ("Лимонад 95", 1, "lime"),
+        ("Тише едешь", 1, "violet"),
+        ("Южный двор", 1, "sun"),
+    ]
+    .iter()
+    .map(|&(name, count, cover)| Collection { id: artist_id(service, name), ..collection(service, Kind::Artist, name, "", count, cover) })
+    .collect()
+}
+
+pub fn artist_albums(service: &str, name: &str) -> Vec<Collection> {
+    let album = |title: &str, year: &str, cover: &str| collection(service, Kind::Album, title, year, 0, cover);
+    if name == "Ночная смена" {
+        vec![album("Выше тона", "2026", "fork"), album("Без света", "2024", "violet"), album("Ночная", "2023", "sun")]
+    } else {
+        Vec::new()
+    }
+}

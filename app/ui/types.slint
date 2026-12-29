@@ -1,0 +1,88 @@
+// Типы, которыми контроллер и интерфейс обмениваются.
+
+export enum Screen { start, login, home, search, library, collection, queue, devices, settings }
+export enum PageStatus { ready, loading, offline, error, outdated }
+export enum ErrorKind {
+    auth, premium, unavailable, rate-limited, offline, outdated, service-changed, unsupported, invalid, other,
+}
+export enum ErrorFix { none, retry, login, update, settings, back }
+export enum RowKind {
+    hero, section, cards, track, queue-item, now-playing, header, artist-hit, recent, message, more, tools,
+}
+export enum LyricsState { hidden, loading, missing, synced, plain }
+export enum LoginFieldKind { none, text, secret, file }
+
+export struct CardData {
+    key: int,
+    title: string,
+    info: string,
+    cover: int,
+    round: bool,
+}
+
+export struct ArtistLink {
+    name: string,
+    // Есть своя страница.
+    link: bool,
+}
+
+export struct TrackData {
+    // Идентификатор трека, чтобы строка сама узнавала, играет ли она.
+    id: string,
+    index: int,
+    title: string,
+    artist: string,
+    artists: [ArtistLink],
+    // По названию можно перейти в альбом.
+    album: bool,
+    album-name: string,
+    added: string,
+    length: string,
+    cover: int,
+    liked: bool,
+    blocked: bool,
+}
+
+export struct Row {
+    kind: RowKind,
+    title: string,
+    info: string,
+    cover: int,
+    round: bool,
+    boxed: bool,
+    flag: bool,
+    index: int,
+    track: TrackData,
+    cards: [CardData],
+    color: color,
+}
+
+export struct PlaylistItem {
+    key: int,
+    title: string,
+    info: string,
+    cover: int,
+    round: bool,
+    pinned: bool,
+}
+
+export struct BlockedItem {
+    id: string,
+    name: string,
+    artist: bool,
+}
+
+export struct ChipItem {
+    title: string,
+    token: string,
+    active: bool,
+}
+
+export struct ServiceRow {
+    id: string,
+    name: string,
+    info: string,
+    hint: string,
+    active: bool,
+    signed-in: bool,
+}

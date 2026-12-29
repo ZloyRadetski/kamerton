@@ -1,0 +1,552 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, PillButton, Cover, Slider, Label, LinkText, ArtistLinks } from "widgets.slint";
+import { LyricsState, Screen } from "types.slint";
+import { Strings } from "strings.slint";
+import { Nav, Player } from "state.slint";
+
+component Lyrics inherits Rectangle {
+    in property <length> font-size;
+    in property <length> line-height;
+    private property <bool> synced: Player.lyrics-state == LyricsState.synced;
+    private property <length> target;
+    clip: true;
+    // Высота кратна строке, чтобы снизу не торчала половина.
+    view := Flickable {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: root.synced ? max(root.line-height, floor(parent.height / root.line-height) * root.line-height) : parent.height;
+        content-width: self.width;
+        content-height: max(self.height, column.preferred-height);
+        animate content-y { duration: 240ms; easing: ease-out; }
+        column := VerticalLayout {
+            alignment: start;
+            width: view.width;
+            for text[i] in Player.lyrics: Rectangle {
+                private property <bool> current: root.synced && i == Player.line;
+                private property <length> at: self.current ? self.y : -1px;
+                changed at => {
+                    if self.at >= 0 { root.target = self.at; }
+                }
+                init => {
+                    if self.current { root.target = self.y; }
+                }
+                min-height: root.line-height;
+                VerticalLayout {
+                    alignment: center;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    Text {
+                        text: text;
+                        color: current ? Theme.text : root.synced ? Theme.faded : Theme.soft;
+                        font-size: root.font-size;
+                        font-weight: 700;
+                        letter-spacing: self.font-size * -0.01;
+                        wrap: word-wrap;
+                    }
+                }
+                if root.synced: TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { Player.line-clicked(i); }
+                }
+            }
+            if Player.lyrics-state == LyricsState.synced || Player.lyrics-state == LyricsState.plain: Label {
+                height: self.preferred-height + 16px;
+                text: Player.lyrics-source;
+                color: Theme.faded;
+                font-size: 12px;
+            }
+        }
+    }
+    // Прокрутка кратна строке; подпись источника внизу сама по себе прокрутку не включает.
+    property <length> end: ceil(max(0px, view.content-height - view.height - 32px) / self.line-height) * self.line-height;
+    property <length> offset: max(0px, min(self.target - self.line-height, self.end));
+    changed offset => {
+        if self.synced { view.content-y = -self.offset; }
+    }
+    property <string> track: Player.id;
+    changed track => {
+        self.target = 0px;
+        view.content-y = 0px;
+    }
+    if Player.lyrics-state == LyricsState.missing: Label {
+        x: 0;
+        y: 0;
+        height: root.line-height;
+        width: parent.width;
+        text: Strings.player-no-lyrics;
+        font-size: 15px;
+    }
+}
+
+// Одна скруглённая коробка: название, перемотка, кнопки и текст.
+export component ControlBox inherits Rectangle {
+    in property <length> title-size: 23px;
+    in property <length> lyrics-size: 18px;
+    in property <length> lyrics-row: 38px;
+    in property <bool> with-thumb;
+    in property <bool> expandable: true;
+    in property <bool> expanded;
+    // Снизу в боковой панели под коробкой лежат кнопки очереди и устройств.
+    in property <length> footer;
+    // Место в шапке под кнопку, которую ставит владелец коробки.
+    in property <length> reserved;
+    private property <bool> words: Player.lyrics-state != LyricsState.hidden;
+    background: Theme.panel;
+    border-radius: 20px;
+    clip: true;
+
+    head := Rectangle {
+        x: 16px;
+        y: 16px;
+        width: parent.width - 32px;
+        height: max(root.with-thumb ? 52px : 0px, root.title-size * 1.28 + 20px);
+        if root.with-thumb: Cover {
+            x: 0;
+            y: (parent.height - self.height) / 2;
+            width: 52px;
+            height: 52px;
+            radius: 12px;
+            cover: Player.cover;
+        }
+        VerticalLayout {
+            x: root.with-thumb ? 64px : 0px;
+            width: parent.width - self.x - buttons.preferred-width - root.reserved - 12px;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                alignment: start;
+                LinkText {
+                    text: Player.title;
+                    enabled: Player.album;
+                    ink: Theme.text;
+                    font-size: root.with-thumb ? 19px : root.title-size;
+                    font-weight: 700;
+                    letter-spacing: self.font-size * -0.025;
+                    clicked => { Player.link(-1); }
+                }
+            }
+            ArtistLinks {
+                artists: Player.artists;
+                font-size: 15px;
+                font-weight: 400;
+                clicked(n) => { Player.link(n); }
+            }
+        }
+        buttons := HorizontalLayout {
+            x: parent.width - self.preferred-width;
+            y: (parent.height - 44px) / 2;
+            width: self.preferred-width;
+            height: 44px;
+            spacing: 12px;
+            if root.expandable && root.words: RoundButton {
+                icon: root.expanded ? Icons.collapse : Icons.expand;
+                background: Theme.raised;
+                label: root.expanded ? Strings.player-collapse-lyrics : Strings.player-expand-lyrics;
+                clicked => { Nav.toggle-lyrics-size(); }
+            }
+            if !root.expandable && Nav.player-open: RoundButton {
+                icon: Icons.collapse;
+                background: Theme.raised;
+                label: Strings.player-collapse;
+                clicked => { Nav.open-player(false); }
+            }
+            if Player.can-like: RoundButton {
+                icon: Icons.heart;
+                filled: Player.liked;
+                icon-color: Player.liked ? Theme.accent : Theme.text;
+                background: Theme.raised;
+                label: Player.liked ? Strings.player-remove-liked : Strings.player-add-liked;
+                accessible-checkable: true;
+                accessible-checked: Player.liked;
+                clicked => { Player.like(); }
+            }
+        }
+    }
+    seek := Slider {
+        x: 16px;
+        y: head.y + head.height + 14px;
+        width: parent.width - 32px;
+        label: Strings.player-seek;
+        value: Player.progress;
+        changed(v) => { Player.seek(v); }
+    }
+    times := Rectangle {
+        x: 16px;
+        y: seek.y + seek.height + 4px;
+        width: parent.width - 32px;
+        height: 16px;
+        Label {
+            x: 0;
+            width: self.preferred-width;
+            text: Player.position-text;
+            font-size: 13px;
+        }
+        Label {
+            x: parent.width - self.width;
+            width: self.preferred-width;
+            text: Player.length-text;
+            font-size: 13px;
+        }
+    }
+    transport := HorizontalLayout {
+        x: 6px;
+        y: times.y + times.height + 2px;
+        width: parent.width - 12px;
+        height: 64px;
+        alignment: space-between;
+        VerticalLayout {
+            alignment: center;
+            RoundButton {
+                size: 48px;
+                icon: Icons.shuffle;
+                icon-size: 21px;
+                icon-color: Player.shuffle ? Theme.accent : Theme.text;
+                label: Strings.player-shuffle;
+                accessible-checkable: true;
+                accessible-checked: Player.shuffle;
+                clicked => { Player.toggle-shuffle(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            RoundButton {
+                size: 48px;
+                icon: Icons.previous;
+                icon-size: 24px;
+                filled: true;
+                weight: 1.6;
+                label: Strings.player-previous;
+                clicked => { Player.previous(); }
+            }
+        }
+        RoundButton {
+            size: 64px;
+            icon: Player.playing ? Icons.pause : Icons.play;
+            icon-size: 28px;
+            filled: true;
+            weight: 1.6;
+            icon-color: #000000;
+            background: Theme.accent;
+            ring: #000000;
+            label: Player.playing ? Strings.action-pause : Strings.action-play;
+            clicked => { Player.toggle(); }
+        }
+        VerticalLayout {
+            alignment: center;
+            RoundButton {
+                size: 48px;
+                icon: Icons.next;
+                icon-size: 24px;
+                filled: true;
+                weight: 1.6;
+                label: Strings.player-next;
+                clicked => { Player.next(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 48px;
+                height: 48px;
+                RoundButton {
+                    size: 48px;
+                    icon: Icons.repeat;
+                    icon-size: 21px;
+                    icon-color: Player.repeat != 0 ? Theme.accent : Theme.text;
+                    label: Player.repeat == 0 ? Strings.player-repeat-off
+                        : Player.repeat == 1 ? Strings.player-repeat-all : Strings.player-repeat-one;
+                    clicked => { Player.cycle-repeat(); }
+                }
+                if Player.repeat == 2: Text {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    text: "1";
+                    color: Theme.accent;
+                    font-size: 8px;
+                    font-weight: 700;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+    if root.words && self.height - transport.y - transport.height - 8px - self.footer >= root.lyrics-row: Lyrics {
+        x: 16px;
+        y: transport.y + transport.height + 8px;
+        width: parent.width - 32px;
+        height: parent.height - self.y - root.footer - 4px;
+        font-size: root.lyrics-size;
+        line-height: root.lyrics-row;
+    }
+    @children
+}
+
+export component PhonePlayer inherits Rectangle {
+    in property <bool> open: true;
+    private property <float> t: root.open ? 1.0 : 0.0;
+    animate t { duration: 320ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    out property <bool> shown: root.open || root.t > 0.005;
+    private property <bool> expanded: Nav.lyrics-expanded;
+    private property <length> art: max(0px, min(self.width - 24px, self.height - 60px - 24px - 270px));
+    private property <length> box-y: root.expanded || root.art < 80px ? 60px : 60px + root.art + 12px;
+    private property <length> from-x: 16px;
+    private property <length> from-y: self.height - 122px;
+    private property <length> to-x: (self.width - root.art) / 2;
+    clip: true;
+
+    Rectangle {
+        visible: root.shown;
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+        opacity: root.t;
+        TouchArea { enabled: root.open; }
+    }
+
+    // Верхняя панель плавно проявляется при раскрытии.
+    Rectangle {
+        visible: root.shown;
+        x: 0;
+        y: -14px * (1 - root.t);
+        width: parent.width;
+        height: 60px;
+        opacity: root.t;
+        RoundButton {
+            x: 12px;
+            y: 8px;
+            icon: Icons.chevron-down;
+            icon-size: 22px;
+            background: Theme.panel;
+            label: Strings.player-collapse;
+            clicked => { Nav.open-player(false); }
+        }
+        VerticalLayout {
+            x: 64px;
+            y: 0;
+            width: root.expanded ? parent.width - 128px : parent.width - self.x - 116px;
+            height: 60px;
+            alignment: center;
+            Text {
+                height: 20px;
+                text: Nav.context;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 600;
+                overflow: elide;
+                horizontal-alignment: root.expanded ? center : left;
+            }
+            Text {
+                height: 16px;
+                text: Nav.service-name;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 500;
+                overflow: elide;
+                horizontal-alignment: root.expanded ? center : left;
+            }
+        }
+        if !root.expanded: RoundButton {
+            x: parent.width - 108px;
+            y: 8px;
+            icon: Icons.queue;
+            background: Theme.panel;
+            label: Strings.nav-queue;
+            clicked => { Nav.go(Screen.queue); }
+        }
+        RoundButton {
+            x: parent.width - 56px;
+            y: 8px;
+            icon: Icons.devices;
+            background: Theme.panel;
+            label: Strings.nav-devices;
+            clicked => { Nav.go(Screen.devices); }
+        }
+    }
+
+    // Обложка плавно вырастает из миниатюры мини-плеера снизу слева в центр экрана.
+    if !root.expanded && root.art >= 80px: Cover {
+        visible: root.shown;
+        x: root.from-x + (root.to-x - root.from-x) * root.t;
+        y: root.from-y + (60px - root.from-y) * root.t;
+        width: 52px + (root.art - 52px) * root.t;
+        height: 52px + (root.art - 52px) * root.t;
+        radius: 18px + 2px * root.t;
+        art-size: root.art;
+        cover: Player.cover;
+    }
+
+    ControlBox {
+        visible: root.shown;
+        x: 12px;
+        y: root.box-y + (parent.height - root.box-y) * (1 - root.t);
+        width: parent.width - 24px;
+        height: parent.height - root.box-y - 12px;
+        opacity: root.t;
+        with-thumb: root.expanded;
+        expanded: root.expanded;
+        lyrics-size: root.expanded ? 21px : 18px;
+        lyrics-row: root.expanded ? 58px : 38px;
+    }
+}
+
+export component DesktopPlayer inherits Rectangle {
+    in property <bool> open: true;
+    private property <float> t: root.open ? 1.0 : 0.0;
+    animate t { duration: 340ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    out property <bool> shown: root.open || root.t > 0.005;
+    private property <length> art: max(0px, min(self.height - 32px, self.width - 32px - 12px - 360px));
+    // Исходное положение и размер миниатюры: боковой плеер справа или нижняя полоса.
+    private property <length> side-art: max(80px, min(372px, self.height - 416px));
+    private property <length> from-size: Nav.side-player ? root.side-art : 52px;
+    private property <length> from-x: Nav.side-player ? self.width - 396px + (396px - root.side-art) / 2 : 212px + 24px;
+    private property <length> from-y: Nav.side-player ? 12px : self.height - 76px;
+    private property <length> to-y: (self.height - root.art) / 2;
+    clip: true;
+
+    Rectangle {
+        visible: root.shown;
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+        opacity: root.t;
+        TouchArea { enabled: root.open; }
+    }
+
+    // Обложка перелетает и увеличивается из миниатюры бокового или нижнего плеера.
+    Cover {
+        visible: root.shown;
+        x: root.from-x + (16px - root.from-x) * root.t;
+        y: root.from-y + (root.to-y - root.from-y) * root.t;
+        width: root.from-size + (root.art - root.from-size) * root.t;
+        height: root.from-size + (root.art - root.from-size) * root.t;
+        radius: (Nav.side-player ? 20px : 18px) + (Nav.side-player ? 0px : 2px) * root.t;
+        art-size: root.art;
+        cover: Player.cover;
+    }
+
+    ControlBox {
+        visible: root.shown;
+        x: 16px + root.art + 12px + 36px * (1 - root.t);
+        y: 16px;
+        width: parent.width - (16px + root.art + 12px) - 16px;
+        height: parent.height - 32px;
+        opacity: root.t;
+        title-size: 30px;
+        lyrics-size: 27px;
+        lyrics-row: 58px;
+        expandable: false;
+    }
+}
+
+// Правая колонка на широком окне.
+export component SidePlayer inherits Rectangle {
+    in property <bool> hide-cover;
+    private property <length> art: max(0px, min(self.width - 24px, self.height - 36px - 380px));
+    Rectangle {
+        x: 0;
+        width: 1px;
+        background: Theme.line;
+    }
+    if root.art >= 80px: Cover {
+        visible: !root.hide-cover;
+        x: (parent.width - self.width) / 2;
+        y: 12px;
+        width: root.art;
+        height: root.art;
+        radius: 20px;
+        cover: Player.cover;
+    }
+    ControlBox {
+        x: 12px;
+        y: root.art >= 80px ? 12px + root.art + 12px : 12px;
+        width: parent.width - 24px;
+        height: parent.height - self.y - 12px;
+        footer: 56px + 8px;
+        expandable: false;
+        reserved: 56px;
+        RoundButton {
+            x: parent.width - 16px - 44px - (Player.can-like ? 56px : 0px);
+            y: 16px + (50px - 44px) / 2;
+            icon: Icons.expand;
+            background: Theme.raised;
+            label: Strings.player-expand;
+            clicked => { Nav.open-player(true); }
+        }
+        HorizontalLayout {
+            x: 16px;
+            y: parent.height - 56px;
+            width: parent.width - 32px;
+            height: 44px;
+            spacing: 8px;
+            for item in [
+                { title: Strings.nav-queue, icon: Icons.queue, to: Screen.queue },
+                { title: Strings.nav-devices, icon: Icons.devices, to: Screen.devices },
+            ]: PillButton {
+                horizontal-stretch: 1;
+                preferred-width: 0;
+                height: 44px;
+                text: item.title;
+                icon: item.icon;
+                font-size: 14px;
+                weight: 600;
+                background: Theme.raised;
+                clicked => { Nav.go(item.to); }
+            }
+        }
+    }
+}
+
+// Мини-плеер: открывает полный, справа пауза.
+export component MiniPlayer inherits Rectangle {
+    in property <bool> hide-cover;
+    height: 52px;
+    Press {
+        x: 0;
+        width: parent.width - 64px;
+        border-radius: 14px;
+        label: Strings.open-player-track(Player.title);
+        clicked => { Nav.open-player(true); }
+        Cover {
+            visible: !root.hide-cover;
+            x: 0;
+            width: 52px;
+            height: 52px;
+            radius: 18px;
+            cover: Player.cover;
+        }
+        VerticalLayout {
+            x: 64px;
+            width: parent.width - self.x;
+            alignment: center;
+            Text {
+                height: 20px;
+                text: Player.title;
+                color: Theme.text;
+                font-size: 15px;
+                font-weight: 700;
+                overflow: elide;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            Label {
+                height: 20px;
+                text: Player.artist;
+                accessible-role: none;
+            }
+        }
+    }
+    RoundButton {
+        x: parent.width - self.width;
+        size: 52px;
+        icon: Player.playing ? Icons.pause : Icons.play;
+        icon-size: 24px;
+        filled: true;
+        weight: 1.6;
+        icon-color: #000000;
+        background: Theme.accent;
+        ring: #000000;
+        label: Player.playing ? Strings.action-pause : Strings.action-play;
+        clicked => { Player.toggle(); }
+    }
+}

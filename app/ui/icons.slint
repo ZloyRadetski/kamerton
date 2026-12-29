@@ -1,0 +1,67 @@
+export global Icons {
+    out property <string> chevron-down: "M6 9.5l6 6 6-6";
+    out property <string> chevron-right: "M9 5l7 7-7 7";
+    out property <string> queue: "M4 6h16M4 12h10M4 18h7M17 12v8l5-4z";
+    out property <string> devices: "M3 5h12v9H3zM6 18h6M17 10h5v10h-5z";
+    out property <string> home: "M4 11l8-7 8 7v9h-5v-6H9v6H4z";
+    out property <string> search: "M10.5 17.5a7 7 0 1 0 0-14a7 7 0 0 0 0 14zM15.7 15.7L21 21";
+    out property <string> library: "M4 4v16M9 4v16M14 4.5l5.5 15";
+    out property <string> settings: "M4 7h9M19 7h1M4 17h1M11 17h9M16 4.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5zM8 14.5a2.5 2.5 0 1 0 0 5a2.5 2.5 0 0 0 0-5z";
+    out property <string> heart: "M12 20.3C5.2 15.6 3 12.2 3 8.9C3 6.1 5.1 4 7.7 4c1.8 0 3.4 1 4.3 2.6C12.9 5 14.5 4 16.3 4C18.9 4 21 6.1 21 8.9c0 3.3-2.2 6.7-9 11.4z";
+    out property <string> shuffle: "M3 7h3.5c5 0 6 10 11 10H21M3 17h3.5c1.7 0 2.9-1.1 3.9-2.6M13.6 9.6C14.6 8.1 15.8 7 17.5 7H21M18.5 4L21.5 7l-3 3M18.5 14l3 3-3 3";
+    out property <string> previous: "M5 5v14M19 5v14L8.5 12z";
+    out property <string> next: "M19 5v14M5 5v14l10.5-7z";
+    out property <string> play: "M8 5v14l11-7z";
+    out property <string> pause: "M7 5h3v14H7zM14 5h3v14h-3z";
+    out property <string> repeat: "M17 2.5l3 3-3 3M4 11.5v-2a4 4 0 0 1 4-4h12M7 21.5l-3-3 3-3M20 12.5v2a4 4 0 0 1-4 4H4";
+    out property <string> expand: "M14 10l6-6M15 4h5v5M10 14l-6 6M4 15v5h5";
+    out property <string> collapse: "M20 4l-6 6M14 5v5h5M4 20l6-6M5 14h5v5";
+    out property <string> back: "M15 5l-7 7 7 7";
+    out property <string> close: "M6 6l12 12M18 6L6 18";
+    out property <string> pin: "M9 3h6l-1 7 4 4H6l4-4zM12 14v7";
+    out property <string> clock: "M12 7v5l3.5 2M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18z";
+    out property <string> more: "M4.7 12h.6M11.7 12h.6M18.7 12h.6";
+    out property <string> play-next: "M4 6h16M4 12h8M4 18h8M17 11v8M13 15h8";
+    out property <string> plus: "M12 5v14M5 12h14";
+    out property <string> person: "M12 11.5a4 4 0 1 0 0-8a4 4 0 0 0 0 8zM4.5 20.5c.6-4 3.5-6 7.5-6s6.900 2 7.5 6";
+    out property <string> external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6";
+    out property <string> up: "M12 19V5M6 11l6-6 6 6";
+    out property <string> grip: "M5 9h14M5 15h14";
+    out property <string> block: "M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18zM5.6 5.6l12.8 12.8";
+    out property <string> radio: "M12 12a2 2 0 1 0 0-.01M8.5 8.5a5 5 0 0 0 0 7M15.5 8.5a5 5 0 0 1 0 7M5.6 5.6a9 9 0 0 0 0 12.8M18.4 5.6a9 9 0 0 1 0 12.8";
+    out property <string> spark: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM18.5 15l.7 2L21 17.7l-1.8.7-.7 2-.7-2L16 17.7l1.8-.7z";
+    out property <string> offline: "M3 3l18 18M8.5 15.5a5 5 0 0 1 7 0M5 12a10 10 0 0 1 5-2.8M14.5 9.3A10 10 0 0 1 19 12M2 8.5a15 15 0 0 1 4.5-2.8M10.500 4.600A15 15 0 0 1 22 8.500M11.8 19h.4";
+    out property <string> alert: "M12 7v6M11.8 17h.4M12 21a9 9 0 1 0 0-18a9 9 0 0 0 0 18z";
+    out property <string> phone: "M7 3h10v18H7zM11 18h2";
+    out property <string> computer: "M3 5h18v11H3zM9 20h6M12 16v4";
+}
+
+export component Icon inherits Path {
+    in property <length> size: 20px;
+    // Толщина штриха в единицах сетки 24×24.
+    in property <float> weight: 2;
+    in property <color> color: #ffffff;
+    in property <bool> filled;
+    width: size;
+    height: size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: color;
+    stroke-width: weight * size / 24;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    fill: filled ? color : transparent;
+}
+
+// Знак Kamerton из kamerton_logo.svg.
+export component Logo inherits Path {
+    in property <length> size: 28px;
+    height: size;
+    width: size * 220 / 448;
+    viewbox-x: 146;
+    viewbox-y: 72;
+    viewbox-width: 220;
+    viewbox-height: 448;
+    fill: #ffffff;
+    commands: "M289.963 351.987L303.497 83.339C303.549 82.3247 303.831 81.3357 304.321 80.447C304.811 79.5584 305.497 78.7935 306.327 78.2105C307.156 77.6275 308.107 77.2418 309.107 77.0826C310.107 76.9234 311.131 76.995 312.099 77.2919C328.212 82.2375 343.604 89.2921 357.877 98.2732C358.888 98.9092 359.711 99.806 360.258 100.87C360.806 101.934 361.058 103.125 360.989 104.32L342.651 418.546C342.592 419.553 342.307 420.533 341.817 421.414C341.326 422.295 340.643 423.053 339.819 423.631C325.319 433.807 309.097 441.257 291.943 445.621C290.537 445.978 289.286 446.785 288.379 447.92C287.472 449.055 286.959 450.455 286.918 451.909L285.326 511.5C285.28 512.411 284.666 513.282 283.594 513.956C282.522 514.63 281.063 515.062 279.482 515.174C263.886 516.275 248.114 516.275 232.518 515.174C230.937 515.062 229.478 514.63 228.406 513.956C227.334 513.282 226.72 512.411 226.674 511.5L225.082 451.909C225.041 450.455 224.528 449.055 223.621 447.92C222.714 446.785 221.463 445.978 220.058 445.621C202.903 441.257 186.681 433.807 172.181 423.631C171.357 423.053 170.674 422.295 170.183 421.414C169.693 420.533 169.408 419.553 169.349 418.546L151.011 104.32C150.942 103.125 151.195 101.934 151.742 100.87C152.289 99.806 153.112 98.9092 154.123 98.2732C168.396 89.2921 183.788 82.2375 199.901 77.2919C200.869 76.995 201.893 76.9234 202.893 77.0826C203.893 77.2418 204.844 77.6275 205.673 78.2105C206.503 78.7935 207.189 79.5584 207.679 80.447C208.169 81.3357 208.451 82.3247 208.503 83.339L222.037 351.987C222.493 360.711 226.27 368.927 232.589 374.94C238.909 380.954 247.288 384.306 256 384.306C264.712 384.306 273.091 380.954 279.411 374.94C285.73 368.927 289.507 360.711 289.963 351.987Z";
+}

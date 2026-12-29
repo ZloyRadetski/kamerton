@@ -1,0 +1,17 @@
+[package]
+name = "kamerton-player"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kamerton-core.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4", "mp3", "flac", "wav", "pcm"] }
+cpal = "0.18"
+rtrb = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+bytes = "1"

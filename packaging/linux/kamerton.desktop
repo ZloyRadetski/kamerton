@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Kamerton
+GenericName=Music Player
+GenericName[ru]=Музыкальный плеер
+Comment=One player for your music services
+Comment[ru]=Один плеер для твоих музыкальных сервисов
+Exec=kamerton
+Icon=kamerton
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=kamerton

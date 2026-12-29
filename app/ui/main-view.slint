@@ -1,0 +1,459 @@
+// Средняя часть окна: шапка страницы и её содержимое.
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons, Logo } from "icons.slint";
+import { Press, RoundButton, PillButton, Chip, Heading, Label, Input, Switch } from "widgets.slint";
+import { RowView } from "rows.slint";
+import { SettingsView, DevicesView } from "settings.slint";
+import { Screen, PageStatus, ErrorKind, ErrorFix, RowKind } from "types.slint";
+import { Strings } from "strings.slint";
+import { Nav, Home, Page, Search, Library } from "state.slint";
+
+export component Brand inherits Rectangle {
+    in property <length> logo: 28px;
+    in property <length> font-size: 17px;
+    // Отступ и промежуток задаёт меню на компьютере, чтобы знак и слово встали в его колонки.
+    in property <length> inset: 0px;
+    in property <length> gap: 10px;
+    height: 60px;
+    HorizontalLayout {
+        alignment: start;
+        padding-left: root.inset;
+        spacing: root.gap;
+        VerticalLayout {
+            alignment: center;
+            Logo { size: root.logo; }
+        }
+        Text {
+            text: "Kamerton";
+            color: Theme.text;
+            font-family: Theme.display-font;
+            font-size: root.font-size;
+            font-weight: 700;
+            letter-spacing: self.font-size * -0.03;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component PageTitle inherits Text {
+    color: Theme.text;
+    font-size: Nav.wide ? 32px : 26px;
+    font-weight: 700;
+    letter-spacing: self.font-size * -0.025;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component SearchField inherits Rectangle {
+    height: 52px;
+    border-radius: 26px;
+    background: Theme.panel;
+    border-width: input.has-focus ? 2px : 0px;
+    border-color: #ffffff;
+    Icon {
+        x: 18px;
+        y: 16px;
+        commands: Icons.search;
+        color: Theme.dim;
+    }
+    input := Input {
+        x: 50px;
+        y: 0;
+        width: parent.width - self.x - (clear.visible ? 56px : 18px);
+        height: parent.height;
+        text <=> Search.query;
+        color: Theme.text;
+        font-size: 16px;
+        font-weight: 500;
+        single-line: true;
+        vertical-alignment: center;
+        accessible-label: Strings.nav-search;
+        accessible-placeholder-text: placeholder.text;
+        edited => { Search.edited(self.text); }
+        accepted => { Search.accepted(); }
+    }
+    placeholder := Label {
+        visible: input.text == "" && input.preedit-text == "";
+        x: input.x;
+        width: input.width;
+        height: parent.height;
+        text: Strings.search-placeholder;
+        font-size: 16px;
+        accessible-role: none;
+    }
+    clear := RoundButton {
+        visible: input.text != "";
+        x: parent.width - self.width - 6px;
+        y: 4px;
+        icon: Icons.close;
+        label: Strings.search-clear;
+        clicked => {
+            Search.query = "";
+            Search.edited("");
+            input.focus();
+        }
+    }
+    property <int> request: Search.focus-request;
+    changed request => { input.focus(); }
+    init => {
+        if Search.focus-request > 0 { input.focus(); }
+    }
+}
+
+component SearchHeader inherits VerticalLayout {
+    padding-left: Nav.wide ? 0px : 16px;
+    padding-right: Nav.wide ? 0px : 16px;
+    padding-top: Nav.wide ? 8px : 18px;
+    PageTitle {
+        height: Nav.wide ? 40px : 32px;
+        text: Strings.nav-search;
+    }
+    Rectangle { height: Nav.wide ? 14px : 12px; }
+    SearchField { }
+    if Search.has-results: VerticalLayout {
+        padding-top: 14px;
+        HorizontalLayout {
+            alignment: start;
+            spacing: 6px;
+            Chip {
+                text: Strings.search-filter-all;
+                active: Search.filter == 0;
+                clicked => { Search.set-filter(0); }
+            }
+            Chip {
+                text: Strings.search-filter-tracks;
+                active: Search.filter == 1;
+                clicked => { Search.set-filter(1); }
+            }
+            Chip {
+                text: Strings.search-filter-artists;
+                active: Search.filter == 2;
+                clicked => { Search.set-filter(2); }
+            }
+        }
+    }
+    Rectangle { height: Search.has-results ? 12px : Nav.wide ? 8px : 10px; }
+}
+
+component LibraryHeader inherits VerticalLayout {
+    padding-left: Nav.wide ? 0px : 16px;
+    padding-right: Nav.wide ? 0px : 16px;
+    padding-top: Nav.wide ? 8px : 18px;
+    PageTitle {
+        height: Nav.wide ? 40px : 32px;
+        text: Strings.nav-library;
+    }
+    Rectangle { height: Nav.wide ? 14px : 12px; }
+    HorizontalLayout {
+        alignment: start;
+        spacing: Nav.wide ? 6px : 4px;
+        for name[i] in [Strings.library-tab-playlists, Strings.library-tab-albums, Strings.library-tab-artists, Strings.library-tab-tracks]: Chip {
+            text: name;
+            pad-left: Nav.wide ? 13px : 9px;
+            pad-right: Nav.wide ? 13px : 9px;
+            font-size: Nav.wide ? 14px : 13px;
+            active: Library.tab == i;
+            clicked => { Library.set-tab(i); }
+        }
+    }
+    Rectangle { height: 12px; }
+}
+
+component BackHeader inherits Rectangle {
+    in property <string> title;
+    in property <string> action;
+    callback act();
+    private property <length> pad: Nav.wide ? 0px : 16px;
+    height: 60px;
+    back := RoundButton {
+        visible: Nav.can-go-back;
+        x: root.pad;
+        y: Nav.wide ? 0px : 8px;
+        icon: Icons.back;
+        icon-size: 22px;
+        background: Theme.panel;
+        label: Strings.nav-back;
+        clicked => { Nav.back(); }
+    }
+    if !Nav.wide && Page.can-radio && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header: RoundButton {
+        x: root.width - (Page.rows[0].index >= 0 ? (Page.rows[0].round ? 3 * self.width + 16px : 2 * self.width + 8px) : self.width) - root.pad;
+        y: back.y;
+        icon: Icons.radio;
+        background: Theme.panel;
+        label: Strings.action-radio-start;
+        clicked => { Page.page-radio(); }
+    }
+    if !Nav.wide && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header && Page.rows[0].round: RoundButton {
+        x: root.width - 2 * self.width - 8px - root.pad;
+        y: back.y;
+        icon: Icons.block;
+        background: Theme.panel;
+        icon-color: Page.page-blocked ? Theme.accent : #ffffff;
+        label: Page.page-blocked ? Strings.action-unblock-artist : Strings.action-block-artist;
+        clicked => { Page.block-page-artist(); }
+    }
+    if !Nav.wide && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header && Page.rows[0].index >= 0: RoundButton {
+        x: root.width - self.width - root.pad;
+        y: back.y;
+        icon: Icons.pin;
+        filled: Page.rows[0].boxed;
+        background: Theme.panel;
+        icon-color: Page.rows[0].boxed ? Theme.accent : #ffffff;
+        label: Page.rows[0].boxed ? Strings.action-unpin : Strings.action-pin;
+        clicked => { Page.pin(); }
+    }
+    PageTitle {
+        x: root.pad + (back.visible ? 56px : 0px);
+        y: back.y + 2px;
+        height: 40px;
+        width: parent.width - self.x - root.pad - (action-button.visible ? action-button.width + 12px : 0px);
+        text: root.title;
+        font-size: 24px;
+    }
+    action-button := PillButton {
+        visible: root.action != "";
+        x: parent.width - root.pad - self.width;
+        y: back.y;
+        width: self.preferred-width;
+        height: 44px;
+        text: root.action;
+        pad-left: 16px;
+        pad-right: 16px;
+        font-size: 14px;
+        weight: 600;
+        background: Theme.panel;
+        clicked => { root.act(); }
+    }
+}
+
+component PageList inherits ListView {
+    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+    property <int> request: Page.scroll-request;
+    changed request => { self.content-y = -Page.scroll-target; }
+    changed content-y => { Page.scrolled(-self.content-y); }
+    init => { self.content-y = -Page.scroll-target; }
+    for item in Page.rows: RowView {
+        item: item;
+    }
+}
+
+component Skeleton inherits Rectangle {
+    private property <length> pad: Nav.wide ? 0px : 16px;
+    private property <length> inner: self.width - 2 * pad;
+    private property <length> card: (inner - (Nav.columns - 1) * 12px) / Nav.columns;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-label: Strings.loading;
+    Rectangle {
+        x: root.pad;
+        y: 0;
+        width: root.inner;
+        height: Nav.wide ? 380px : 190px;
+        border-radius: Nav.wide ? 20px : 18px;
+        background: Theme.panel;
+    }
+    Rectangle {
+        x: root.pad;
+        y: (Nav.wide ? 380px : 190px) + 24px;
+        width: 120px;
+        height: 22px;
+        border-radius: 11px;
+        background: Theme.panel;
+    }
+    for i in Nav.columns * 2: Rectangle {
+        x: root.pad + mod(i, Nav.columns) * (root.card + 12px);
+        y: (Nav.wide ? 380px : 190px) + 62px + floor(i / Nav.columns) * (root.card + 76px);
+        width: root.card;
+        height: root.card + 64px;
+        border-radius: 18px;
+        background: Theme.panel;
+    }
+}
+
+export component ErrorView inherits Rectangle {
+    private property <length> pad: Nav.wide ? 0px : 16px;
+    VerticalLayout {
+        padding-left: root.pad;
+        padding-right: root.pad;
+        padding-bottom: 24px;
+        alignment: end;
+        HorizontalLayout {
+            alignment: start;
+            Rectangle {
+                width: 88px;
+                height: 88px;
+                border-radius: 44px;
+                background: Theme.accent;
+                Icon {
+                    x: 24px;
+                    y: 24px;
+                    size: 40px;
+                    color: #000000;
+                    commands: Page.error-kind == ErrorKind.offline ? Icons.offline
+                        : Page.error-kind == ErrorKind.outdated || Page.error-kind == ErrorKind.rate-limited ? Icons.clock
+                        : Icons.alert;
+                }
+            }
+        }
+        Rectangle { height: 24px; }
+        Text {
+            text: Strings.error-title(Page.error-kind);
+            color: Theme.text;
+            font-size: 30px;
+            font-weight: 700;
+            letter-spacing: self.font-size * -0.025;
+            wrap: word-wrap;
+        }
+        Rectangle { height: 10px; }
+        Text {
+            text: Strings.error-text(Page.error-kind, Page.error-detail);
+            color: Theme.soft;
+            font-size: 16px;
+            wrap: word-wrap;
+        }
+        Rectangle { height: 24px; }
+        VerticalLayout {
+            spacing: 10px;
+            max-width: 440px;
+            if Page.error-fix != ErrorFix.none: PillButton {
+                height: 56px;
+                font-size: 17px;
+                text: Strings.fix-label(Page.error-fix);
+                ink: #000000;
+                background: #ffffff;
+                clicked => { Page.fix(Page.error-fix); }
+            }
+            if Page.error-fix == ErrorFix.update || Page.error-fix == ErrorFix.login: PillButton {
+                height: 56px;
+                font-size: 17px;
+                text: Strings.fix-label(ErrorFix.settings);
+                background: Theme.raised;
+                clicked => { Page.fix(ErrorFix.settings); }
+            }
+        }
+    }
+}
+
+export component MainView inherits Rectangle {
+    private property <bool> paged: Nav.screen == Screen.home || Nav.screen == Screen.search
+        || Nav.screen == Screen.library || Nav.screen == Screen.collection || Nav.screen == Screen.queue;
+    VerticalLayout {
+        if Nav.screen == Screen.home && !Nav.wide && (Page.status == PageStatus.ready || Page.status == PageStatus.loading): HorizontalLayout {
+            padding-left: 16px;
+            Brand { }
+        }
+        if Nav.screen == Screen.home && Nav.wide: VerticalLayout {
+            padding-bottom: 14px;
+            Press {
+                height: 48px;
+                border-radius: 24px;
+                background: Theme.panel;
+                label: Strings.nav-search;
+                clicked => { Nav.go(Screen.search); }
+                Icon {
+                    x: 18px;
+                    y: 14px;
+                    commands: Icons.search;
+                    color: Theme.dim;
+                }
+                Label {
+                    x: 50px;
+                    width: parent.width - self.x;
+                    text: Strings.search-placeholder;
+                    font-size: 15px;
+                    accessible-role: none;
+                }
+            }
+        }
+        if Nav.screen == Screen.home && Home.chips.length > 0 && (Page.status == PageStatus.ready || Page.status == PageStatus.loading): Rectangle {
+            height: Nav.wide ? 48px : 46px;
+            Flickable {
+                x: Nav.wide ? 0px : 16px;
+                y: 0px;
+                width: parent.width - (Nav.wide ? 0px : 32px);
+                height: 36px;
+                content-width: chip-row.preferred-width;
+                content-height: 36px;
+                interactive: true;
+                chip-row := HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for chip in Home.chips: Chip {
+                        text: chip.title;
+                        active: chip.active;
+                        pad-left: Nav.wide ? 13px : 11px;
+                        pad-right: Nav.wide ? 13px : 11px;
+                        font-size: Nav.wide ? 14px : 13px;
+                        clicked => { Home.select-chip(chip.token); }
+                    }
+                }
+            }
+        }
+        if Nav.screen == Screen.search: SearchHeader { }
+        if Nav.screen == Screen.library: LibraryHeader { }
+        if Nav.screen == Screen.queue: BackHeader {
+            title: Strings.nav-queue;
+            action: Page.can-clear ? Strings.action-clear : "";
+            act => { Page.queue-clear(); }
+        }
+        if Nav.screen == Screen.queue && Page.can-radio: Rectangle {
+            height: Nav.wide ? 64px : 68px;
+            Press {
+                x: Nav.wide ? 8px : 16px;
+                y: 2px;
+                width: parent.width - (Nav.wide ? 16px : 32px);
+                height: parent.height - 10px;
+                border-radius: 16px;
+                background: Theme.panel;
+                label: Strings.queue-autoplay;
+                accessible-role: switch;
+                accessible-checkable: true;
+                accessible-checked: Page.autoplay;
+                clicked => { Page.toggle-autoplay(); }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: Strings.queue-autoplay;
+                            color: Theme.text;
+                            font-size: 15px;
+                            font-weight: 700;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                        Text {
+                            text: Strings.queue-autoplay-info;
+                            color: Theme.dim;
+                            font-size: 13px;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Switch { on: Page.autoplay; }
+                    }
+                }
+            }
+        }
+        if Nav.screen == Screen.devices: BackHeader { title: Strings.nav-devices; }
+        if Nav.screen == Screen.collection: BackHeader { }
+
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            if root.paged && Page.status == PageStatus.ready: PageList { }
+            if root.paged && Page.status == PageStatus.loading: Skeleton { }
+            if root.paged && (Page.status == PageStatus.offline || Page.status == PageStatus.error
+                || Page.status == PageStatus.outdated): ErrorView { }
+            if Nav.screen == Screen.settings: SettingsView { }
+            if Nav.screen == Screen.devices: DevicesView { }
+        }
+    }
+}

@@ -1,0 +1,233 @@
+// All UI text comes from locales/*.ftl via app/src/i18n.rs.
+import { ErrorKind, ErrorFix } from "types.slint";
+
+export global Strings {
+    in property <int> generation;
+
+    // Navigation
+    in property <string> nav-home;
+    in property <string> nav-search;
+    in property <string> nav-library;
+    in property <string> nav-settings;
+    in property <string> nav-queue;
+    in property <string> nav-devices;
+    in property <string> nav-back;
+    in property <string> nav-pinned;
+    in property <string> nav-playlists;
+
+    // Search & Library
+    in property <string> search-placeholder;
+    in property <string> search-clear;
+    in property <string> search-filter-all;
+    in property <string> search-filter-tracks;
+    in property <string> search-filter-artists;
+    in property <string> library-tab-playlists;
+    in property <string> library-tab-albums;
+    in property <string> library-tab-artists;
+    in property <string> library-tab-tracks;
+    in property <string> library-find-placeholder;
+
+    // Lists & Sorting
+    in property <string> list-find-label;
+    in property <string> list-find-placeholder;
+    in property <string> list-sort-order;
+    in property <string> list-sort-title;
+    in property <string> list-sort-artist;
+    in property <string> list-sort-album;
+    in property <string> list-sort-added;
+    in property <string> list-sort-duration;
+    in property <string> list-sort-recent;
+    in property <string> list-sort-author;
+    in property <string> list-loading-more;
+
+    // Actions & Menus
+    in property <string> action-play;
+    in property <string> action-listen;
+    in property <string> action-pause;
+    in property <string> action-shuffle-play;
+    in property <string> action-pin;
+    in property <string> action-unpin;
+    in property <string> action-move-up;
+    in property <string> action-move-down;
+    in property <string> action-remove-queue;
+    in property <string> action-track-actions;
+    in property <string> action-clear;
+    in property <string> action-close;
+    in property <string> action-like;
+    in property <string> action-unlike;
+    in property <string> action-play-next;
+    in property <string> action-enqueue;
+    in property <string> action-to-playlist;
+    in property <string> action-to-album;
+    in property <string> action-to-artist;
+    in property <string> menu-loading-playlists;
+    in property <string> menu-find-playlist;
+    in property <string> menu-no-playlists;
+
+    // Player
+    in property <string> player-no-lyrics;
+    in property <string> player-collapse-lyrics;
+    in property <string> player-expand-lyrics;
+    in property <string> player-collapse;
+    in property <string> player-expand;
+    in property <string> player-add-liked;
+    in property <string> player-remove-liked;
+    in property <string> player-seek;
+    in property <string> player-shuffle;
+    in property <string> player-previous;
+    in property <string> player-next;
+    in property <string> player-repeat-off;
+    in property <string> player-repeat-all;
+    in property <string> player-repeat-one;
+    in property <string> player-volume;
+
+    // Devices
+    in property <string> devices-this-phone;
+    in property <string> devices-this-pc;
+    in property <string> devices-playing-here;
+
+    // Settings
+    in property <string> settings-source;
+    in property <string> settings-source-note;
+    in property <string> settings-player;
+    in property <string> settings-tint-title;
+    in property <string> settings-tint-info;
+    in property <string> settings-words-title;
+    in property <string> settings-words-info;
+    in property <string> settings-netease-title;
+    in property <string> settings-netease-info;
+    in property <string> settings-language-title;
+    in property <string> settings-language-auto;
+    in property <string> settings-language-ru;
+    in property <string> settings-language-en;
+    in property <string> settings-close-title;
+    in property <string> settings-close-ask;
+    in property <string> settings-close-tray;
+    in property <string> settings-close-quit;
+    in property <string> settings-accounts;
+    in property <string> settings-logout;
+    in property <string> settings-logout-confirm;
+
+    // Welcome & Login
+    in property <string> welcome-title;
+    in property <string> welcome-body;
+    in property <string> login-code;
+    in property <string> login-clipboard-empty;
+    in property <string> login-paste;
+    in property <string> login-waiting;
+    in property <string> login-checking;
+    in property <string> loading;
+
+    // Errors
+    in property <string> error-auth-title;
+    in property <string> error-auth-text;
+    in property <string> error-premium-title;
+    in property <string> error-premium-text;
+    in property <string> error-unavailable-title;
+    in property <string> error-unavailable-text;
+    in property <string> error-rate-limited-title;
+    in property <string> error-rate-limited-text;
+    in property <string> error-offline-title;
+    in property <string> error-offline-text;
+    in property <string> error-outdated-title;
+    in property <string> error-outdated-text;
+    in property <string> error-service-changed-title;
+    in property <string> error-service-changed-text;
+    in property <string> error-unsupported-title;
+    in property <string> error-unsupported-text;
+    in property <string> error-invalid-title;
+    in property <string> error-invalid-text;
+    in property <string> error-other-title;
+    in property <string> error-other-text;
+    in property <string> fix-retry;
+    in property <string> fix-login;
+    in property <string> fix-update;
+    in property <string> fix-settings;
+    in property <string> fix-back;
+
+    // Close dialog
+    in property <string> close-dialog-title;
+    in property <string> close-dialog-text;
+    in property <string> close-dialog-tray;
+    in property <string> close-dialog-quit;
+    in property <string> close-dialog-cancel;
+    in property <string> close-dialog-remember;
+
+    // Radio, Autoplay & Blocklist
+    in property <string> action-radio;
+    in property <string> action-radio-start;
+    in property <string> action-related;
+    in property <string> action-block-track;
+    in property <string> action-unblock-track;
+    in property <string> action-block-artist;
+    in property <string> action-unblock-artist;
+    in property <string> action-undo;
+    in property <string> queue-autoplay;
+    in property <string> queue-autoplay-info;
+    in property <string> settings-blocklist;
+    in property <string> settings-blocklist-featured-title;
+    in property <string> settings-blocklist-featured-info;
+    in property <string> settings-blocklist-empty;
+    in property <string> settings-blocklist-unblock;
+
+    // Parameterized formatters (generation argument ensures reactivity on language switch).
+    pure callback fmt-listen-card(int, string) -> string;
+    pure callback fmt-connect(int, string) -> string;
+    pure callback fmt-logout(int, string) -> string;
+    pure callback fmt-open-player(int, string) -> string;
+    pure callback fmt-login-step(int, string, int, int) -> string;
+    pure callback fmt-pasted(int, int) -> string;
+    pure callback fmt-rate-wait(int, string) -> string;
+
+    public pure function listen-card(title: string) -> string {
+        root.fmt-listen-card(root.generation, title)
+    }
+    public pure function connect-service(name: string) -> string {
+        root.fmt-connect(root.generation, name)
+    }
+    public pure function logout-service(name: string) -> string {
+        root.fmt-logout(root.generation, name)
+    }
+    public pure function open-player-track(title: string) -> string {
+        root.fmt-open-player(root.generation, title)
+    }
+    public pure function login-step(service: string, number: int, total: int) -> string {
+        root.fmt-login-step(root.generation, service, number, total)
+    }
+    public pure function pasted-chars(count: int) -> string {
+        root.fmt-pasted(root.generation, count)
+    }
+
+    public pure function error-title(kind: ErrorKind) -> string {
+        kind == ErrorKind.auth ? root.error-auth-title
+        : kind == ErrorKind.premium ? root.error-premium-title
+        : kind == ErrorKind.unavailable ? root.error-unavailable-title
+        : kind == ErrorKind.rate-limited ? root.error-rate-limited-title
+        : kind == ErrorKind.offline ? root.error-offline-title
+        : kind == ErrorKind.outdated ? root.error-outdated-title
+        : kind == ErrorKind.service-changed ? root.error-service-changed-title
+        : kind == ErrorKind.unsupported ? root.error-unsupported-title
+        : kind == ErrorKind.invalid ? root.error-invalid-title
+        : root.error-other-title
+    }
+    public pure function error-text(kind: ErrorKind, detail: string) -> string {
+        kind == ErrorKind.auth ? root.error-auth-text
+        : kind == ErrorKind.premium ? root.error-premium-text
+        : kind == ErrorKind.unavailable ? root.error-unavailable-text
+        : kind == ErrorKind.rate-limited ? (detail == "" ? root.error-rate-limited-text : root.fmt-rate-wait(root.generation, detail))
+        : kind == ErrorKind.offline ? root.error-offline-text
+        : kind == ErrorKind.outdated ? root.error-outdated-text
+        : kind == ErrorKind.service-changed ? root.error-service-changed-text
+        : kind == ErrorKind.unsupported ? root.error-unsupported-text
+        : kind == ErrorKind.invalid ? (detail == "" ? root.error-invalid-text : detail)
+        : root.error-other-text
+    }
+    public pure function fix-label(fix: ErrorFix) -> string {
+        fix == ErrorFix.retry ? root.fix-retry
+        : fix == ErrorFix.login ? root.fix-login
+        : fix == ErrorFix.update ? root.fix-update
+        : fix == ErrorFix.settings ? root.fix-settings
+        : fix == ErrorFix.back ? root.fix-back
+        : ""
+    }
+}

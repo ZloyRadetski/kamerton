@@ -1,0 +1,195 @@
+//! Интерфейс Kamerton. Сервисы и движки приносит вызывающий.
+
+mod bind;
+pub mod controller;
+mod covers;
+#[cfg(feature = "demo")]
+pub mod demo;
+mod errors;
+pub mod i18n;
+mod lyrics;
+#[cfg(target_os = "linux")]
+mod mpris;
+#[cfg(target_os = "linux")]
+mod single;
+mod text;
+#[cfg(target_os = "linux")]
+mod tray;
+
+pub mod ui {
+    slint::include_modules!();
+}
+
+use controller::{Action, CloseAction, Controller, FilePicker, LyricsFinder};
+use covers::Registry;
+use kamerton_core::{Backend, Session};
+use slint::ComponentHandle;
+use std::{
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::task::AbortHandle;
+
+/// Сколько ждать движок при выходе.
+const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// `software` или `femtovg`; пусто — `SLINT_BACKEND`, а без него `software`.
+    pub renderer: Option<String>,
+    /// Куда писать очередь и настройки. Без папки ничего не сохраняется.
+    pub data_dir: Option<PathBuf>,
+}
+
+/// Открыть окно и работать, пока его не закроют.
+pub fn run(backends: Vec<Backend>, options: Options) -> Result<(), slint::PlatformError> {
+    run_with(options, move || backends)
+}
+
+/// То же, но сервисы создаются уже внутри tokio-рантайма.
+pub fn run_with(options: Options, factory: impl FnOnce() -> Vec<Backend>) -> Result<(), slint::PlatformError> {
+    // Второй запуск открывает уже работающее окно.
+    #[cfg(target_os = "linux")]
+    if options.data_dir.is_some() && single::activate_existing() {
+        return Ok(());
+    }
+    select_renderer(options.renderer.as_deref())?;
+    let app = App::start(options.data_dir, factory, file_picker(), lyrics::finder())?;
+    app.inner.ui.show()?;
+    let result = slint::run_event_loop_until_quit();
+    app.stop();
+    result
+}
+
+/// По умолчанию рисуем программно: так приложение занимает в разы меньше памяти.
+fn select_renderer(choice: Option<&str>) -> Result<(), slint::PlatformError> {
+    // На Android рендер задаёт сам бэкенд.
+    if cfg!(target_os = "android") {
+        return Ok(());
+    }
+    let name = match choice {
+        Some(name) => name,
+        None if std::env::var_os("SLINT_BACKEND").is_none() => "software",
+        None => return Ok(()),
+    };
+    slint::BackendSelector::new().renderer_name(name.to_owned()).select()
+}
+
+/// Всё, что живёт, пока открыто окно.
+struct App {
+    runtime: tokio::runtime::Runtime,
+    inner: Rc<bind::App>,
+    tasks: Vec<AbortHandle>,
+    single_instance: bool,
+}
+
+impl App {
+    fn start(
+        data_dir: Option<PathBuf>,
+        factory: impl FnOnce() -> Vec<Backend>,
+        picker: Option<FilePicker>,
+        finder: Option<LyricsFinder>,
+    ) -> Result<Self, slint::PlatformError> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| slint::PlatformError::Other(e.to_string()))?;
+        let guard = runtime.enter();
+        let single_instance = data_dir.is_some();
+        let queue = data_dir.as_ref().map(|d| d.join("queue.json"));
+        let session = Session::start(factory(), queue);
+
+        // По этому имени Wayland находит ярлык, а в нём значок.
+        #[cfg(target_os = "linux")]
+        slint::set_xdg_app_id("kamerton")?;
+        let ui = ui::AppWindow::new()?;
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        covers::install(&ui, registry.clone(), runtime.handle().clone(), bind::cover_loaded);
+        let mut controller = Controller::new(session.clone(), runtime.handle().clone(), bind::sink(), registry, data_dir, picker, finder);
+        if let Some((w, h)) = controller.prefs.window_size {
+            let (min_w, min_h) = if cfg!(target_os = "android") { (320, 480) } else { (760, 560) };
+            ui.window().set_size(slint::LogicalSize::new(w.max(min_w) as f32, h.max(min_h) as f32));
+        }
+        let initial_locale = controller.catalog.locale();
+        controller.start();
+        let inner = bind::install(ui, controller);
+
+        let inner_close = inner.clone();
+        inner.ui.window().on_close_requested(move || {
+            let (has_tray, close_action) = {
+                let c = inner_close.controller.borrow();
+                (c.has_tray(), c.prefs.close_action)
+            };
+            if !has_tray {
+                bind::quit_app();
+                return slint::CloseRequestResponse::HideWindow;
+            }
+            match close_action {
+                CloseAction::Ask => {
+                    bind::dispatch(Action::ClosePromptOpen(true));
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+                CloseAction::Tray => {
+                    bind::hide_window();
+                    slint::CloseRequestResponse::KeepWindowShown
+                }
+                CloseAction::Quit => {
+                    bind::quit_app();
+                    slint::CloseRequestResponse::HideWindow
+                }
+            }
+        });
+
+        let mut tasks = Vec::new();
+        #[cfg(target_os = "linux")]
+        if single_instance {
+            tasks.push(single::listen(runtime.handle()));
+            tasks.push(mpris::spawn(runtime.handle(), session.clone()));
+            let (tray_task, locale_slot) = tray::spawn(runtime.handle(), session, initial_locale, |ok| {
+                bind::set_tray_available(ok);
+            });
+            bind::attach_tray_locale(locale_slot);
+            tasks.push(tray_task);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (session, initial_locale);
+
+        drop(guard);
+        Ok(Self { runtime, inner, tasks, single_instance })
+    }
+
+    fn stop(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+        #[cfg(target_os = "linux")]
+        if self.single_instance {
+            single::cleanup();
+        }
+        let session = {
+            let controller = self.inner.controller.borrow();
+            controller.save();
+            controller.session()
+        };
+        bind::uninstall();
+        self.runtime.block_on(async {
+            if tokio::time::timeout(SHUTDOWN_LIMIT, session.shutdown()).await.is_err() {
+                tracing::warn!("движок не остановился вовремя");
+            }
+        });
+        self.runtime.shutdown_timeout(Duration::from_secs(1));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn file_picker() -> Option<FilePicker> {
+    Some(Arc::new(|| Box::pin(async { rfd::AsyncFileDialog::new().pick_file().await.map(|f| f.path().to_owned()) })))
+}
+
+#[cfg(target_os = "android")]
+fn file_picker() -> Option<FilePicker> {
+    None
+}

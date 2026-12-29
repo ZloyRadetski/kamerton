@@ -1,0 +1,478 @@
+// Меню трека и всплывающие сообщения.
+import { ListView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, PillButton, Cover, Label, Input, Switch } from "widgets.slint";
+import { ErrorFix } from "types.slint";
+import { Strings } from "strings.slint";
+import { Nav, Menu, SortMenu, Toast, ClosePrompt } from "state.slint";
+
+component Item inherits Press {
+    in property <string> title;
+    in property <string> icon;
+    in property <bool> filled;
+    in property <color> icon-color: #ffffff;
+    label: root.title;
+    height: 48px;
+    border-radius: 12px;
+    Icon {
+        x: 12px;
+        y: 14px;
+        commands: root.icon;
+        filled: root.filled;
+        color: root.icon-color;
+    }
+    Text {
+        x: 46px;
+        width: parent.width - self.x - 8px;
+        text: root.title;
+        color: Theme.text;
+        font-size: 15px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+component MenuItems inherits VerticalLayout {
+    if Menu.is-card: Item {
+        title: Strings.action-listen;
+        icon: Icons.play;
+        filled: true;
+        clicked => { Menu.play-card(); }
+    }
+    if Menu.is-card && Menu.can-radio: Item {
+        title: Strings.action-radio-start;
+        icon: Icons.radio;
+        clicked => { Menu.radio(); }
+    }
+    if Menu.is-card: Item {
+        title: Menu.pinned ? Strings.action-unpin : Strings.action-pin;
+        icon: Icons.pin;
+        filled: Menu.pinned;
+        icon-color: Menu.pinned ? Theme.accent : #ffffff;
+        clicked => { Menu.toggle-pin(); }
+    }
+    if Menu.is-card && Menu.can-pin-up: Item {
+        title: Strings.action-move-up;
+        icon: Icons.up;
+        clicked => { Menu.move-pin(-1); }
+    }
+    if Menu.is-card && Menu.can-pin-down: Item {
+        title: Strings.action-move-down;
+        icon: Icons.chevron-down;
+        clicked => { Menu.move-pin(1); }
+    }
+    if Menu.is-card && Menu.url != "": Item {
+        title: Menu.open-label;
+        icon: Icons.external;
+        clicked => {
+            Platform.open-url(Menu.url);
+            Menu.close();
+        }
+    }
+    if !Menu.is-card && !Menu.picking: Item {
+        title: Strings.action-play-next;
+        icon: Icons.play-next;
+        clicked => { Menu.play-next(); }
+    }
+    if !Menu.is-card && !Menu.picking: Item {
+        title: Strings.action-enqueue;
+        icon: Icons.queue;
+        clicked => { Menu.enqueue(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-radio: Item {
+        title: Strings.action-radio;
+        icon: Icons.radio;
+        clicked => { Menu.radio(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-related: Item {
+        title: Strings.action-related;
+        icon: Icons.spark;
+        clicked => { Menu.related(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-like: Item {
+        title: Menu.liked ? Strings.action-unlike : Strings.action-like;
+        icon: Icons.heart;
+        filled: Menu.liked;
+        icon-color: Menu.liked ? Theme.accent : #ffffff;
+        clicked => { Menu.toggle-like(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-playlist: Item {
+        title: Strings.action-to-playlist;
+        icon: Icons.plus;
+        clicked => { Menu.choose-playlist(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-album: Item {
+        title: Strings.action-to-album;
+        icon: Icons.library;
+        clicked => { Menu.open-album(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-artist: Item {
+        title: Strings.action-to-artist;
+        icon: Icons.person;
+        clicked => { Menu.open-artist(); }
+    }
+    if !Menu.is-card && !Menu.picking: Item {
+        title: Menu.track-blocked ? Strings.action-unblock-track : Strings.action-block-track;
+        icon: Icons.block;
+        icon-color: Menu.track-blocked ? Theme.accent : #ffffff;
+        clicked => { Menu.toggle-block-track(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.can-artist: Item {
+        title: Menu.artist-blocked ? Strings.action-unblock-artist : Strings.action-block-artist;
+        icon: Icons.block;
+        icon-color: Menu.artist-blocked ? Theme.accent : #ffffff;
+        clicked => { Menu.toggle-block-artist(); }
+    }
+    if !Menu.is-card && !Menu.picking && Menu.url != "": Item {
+        title: Menu.open-label;
+        icon: Icons.external;
+        clicked => {
+            Platform.open-url(Menu.url);
+            Menu.close();
+        }
+    }
+    if Menu.picking && Menu.loading: Label {
+        height: 48px;
+        text: Strings.menu-loading-playlists;
+        horizontal-alignment: center;
+    }
+    if Menu.picking && !Menu.loading: Rectangle {
+        height: 44px;
+        Rectangle {
+            x: 6px;
+            y: 4px;
+            width: parent.width - 12px;
+            height: 36px;
+            border-radius: 18px;
+            background: Theme.panel;
+            Icon {
+                x: 12px;
+                y: 8px;
+                size: 18px;
+                commands: Icons.search;
+                color: Theme.dim;
+            }
+            pfind := Input {
+                x: 36px;
+                width: parent.width - 44px;
+                height: parent.height;
+                color: Theme.text;
+                font-size: 14px;
+                single-line: true;
+                vertical-alignment: center;
+                accessible-label: Strings.menu-find-playlist;
+                edited => { Menu.filter-playlists(self.text); }
+            }
+            Label {
+                visible: pfind.text == "" && pfind.preedit-text == "";
+                x: pfind.x;
+                width: pfind.width;
+                height: parent.height;
+                text: Strings.menu-find-playlist;
+                font-size: 14px;
+                accessible-role: none;
+            }
+        }
+    }
+    if Menu.picking && !Menu.loading && Menu.playlists.length == 0: Label {
+        height: 48px;
+        text: Strings.menu-no-playlists;
+        horizontal-alignment: center;
+    }
+    if Menu.picking && Menu.playlists.length > 0: ListView {
+        height: min(Nav.wide ? 6 : 4, Menu.playlists.length) * 48px;
+        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+        horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+        for playlist in Menu.playlists: Item {
+            title: playlist.title;
+            icon: Icons.plus;
+            clicked => { Menu.add-to(playlist.key); }
+        }
+    }
+}
+
+export component TrackMenu inherits Rectangle {
+    // Затемнение: нажатие мимо закрывает меню.
+    background: Nav.wide ? transparent : #000000a6;
+    TouchArea {
+        clicked => { Menu.close(); }
+        scroll-event(event) => { accept }
+    }
+    if !Nav.wide: Rectangle {
+        y: parent.height - self.height;
+        height: sheet.preferred-height;
+        background: Theme.panel;
+        border-top-left-radius: 28px;
+        border-top-right-radius: 28px;
+        TouchArea { }
+        sheet := VerticalLayout {
+            padding: 16px;
+            HorizontalLayout {
+                spacing: 12px;
+                height: 56px;
+                Cover {
+                    width: 56px;
+                    height: 56px;
+                    radius: 12px;
+                    cover: Menu.cover;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: Menu.title;
+                        color: Theme.text;
+                        font-size: 17px;
+                        font-weight: 700;
+                        overflow: elide;
+                    }
+                    Label { text: Menu.artist; }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    RoundButton {
+                        icon: Icons.close;
+                        background: Theme.raised;
+                        label: Strings.action-close;
+                        clicked => { Menu.close(); }
+                    }
+                }
+            }
+            Rectangle { height: 10px; }
+            MenuItems { }
+        }
+    }
+    if Nav.wide: Rectangle {
+        x: max(8px, min(root.width - self.width - 8px, Menu.anchor-x - self.width));
+        // Если снизу не помещается, открываемся вверх.
+        y: Menu.anchor-y + self.height + 8px > root.height ? max(8px, Menu.anchor-y - self.height) : Menu.anchor-y;
+        width: 260px;
+        height: popup.preferred-height;
+        background: Theme.raised;
+        border-radius: 18px;
+        TouchArea { }
+        popup := VerticalLayout {
+            padding: 6px;
+            MenuItems { }
+        }
+    }
+}
+
+component SortOption inherits Press {
+    in property <int> key;
+    in property <string> title;
+    private property <bool> active: SortMenu.active == root.key;
+    label: root.title;
+    height: 46px;
+    border-radius: 12px;
+    background: root.active ? #ffffff12 : transparent;
+    clicked => { SortMenu.pick(root.key); }
+    Text {
+        x: 14px;
+        width: parent.width - 48px;
+        text: root.title;
+        color: root.active ? Theme.accent : Theme.text;
+        font-size: 15px;
+        font-weight: root.active ? 700 : 500;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    if root.active: Text {
+        x: parent.width - 34px;
+        width: 24px;
+        text: SortMenu.reversed ? "↓" : "↑";
+        color: Theme.accent;
+        font-size: 16px;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+component SortOptions inherits VerticalLayout {
+    if !SortMenu.collections: SortOption { key: 0; title: Strings.list-sort-order; }
+    if !SortMenu.collections: SortOption { key: 1; title: Strings.list-sort-title; }
+    if !SortMenu.collections: SortOption { key: 2; title: Strings.list-sort-artist; }
+    if !SortMenu.collections && SortMenu.has-album: SortOption { key: 3; title: Strings.list-sort-album; }
+    if !SortMenu.collections && SortMenu.has-added: SortOption { key: 4; title: Strings.list-sort-added; }
+    if !SortMenu.collections: SortOption { key: 5; title: Strings.list-sort-duration; }
+    if SortMenu.collections: SortOption { key: 0; title: Strings.list-sort-recent; }
+    if SortMenu.collections: SortOption { key: 1; title: Strings.list-sort-title; }
+    if SortMenu.collections && SortMenu.has-author: SortOption { key: 2; title: Strings.list-sort-author; }
+}
+
+export component SortDropdown inherits Rectangle {
+    background: Nav.wide ? transparent : #000000a6;
+    TouchArea {
+        clicked => { SortMenu.close(); }
+        scroll-event(event) => { accept }
+    }
+    if !Nav.wide: Rectangle {
+        y: parent.height - self.height;
+        height: sheet.preferred-height;
+        background: Theme.panel;
+        border-top-left-radius: 28px;
+        border-top-right-radius: 28px;
+        TouchArea { }
+        sheet := VerticalLayout {
+            padding: 16px;
+            spacing: 4px;
+            SortOptions { }
+        }
+    }
+    if Nav.wide: Rectangle {
+        x: max(8px, min(root.width - self.width - 8px, SortMenu.anchor-x - self.width));
+        y: SortMenu.anchor-y + self.height + 8px > root.height ? max(8px, SortMenu.anchor-y - self.height - 52px) : SortMenu.anchor-y;
+        width: 220px;
+        height: popup.preferred-height;
+        background: Theme.raised;
+        border-radius: 18px;
+        TouchArea { }
+        popup := VerticalLayout {
+            padding: 6px;
+            SortOptions { }
+        }
+    }
+}
+
+export component ToastView inherits Rectangle {
+    in property <length> limit: 440px;
+    private property <bool> has-action: Toast.can-undo || (Toast.fix != ErrorFix.none && Toast.fix != ErrorFix.back);
+    height: max(44px, content.preferred-height);
+    width: min(440px, min(self.limit, content.preferred-width));
+    background: #ffffff;
+    border-radius: 22px;
+    content := HorizontalLayout {
+        padding-left: 20px;
+        padding-right: root.has-action ? 8px : 20px;
+        padding-top: root.has-action ? 4px : 12px;
+        padding-bottom: root.has-action ? 4px : 12px;
+        spacing: 12px;
+        Text {
+            text: Toast.is-error ? Strings.error-title(Toast.error-kind) : Toast.text;
+            color: #000000;
+            font-size: 15px;
+            font-weight: 600;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        if root.has-action: Press {
+            width: action.preferred-width + 28px;
+            height: 36px;
+            border-radius: 18px;
+            background: #000000;
+            label: Toast.can-undo ? Strings.action-undo : Strings.fix-label(Toast.fix);
+            clicked => {
+                if Toast.can-undo { Toast.undo(); } else { Toast.act(Toast.fix); }
+            }
+            action := Text {
+                text: Toast.can-undo ? Strings.action-undo : Strings.fix-label(Toast.fix);
+                color: #ffffff;
+                font-size: 14px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+}
+
+export component CloseDialog inherits Rectangle {
+    private property <bool> remember: true;
+    background: #000000a6;
+    TouchArea {
+        clicked => { ClosePrompt.cancel(); }
+        scroll-event(event) => { accept }
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(400px, parent.width - 32px);
+        height: box.preferred-height;
+        background: Theme.panel;
+        border-radius: 24px;
+        TouchArea { }
+        box := VerticalLayout {
+            padding: 22px;
+            spacing: 14px;
+            Text {
+                text: Strings.close-dialog-title;
+                color: Theme.text;
+                font-size: 22px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+            Text {
+                text: Strings.close-dialog-text;
+                color: Theme.soft;
+                font-size: 15px;
+                wrap: word-wrap;
+            }
+            Press {
+                height: 44px;
+                border-radius: 12px;
+                label: Strings.close-dialog-remember;
+                clicked => { root.remember = !root.remember; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    padding-left: 4px;
+                    padding-right: 4px;
+                    VerticalLayout {
+                        alignment: center;
+                        Switch { on: root.remember; }
+                    }
+                    Text {
+                        text: Strings.close-dialog-remember;
+                        color: Theme.text;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                }
+            }
+            if Nav.wide: HorizontalLayout {
+                spacing: 8px;
+                PillButton {
+                    horizontal-stretch: 1;
+                    height: 46px;
+                    text: Strings.close-dialog-tray;
+                    ink: #000000;
+                    background: #ffffff;
+                    clicked => { ClosePrompt.minimize(root.remember); }
+                }
+                PillButton {
+                    horizontal-stretch: 1;
+                    height: 46px;
+                    text: Strings.close-dialog-quit;
+                    background: Theme.raised;
+                    clicked => { ClosePrompt.quit(root.remember); }
+                }
+            }
+            if !Nav.wide: VerticalLayout {
+                spacing: 8px;
+                PillButton {
+                    height: 46px;
+                    text: Strings.close-dialog-tray;
+                    ink: #000000;
+                    background: #ffffff;
+                    clicked => { ClosePrompt.minimize(root.remember); }
+                }
+                PillButton {
+                    height: 46px;
+                    text: Strings.close-dialog-quit;
+                    background: Theme.raised;
+                    clicked => { ClosePrompt.quit(root.remember); }
+                }
+            }
+        }
+    }
+}

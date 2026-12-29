@@ -1,0 +1,272 @@
+// Всё состояние приходит из контроллера, все действия уходят в него.
+import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, ChipItem, LyricsState, LoginFieldKind, ArtistLink } from "types.slint";
+
+export global Nav {
+    in property <Screen> screen: Screen.home;
+    // Раздел навигации, из которого пришли на текущий экран.
+    in property <Screen> section: Screen.home;
+    in property <bool> wide;
+    in property <bool> side-player;
+    in property <int> columns: 2;
+    in property <bool> player-open;
+    in property <bool> lyrics-expanded;
+    in property <bool> has-library: true;
+    in property <bool> can-go-back;
+    in property <string> service-name;
+    in property <string> context;
+    callback go(Screen);
+    callback back();
+    callback open-player(bool);
+    callback toggle-lyrics-size();
+    callback resized(length, length);
+}
+
+export global Page {
+    in property <PageStatus> status;
+    in property <[Row]> rows;
+    // Растёт, когда список надо показать с другого места.
+    in property <bool> can-clear;
+    in property <bool> can-radio;
+    in property <bool> autoplay;
+    in property <bool> page-blocked;
+    in property <int> scroll-request;
+    in property <length> scroll-target;
+    in property <ErrorKind> error-kind;
+    in property <ErrorFix> error-fix;
+    in property <string> error-detail;
+    // Перетаскивание в очереди: -1, если ничего не тащим.
+    in-out property <int> drag-from: -1;
+    in-out property <int> drag-to: -1;
+    in property <int> queue-len;
+    callback fix(ErrorFix);
+    callback scrolled(length);
+    // Номер строки и куда: альбом — -1, исполнители — с нуля.
+    callback link(int, int);
+    callback header-artist(int);
+    callback queue-link(int, int);
+    in property <int> find-focus-request;
+    callback focus-find();
+    callback find(string);
+    // Закрепить открытую страницу или открепить.
+    callback pin();
+    // Радио по открытому исполнителю, альбому, плейлисту или странице «Похожее».
+    callback page-radio();
+    // Заблокировать / разблокировать исполнителя на его странице.
+    callback block-page-artist();
+    callback toggle-autoplay();
+    // 0 — как в сервисе, 1 — название, 2 — исполнитель, 3 — альбом, 4 — добавлен, 5 — длительность.
+    callback sort(int);
+    callback open-card(int);
+    callback play-card(int);
+    callback play-track(int);
+    callback like-track(int);
+    callback menu(int, length, length);
+    callback card-menu(int, length, length);
+    callback play-all(bool);
+    callback load-more();
+    callback queue-jump(int);
+    callback queue-move(int, int);
+    callback queue-remove(int);
+    callback queue-clear();
+    callback recent(string);
+    callback clear-recent();
+}
+
+export global Home {
+    in property <[ChipItem]> chips;
+    callback select-chip(string);
+}
+
+export global Search {
+    in-out property <string> query;
+    in property <int> filter;
+    in property <bool> has-results;
+    in property <int> focus-request;
+    callback edited(string);
+    callback accepted();
+    callback set-filter(int);
+}
+
+export global Library {
+    in property <int> tab;
+    callback set-tab(int);
+}
+
+export global Player {
+    in property <bool> has-track;
+    in property <string> id;
+    in property <string> title;
+    in property <string> artist;
+    in property <[ArtistLink]> artists;
+    in property <bool> album;
+    // Альбом — -1, исполнители — с нуля.
+    callback link(int);
+    in property <int> cover;
+    // Номер карточки, из которой играем, и той, что ещё запускается; -1 — нет.
+    in property <int> source: -1;
+    in property <int> starting: -1;
+    in property <bool> playing;
+    in property <bool> buffering;
+    in property <bool> liked;
+    in property <bool> can-like;
+    in property <bool> shuffle;
+    in property <int> repeat;
+    in property <float> progress;
+    in property <string> position-text;
+    in property <string> length-text;
+    in property <float> volume: 0.7;
+    in property <[string]> lyrics;
+    in property <int> line: -1;
+    in property <LyricsState> lyrics-state;
+    in property <string> lyrics-source;
+    callback toggle();
+    callback next();
+    callback previous();
+    callback seek(float);
+    callback seek-by(int);
+    callback like();
+    callback toggle-shuffle();
+    callback cycle-repeat();
+    callback set-volume(float);
+    callback line-clicked(int);
+}
+
+export global Sidebar {
+    in property <[PlaylistItem]> pins;
+    in property <[PlaylistItem]> playlists;
+}
+
+export global Settings {
+    in property <[ServiceRow]> services;
+    in property <[ServiceRow]> unconnected;
+    in property <[ServiceRow]> accounts;
+    in property <bool> tint: true;
+    in property <bool> words: true;
+    in property <bool> netease: true;
+    in property <bool> has-lyrics: true;
+    // 0 — auto, 1 — ru, 2 — en.
+    in property <int> language;
+    // 0 — ask, 1 — tray, 2 — quit.
+    in property <int> close-action;
+    in property <bool> has-tray;
+    in property <bool> block-featured: true;
+    in property <[BlockedItem]> blocked-items;
+    // Служба, выход из которой ждёт повторного нажатия.
+    in property <string> confirm-logout;
+    callback select(string);
+    callback connect(string);
+    callback logout(string);
+    callback toggle-tint();
+    callback toggle-words();
+    callback toggle-netease();
+    callback toggle-block-featured();
+    callback unblock(string);
+    callback set-language(int);
+    callback set-close-action(int);
+}
+
+export global SortMenu {
+    in property <bool> open;
+    in property <bool> collections;
+    in property <bool> has-album;
+    in property <bool> has-added;
+    in property <bool> has-author;
+    in property <int> active;
+    in property <bool> reversed;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    callback open-at(length, length);
+    callback pick(int);
+    callback close();
+}
+
+export global ClosePrompt {
+    in property <bool> open;
+    callback minimize(bool);
+    callback quit(bool);
+    callback cancel();
+}
+
+export global Devices {
+    in property <string> playing;
+}
+
+export global Login {
+    in property <bool> busy;
+    in property <string> service-name;
+    in property <int> number;
+    in property <int> total;
+    in property <string> title;
+    in property <string> text;
+    in property <[string]> instructions;
+    in property <string> link-label;
+    in property <string> link-url;
+    in property <string> code;
+    in property <LoginFieldKind> field-kind;
+    in property <string> field-label;
+    in property <string> placeholder;
+    in property <string> note;
+    in property <string> action;
+    in property <bool> waits;
+    in property <bool> failed;
+    in property <ErrorKind> error-kind;
+    in property <string> error-detail;
+    // Нет окна выбора файла: путь вписывают руками.
+    in property <bool> type-path;
+    in-out property <string> value;
+    callback submit();
+    callback back();
+}
+
+export global Menu {
+    in property <bool> open;
+    in property <bool> is-card;
+    in property <bool> pinned;
+    in property <bool> can-pin-up;
+    in property <bool> can-pin-down;
+    in property <string> title;
+    in property <string> artist;
+    in property <int> cover;
+    in property <length> anchor-x;
+    in property <length> anchor-y;
+    in property <bool> can-playlist;
+    in property <bool> can-like;
+    in property <bool> liked;
+    in property <bool> can-radio;
+    in property <bool> can-related;
+    in property <bool> track-blocked;
+    in property <bool> artist-blocked;
+    in property <bool> can-artist;
+    in property <bool> can-album;
+    in property <string> url;
+    in property <string> open-label;
+    in property <bool> picking;
+    in property <bool> loading;
+    in property <[PlaylistItem]> playlists;
+    callback close();
+    callback play-next();
+    callback enqueue();
+    callback radio();
+    callback related();
+    callback toggle-like();
+    callback toggle-block-track();
+    callback toggle-block-artist();
+    callback choose-playlist();
+    callback filter-playlists(string);
+    callback add-to(int);
+    callback open-artist();
+    callback open-album();
+    callback play-card();
+    callback toggle-pin();
+    callback move-pin(int);
+}
+
+export global Toast {
+    in property <string> text;
+    in property <ErrorKind> error-kind;
+    in property <bool> is-error;
+    in property <ErrorFix> fix;
+    in property <bool> can-undo;
+    callback act(ErrorFix);
+    callback undo();
+}

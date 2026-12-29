@@ -1,0 +1,792 @@
+// Всё, что прокручивается на страницах, — это строки одного виртуализованного списка.
+import { Theme, Covers } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, PillButton, Cover, Heading, Label, LinkText, ArtistLinks, Chip, Input } from "widgets.slint";
+import { Row, RowKind, TrackData, CardData } from "types.slint";
+import { Strings } from "strings.slint";
+import { Nav, Page, Player, SortMenu } from "state.slint";
+
+// Кнопка поверх обложки, пока на строке мышь.
+component CoverAction inherits Rectangle {
+    in property <bool> pause;
+    background: #000000a0;
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        commands: root.pause ? Icons.pause : Icons.play;
+        size: 24px;
+        color: #ffffff;
+        filled: true;
+    }
+}
+
+component TrackLine inherits Rectangle {
+    in property <TrackData> track;
+    in property <int> menu-index;
+    // Очередь: вместо «…» ручка перетаскивания и «убрать».
+    in property <bool> queued;
+    in property <bool> first;
+    // Строка трека, со ссылки которого открыли альбом.
+    in property <bool> marked;
+    private property <bool> linked;
+    private property <length> drag-start-y;
+    private property <bool> dragging: root.queued && Page.drag-from == root.track.index;
+    private property <bool> drop-before: root.queued && Page.drag-from >= 0 && Page.drag-to == root.track.index && Page.drag-to < Page.drag-from;
+    private property <bool> drop-after: root.queued && Page.drag-from >= 0 && Page.drag-to == root.track.index && Page.drag-to > Page.drag-from;
+    function go(to: int) {
+        if root.queued { Page.queue-link(root.track.index, to); } else { Page.link(root.track.index, to); }
+    }
+    private property <bool> current: !root.queued && root.track.id == Player.id;
+    private property <bool> show-heart: Nav.wide && !root.queued && Player.can-like;
+    private property <bool> hot: line.hovered || grip.has-hover || heart.hovered || last.hovered || root.dragging;
+    private property <length> buttons: root.queued || root.show-heart ? 92px : 44px;
+    private property <bool> show-album: Nav.wide && !root.queued && root.width >= 560px && root.track.album-name != "";
+    private property <bool> show-added: Nav.wide && !root.queued && root.width >= 720px && root.track.added != "";
+    private property <length> album-w: root.show-album ? clamp(root.width * 0.24, 120px, 210px) : 0px;
+    private property <length> added-w: root.show-added ? 104px : 0px;
+    private property <length> extra-w: (root.show-album ? root.album-w + 14px : 0px) + (root.show-added ? root.added-w + 14px : 0px);
+    // Подсветка выступает за строку, чтобы вокруг обложки был ровный отступ.
+    private property <length> bleed: 6px;
+    height: 64px;
+    line := Press {
+        x: -root.bleed;
+        y: 2px;
+        width: root.width + 2 * root.bleed;
+        height: 60px;
+        border-radius: 16px;
+        background: root.dragging ? Theme.raised : (root.hot || root.linked || root.marked ? #ffffff12 : transparent);
+        opacity: root.track.blocked ? 0.42 : 1.0;
+        flat: true;
+        label: root.track.title + ", " + root.track.artist;
+        clicked => {
+            if root.queued {
+                Page.queue-jump(root.track.index);
+            } else if root.current {
+                Player.toggle();
+            } else {
+                Page.play-track(root.track.index);
+            }
+        }
+        context(x, y) => {
+            if !root.queued { Page.menu(root.menu-index, x, y); }
+        }
+        Cover {
+            x: root.bleed;
+            y: 6px;
+            width: 48px;
+            height: 48px;
+            radius: 10px;
+            cover: root.track.cover;
+            if root.hot || line.has-focus: CoverAction {
+                border-radius: 10px;
+                pause: root.current && Player.playing;
+            }
+        }
+        VerticalLayout {
+            x: root.bleed + 60px;
+            y: 0;
+            width: max(80px, root.width - 60px - root.buttons - 10px - time.preferred-width - 12px - root.extra-w);
+            height: parent.height;
+            alignment: center;
+            HorizontalLayout {
+                height: 22px;
+                alignment: start;
+                title := LinkText {
+                    height: 22px;
+                    text: root.track.title;
+                    // На телефоне строка узкая: вся она играет, переходы — в меню.
+                    enabled: Nav.wide && root.track.album;
+                    ink: root.current ? Theme.accent : Theme.text;
+                    font-size: 16px;
+                    font-weight: 700;
+                    clicked => { root.go(-1); }
+                    context(x, y) => { line.context(x, y); }
+                    hover(on) => { root.linked = on; }
+                }
+            }
+            if Nav.wide: ArtistLinks {
+                height: 20px;
+                artists: root.track.artists;
+                clicked(n) => { root.go(n); }
+                context(x, y) => { line.context(x, y); }
+                changed hovered => { root.linked = self.hovered; }
+            }
+            if !Nav.wide: Label {
+                height: 20px;
+                text: root.track.artist;
+                accessible-role: none;
+            }
+        }
+        if root.show-album: HorizontalLayout {
+            x: root.bleed + root.width - root.buttons - 10px - time.preferred-width - 14px - (root.show-added ? root.added-w + 14px : 0px) - root.album-w;
+            y: 0;
+            width: root.album-w;
+            height: parent.height;
+            alignment: start;
+            LinkText {
+                width: root.album-w;
+                height: parent.height;
+                text: root.track.album-name;
+                enabled: root.track.album;
+                ink: Theme.dim;
+                font-size: 14px;
+                font-weight: 500;
+                clicked => { root.go(-1); }
+                context(x, y) => { line.context(x, y); }
+                hover(on) => { root.linked = on; }
+            }
+        }
+        if root.show-added: Label {
+            x: root.bleed + root.width - root.buttons - 10px - time.preferred-width - 14px - root.added-w;
+            y: 0;
+            width: root.added-w;
+            height: parent.height;
+            text: root.track.added;
+            horizontal-alignment: right;
+            accessible-role: none;
+        }
+        time := Label {
+            x: root.bleed + root.width - root.buttons - 10px - self.width;
+            width: self.preferred-width;
+            text: root.track.length;
+            accessible-role: none;
+        }
+    }
+    // Ручка перетаскивания трека в очереди (мышь и палец на всех платформах).
+    Rectangle {
+        visible: root.queued;
+        x: root.width - 92px;
+        y: 10px;
+        width: 44px;
+        height: 44px;
+        border-radius: 22px;
+        background: root.dragging ? #ffffff18 : (grip.has-hover ? #ffffff12 : transparent);
+        Icon {
+            x: 12px;
+            y: 12px;
+            commands: Icons.grip;
+            color: root.dragging ? Theme.accent : Theme.dim;
+        }
+        grip := TouchArea {
+            enabled: root.queued && Page.queue-len > 1;
+            mouse-cursor: root.dragging ? grabbing : grab;
+            pointer-event(ev) => {
+                if ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left {
+                    root.drag-start-y = self.mouse-y;
+                    Page.drag-from = root.track.index;
+                    Page.drag-to = root.track.index;
+                } else if ev.kind == PointerEventKind.up && Page.drag-from == root.track.index {
+                    if Page.drag-to >= 0 && Page.drag-to != Page.drag-from {
+                        Page.queue-move(Page.drag-from, Page.drag-to);
+                    }
+                    Page.drag-from = -1;
+                    Page.drag-to = -1;
+                } else if ev.kind == PointerEventKind.cancel && Page.drag-from == root.track.index {
+                    Page.drag-from = -1;
+                    Page.drag-to = -1;
+                }
+            }
+            moved => {
+                if Page.drag-from == root.track.index {
+                    Page.drag-to = max(0, min(Page.queue-len - 1, root.track.index + round((self.mouse-y - root.drag-start-y) / 64px)));
+                }
+            }
+        }
+    }
+    // Индикатор места вставки при перетаскивании.
+    if root.drop-before: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+    if root.drop-after: Rectangle {
+        x: 0;
+        y: root.height - 2px;
+        width: root.width;
+        height: 2px;
+        border-radius: 1px;
+        background: Theme.accent;
+    }
+    heart := RoundButton {
+        visible: root.show-heart && (root.track.liked || root.hot || self.has-focus);
+        x: root.width - 92px;
+        y: 10px;
+        icon: Icons.heart;
+        filled: root.track.liked;
+        icon-color: root.track.liked ? Theme.accent : Theme.dim;
+        label: root.track.liked ? Strings.action-unlike : Strings.action-like;
+        clicked => { Page.like-track(root.track.index); }
+    }
+    last := RoundButton {
+        x: root.width - 44px;
+        y: 10px;
+        icon: root.queued ? Icons.close : Icons.more;
+        weight: root.queued ? 2 : 3.5;
+        label: root.queued ? Strings.action-remove-queue : Strings.action-track-actions;
+        clicked => {
+            if root.queued {
+                Page.queue-remove(root.track.index);
+            } else {
+                Page.menu(root.menu-index, self.absolute-position.x + self.width, self.absolute-position.y);
+            }
+        }
+    }
+}
+
+// Кнопка коллекции: пауза, если играет она, и мигание, пока запускается.
+component CardButton inherits RoundButton {
+    in property <int> key;
+    in property <string> title;
+    private property <bool> current: root.key == Player.source;
+    private property <bool> starting: root.key == Player.starting;
+    icon: root.current && Player.playing ? Icons.pause : Icons.play;
+    filled: true;
+    weight: 1.6;
+    icon-color: #000000.with-alpha(root.starting ? 0.25 + 0.75 * abs(sin(animation-tick() / 1s * 180deg)) : 1);
+    background: root.current || root.starting ? Theme.accent : Theme.light;
+    ring: #000000;
+    label: root.current && Player.playing ? Strings.action-pause : Strings.listen-card(root.title);
+    clicked => { Page.play-card(root.key); }
+}
+
+component CardView inherits Press {
+    in property <CardData> card;
+    in property <bool> boxed;
+    height: self.width + (root.boxed ? 64px : 48px);
+    label: root.card.title + ", " + root.card.info;
+    border-radius: root.boxed ? 18px : 12px;
+    background: root.boxed ? Theme.panel : transparent;
+    clip: root.boxed;
+    flat: true;
+    clicked => { Page.open-card(root.card.key); }
+    context(x, y) => { Page.card-menu(root.card.key, x, y); }
+    Cover {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.width;
+        radius: root.card.round ? self.width / 2 : root.boxed ? 0px : 18px;
+        cover: root.card.cover;
+    }
+    VerticalLayout {
+        x: root.boxed ? 12px : 0px;
+        y: root.width + (root.boxed ? 12px : 8px);
+        width: root.width - (root.boxed ? 12px + 10px + 44px + 8px : 0px);
+        height: 40px;
+        Text {
+            height: 20px;
+            text: root.card.title;
+            color: root.card.key == Player.source ? Theme.accent : Theme.text;
+            font-size: 15px;
+            font-weight: 700;
+            overflow: elide;
+            vertical-alignment: center;
+            horizontal-alignment: root.card.round ? center : left;
+            accessible-role: none;
+        }
+        Label {
+            height: 20px;
+            text: root.card.info;
+            horizontal-alignment: root.card.round ? center : left;
+            accessible-role: none;
+        }
+    }
+    if root.boxed: CardButton {
+        x: root.width - self.width - 10px;
+        y: root.width + 10px;
+        key: root.card.key;
+        title: root.card.title;
+    }
+}
+
+component HeroRow inherits Rectangle {
+    in property <Row> item;
+    height: Nav.wide ? 380px : 190px;
+    Press {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        label: root.item.title;
+        border-radius: Nav.wide ? 20px : 18px;
+        background: root.item.cover == 0 ? Theme.panel : Covers.tint(root.item.cover, Covers.generation);
+        clip: true;
+        flat: true;
+        clicked => { Page.open-card(root.item.index); }
+        Cover {
+            x: parent.width - self.width;
+            y: 0;
+            width: parent.height;
+            height: parent.height;
+            radius: 0px;
+            background: transparent;
+            cover: root.item.cover;
+        }
+        VerticalLayout {
+            x: Nav.wide ? 28px : 18px;
+            y: 0;
+            width: Nav.wide ? max(290px, parent.width - parent.height - 28px) : parent.width - 36px;
+            height: parent.height;
+            padding-bottom: Nav.wide ? 28px : 18px;
+            alignment: end;
+            Text {
+                width: Nav.wide ? min(parent.width, max(320px, self.preferred-width)) : min(parent.width, 150px);
+                text: root.item.title;
+                color: Theme.text;
+                font-size: Nav.wide ? 46px : 26px;
+                font-weight: 700;
+                letter-spacing: self.font-size * -0.025;
+                wrap: word-wrap;
+                overflow: elide;
+                height: min(self.preferred-height, self.font-size * (Nav.wide ? 3.9 : 2.6));
+                accessible-role: none;
+            }
+            Rectangle { height: 8px; }
+            Text {
+                width: Nav.wide ? min(parent.width, 290px) : min(parent.width, 150px);
+                max-height: 44px;
+                text: root.item.info;
+                color: Theme.soft;
+                font-size: Nav.wide ? 16px : 14px;
+                wrap: word-wrap;
+                overflow: elide;
+                accessible-role: none;
+            }
+            Rectangle { height: Nav.wide ? 20px : 14px; }
+            HorizontalLayout {
+                alignment: start;
+                PillButton {
+                    private property <bool> playing: root.item.index == Player.source && Player.playing;
+                    text: self.playing ? Strings.action-pause : Strings.action-listen;
+                    icon: self.playing ? Icons.pause : Icons.play;
+                    opacity: root.item.index == Player.starting ? 0.5 : 1;
+                    filled-icon: true;
+                    ink: #000000;
+                    background: #ffffff;
+                    pad-left: 14px;
+                    pad-right: 18px;
+                    clicked => { Page.play-card(root.item.index); }
+                }
+            }
+        }
+    }
+}
+
+component HeaderRow inherits Rectangle {
+    in property <Row> item;
+    private property <length> art: Nav.wide ? 200px : 132px;
+    height: art + (Nav.wide ? 14px : 14px);
+    Cover {
+        x: 0;
+        y: 0;
+        width: root.art;
+        height: root.art;
+        radius: root.item.round ? self.width / 2 : 20px;
+        cover: root.item.cover;
+    }
+    VerticalLayout {
+        x: root.art + (Nav.wide ? 24px : 16px);
+        // Две строки крупного названия чуть выше обложки.
+        y: Nav.wide ? -8px : 0px;
+        width: root.width - self.x;
+        height: root.art - self.y;
+        alignment: end;
+        Text {
+            text: root.item.title;
+            color: Theme.text;
+            font-size: Nav.wide ? 44px : 22px;
+            font-weight: 700;
+            letter-spacing: self.font-size * -0.025;
+            wrap: word-wrap;
+            overflow: elide;
+            width: parent.width;
+            height: min(self.preferred-height, Nav.wide ? 116px : 56px);
+        }
+        Rectangle { height: 6px; }
+        if root.item.track.artists.length > 0: ArtistLinks {
+            height: 22px;
+            artists: root.item.track.artists;
+            font-size: Nav.wide ? 15px : 14px;
+            clicked(n) => { Page.header-artist(n); }
+        }
+        if root.item.track.artists.length == 0: Label {
+            height: 20px;
+            text: root.item.info;
+            font-size: Nav.wide ? 15px : 14px;
+        }
+        Rectangle { height: Nav.wide ? 18px : 10px; }
+        HorizontalLayout {
+            alignment: start;
+            spacing: Nav.wide ? 10px : 8px;
+            if root.item.flag: PillButton {
+                private property <bool> playing: root.item.index == Player.source && Player.playing;
+                text: self.playing ? Strings.action-pause : Strings.action-listen;
+                icon: self.playing ? Icons.pause : Icons.play;
+                filled-icon: true;
+                ink: #000000;
+                background: #ffffff;
+                pad-left: Nav.wide ? 16px : 12px;
+                pad-right: Nav.wide ? 20px : 14px;
+                clicked => { Page.play-all(false); }
+            }
+            if root.item.flag: RoundButton {
+                size: 48px;
+                icon: Icons.shuffle;
+                background: Theme.raised;
+                label: Strings.action-shuffle-play;
+                clicked => { Page.play-all(true); }
+            }
+            // На телефоне места в ряду нет, там кнопки вверху справа.
+            if Nav.wide && Page.can-radio: RoundButton {
+                size: 48px;
+                icon: Icons.radio;
+                background: Theme.raised;
+                label: Strings.action-radio-start;
+                clicked => { Page.page-radio(); }
+            }
+            if Nav.wide && root.item.index >= 0: RoundButton {
+                size: 48px;
+                icon: Icons.pin;
+                filled: root.item.boxed;
+                background: Theme.raised;
+                icon-color: root.item.boxed ? Theme.accent : #ffffff;
+                label: root.item.boxed ? Strings.action-unpin : Strings.action-pin;
+                clicked => { Page.pin(); }
+            }
+            if Nav.wide && root.item.round: RoundButton {
+                size: 48px;
+                icon: Icons.block;
+                background: Theme.raised;
+                icon-color: Page.page-blocked ? Theme.accent : #ffffff;
+                label: Page.page-blocked ? Strings.action-unblock-artist : Strings.action-block-artist;
+                clicked => { Page.block-page-artist(); }
+            }
+        }
+    }
+}
+
+// Поиск внутри списка и выпадающий выбор порядка треков (или коллекций библиотеки, когда item.cover == 1).
+component ToolsRow inherits Rectangle {
+    in property <Row> item;
+    private property <bool> collections: root.item.cover == 1;
+    private property <string> current-label: root.collections
+        ? (root.item.index == 1 ? Strings.list-sort-title
+            : root.item.index == 2 ? Strings.list-sort-author
+            : Strings.list-sort-recent)
+        : (root.item.index == 1 ? Strings.list-sort-title
+            : root.item.index == 2 ? Strings.list-sort-artist
+            : root.item.index == 3 ? Strings.list-sort-album
+            : root.item.index == 4 ? Strings.list-sort-added
+            : root.item.index == 5 ? Strings.list-sort-duration
+            : Strings.list-sort-order);
+    private property <string> sort-text: root.current-label + (root.item.flag ? " ↓" : " ↑");
+    field := Rectangle {
+        x: 0;
+        y: 4px;
+        width: max(120px, root.width - sort-btn.width - 8px);
+        height: 44px;
+        border-radius: 22px;
+        background: Theme.panel;
+        border-width: input.has-focus ? 2px : 0px;
+        border-color: #ffffff;
+        Icon {
+            x: 14px;
+            y: 12px;
+            commands: Icons.search;
+            color: Theme.dim;
+        }
+        input := Input {
+            x: 42px;
+            width: parent.width - self.x - (clear.visible ? 44px : 14px) - (info.text != "" ? info.preferred-width + 8px : 0px);
+            height: parent.height;
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 500;
+            single-line: true;
+            vertical-alignment: center;
+            accessible-label: Strings.list-find-label;
+            edited => { Page.find(self.text); }
+        }
+        Label {
+            visible: input.text == "" && input.preedit-text == "";
+            x: input.x;
+            width: input.width;
+            height: parent.height;
+            text: root.collections ? Strings.library-find-placeholder : Strings.list-find-placeholder;
+            accessible-role: none;
+        }
+        info := Label {
+            x: parent.width - self.width - 44px;
+            width: self.preferred-width;
+            height: parent.height;
+            text: root.item.info;
+        }
+        clear := RoundButton {
+            visible: input.text != "";
+            x: parent.width - self.width;
+            y: 0;
+            icon: Icons.close;
+            label: Strings.search-clear;
+            clicked => {
+                input.text = "";
+                Page.find("");
+                input.focus();
+            }
+        }
+    }
+    sort-btn := Press {
+        x: root.width - self.width;
+        y: 4px;
+        width: min(Nav.wide ? 220px : 148px, sort-content.preferred-width);
+        height: 44px;
+        border-radius: 22px;
+        background: SortMenu.open || root.item.index != 0 || root.item.flag ? Theme.raised : Theme.panel;
+        label: root.sort-text;
+        clicked => {
+            SortMenu.open-at(self.absolute-position.x + self.width, self.absolute-position.y + self.height + 6px);
+        }
+        sort-content := HorizontalLayout {
+            padding-left: Nav.wide ? 14px : 11px;
+            padding-right: Nav.wide ? 12px : 9px;
+            spacing: 6px;
+            Text {
+                text: root.sort-text;
+                color: root.item.index != 0 || root.item.flag ? Theme.accent : Theme.text;
+                font-size: 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: none;
+            }
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    size: 16px;
+                    commands: Icons.chevron-down;
+                    color: Theme.dim;
+                }
+            }
+        }
+    }
+    property <string> query: root.item.title;
+    changed query => {
+        if input.text != root.query { input.text = root.query; }
+    }
+    property <int> focus-req: Page.find-focus-request;
+    changed focus-req => { input.focus(); }
+    init => { input.text = root.item.title; }
+}
+
+export component RowView inherits Rectangle {
+    in property <Row> item;
+    // Поля есть всегда: в них выступает подсветка строки.
+    private property <length> pad: Nav.wide ? 8px : 16px;
+    private property <length> inner: self.width - 2 * pad;
+    private property <int> columns: Nav.columns;
+    private property <length> card-width: (inner - (columns - 1) * 12px) / columns;
+    height: item.kind == RowKind.hero ? (Nav.wide ? 380px : 190px)
+        : item.kind == RowKind.section ? (item.flag ? 40px : Nav.wide ? 64px : 60px)
+        : item.kind == RowKind.cards ? card-width + (item.boxed ? 64px + 12px : 48px + 16px)
+        : item.kind == RowKind.header ? (Nav.wide ? 214px : 146px)
+        : item.kind == RowKind.artist-hit ? 108px
+        : item.kind == RowKind.recent ? 52px
+        : item.kind == RowKind.message ? 96px
+        : item.kind == RowKind.now-playing ? 84px
+        : item.kind == RowKind.more ? 64px
+        : item.kind == RowKind.tools ? 58px
+        : 64px;
+
+    content := Rectangle {
+        x: root.pad;
+        width: root.inner;
+        height: root.height;
+
+        if root.item.kind == RowKind.hero: HeroRow {
+            width: parent.width;
+            item: root.item;
+        }
+        if root.item.kind == RowKind.header: HeaderRow {
+            y: 0;
+            width: parent.width;
+            item: root.item;
+        }
+        if root.item.kind == RowKind.section: Rectangle {
+            Heading {
+                x: 0;
+                y: root.item.flag ? 8px : Nav.wide ? 22px : 20px;
+                width: parent.width - (action.visible ? action.width + 8px : 0px);
+                height: 28px;
+                text: root.item.title;
+                font-size: root.item.flag ? 17px : Nav.wide ? 21px : 19px;
+            }
+            action := Press {
+                visible: root.item.info != "";
+                x: parent.width - self.width;
+                y: (root.item.flag ? 8px : Nav.wide ? 22px : 20px) - 8px;
+                width: action-text.preferred-width;
+                height: 44px;
+                border-radius: 8px;
+                label: root.item.info;
+                flat: true;
+                clicked => { Page.clear-recent(); }
+                action-text := Label {
+                    text: root.item.info;
+                    font-weight: 600;
+                    accessible-role: none;
+                }
+            }
+        }
+        if root.item.kind == RowKind.cards: Rectangle {
+            for card[i] in root.item.cards: CardView {
+                x: i * (root.card-width + 12px);
+                y: 0;
+                width: root.card-width;
+                card: card;
+                boxed: root.item.boxed;
+            }
+        }
+        if root.item.kind == RowKind.tools: ToolsRow {
+            y: 0;
+            width: parent.width;
+            height: root.height;
+            item: root.item;
+        }
+        if root.item.kind == RowKind.track: TrackLine {
+            y: 0;
+            width: parent.width;
+            track: root.item.track;
+            menu-index: root.item.track.index;
+            marked: root.item.flag;
+        }
+        if root.item.kind == RowKind.queue-item: TrackLine {
+            y: 0;
+            width: parent.width;
+            track: root.item.track;
+            queued: true;
+            first: root.item.flag;
+        }
+        if root.item.kind == RowKind.now-playing: now := Press {
+            y: 0;
+            height: 84px;
+            border-radius: 20px;
+            background: Theme.panel;
+            label: Player.playing ? Strings.action-pause : Strings.action-play;
+            clicked => { Player.toggle(); }
+            Cover {
+                x: 10px;
+                y: 10px;
+                width: 64px;
+                height: 64px;
+                radius: 12px;
+                cover: root.item.track.cover;
+                if now.hovered || now.has-focus: CoverAction {
+                    border-radius: 12px;
+                    pause: Player.playing;
+                }
+            }
+            VerticalLayout {
+                x: 88px;
+                width: parent.width - self.x - 10px;
+                alignment: center;
+                Text {
+                    height: 22px;
+                    text: root.item.track.title;
+                    color: Theme.accent;
+                    font-size: 17px;
+                    font-weight: 700;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                Label {
+                    height: 20px;
+                    text: root.item.track.artist;
+                }
+            }
+        }
+        if root.item.kind == RowKind.artist-hit: Press {
+            y: 0;
+            height: 96px;
+            border-radius: 20px;
+            background: Theme.panel;
+            label: root.item.title;
+            clicked => { Page.open-card(root.item.index); }
+            Cover {
+                x: 12px;
+                y: 12px;
+                width: 72px;
+                height: 72px;
+                radius: 36px;
+                cover: root.item.cover;
+            }
+            VerticalLayout {
+                x: 98px;
+                width: parent.width - self.x - 12px;
+                alignment: center;
+                Text {
+                    height: 24px;
+                    text: root.item.title;
+                    color: root.item.index == Player.source ? Theme.accent : Theme.text;
+                    font-size: 18px;
+                    font-weight: 700;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                Label {
+                    height: 20px;
+                    text: root.item.info;
+                    accessible-role: none;
+                }
+            }
+        }
+        if root.item.kind == RowKind.recent: Press {
+            y: 0;
+            height: 52px;
+            border-radius: 12px;
+            label: root.item.title;
+            clicked => { Page.recent(root.item.title); }
+            Icon {
+                x: 0;
+                y: 16px;
+                commands: Icons.clock;
+                color: Theme.dim;
+            }
+            Text {
+                x: 34px;
+                width: parent.width - self.x;
+                text: root.item.title;
+                color: Theme.text;
+                font-size: 16px;
+                font-weight: 600;
+                overflow: elide;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+        if root.item.kind == RowKind.message: VerticalLayout {
+            y: 0;
+            padding-top: root.item.title != "" ? 28px : 6px;
+            spacing: 8px;
+            alignment: start;
+            if root.item.title != "": Heading {
+                text: root.item.title;
+                font-size: 20px;
+                wrap: word-wrap;
+            }
+            Text {
+                text: root.item.info;
+                color: Theme.dim;
+                font-size: 16px;
+                wrap: word-wrap;
+            }
+        }
+        if root.item.kind == RowKind.more: Label {
+            text: Strings.list-loading-more;
+            horizontal-alignment: center;
+            init => { Page.load-more(); }
+        }
+    }
+}

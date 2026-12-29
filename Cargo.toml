@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/player", "crates/ytmusic", "crates/spotify", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+
+[workspace.dependencies]
+kamerton-core = { path = "crates/core" }
+kamerton-player = { path = "crates/player" }
+kamerton-ytmusic = { path = "crates/ytmusic" }
+kamerton-spotify = { path = "crates/spotify" }
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "process", "io-util"] }
+tracing = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# Скрипт плеера YouTube разбирается секунды; без оптимизации — минуты.
+[profile.dev.package.rquickjs-sys]
+opt-level = 3

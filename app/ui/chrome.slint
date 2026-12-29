@@ -1,0 +1,185 @@
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, Cover, Heading } from "widgets.slint";
+import { Screen, PlaylistItem } from "types.slint";
+import { Strings } from "strings.slint";
+import { MiniPlayer } from "player.slint";
+import { Brand } from "main-view.slint";
+import { Nav, Page, Player, Sidebar } from "state.slint";
+
+component SidebarRow inherits Rectangle {
+    in property <PlaylistItem> item;
+    height: 50px;
+    Press {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 48px;
+        border-radius: 12px;
+        label: root.item.title;
+        clicked => { Page.open-card(root.item.key); }
+        context(x, y) => { Page.card-menu(root.item.key, x, y); }
+        Cover {
+            x: 14px;
+            y: 8px;
+            width: 32px;
+            height: 32px;
+            radius: root.item.round ? 16px : 8px;
+            cover: root.item.cover;
+        }
+        if root.item.pinned: Icon {
+            x: parent.width - 28px;
+            y: 16px;
+            size: 16px;
+            commands: Icons.pin;
+            color: Theme.dim;
+        }
+        Text {
+            x: 58px;
+            width: parent.width - self.x - (root.item.pinned ? 34px : 8px);
+            text: root.item.title;
+            color: root.item.key == Player.source ? Theme.accent : Theme.soft;
+            font-size: 16px;
+            font-weight: 500;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: none;
+        }
+    }
+}
+
+component NavItem inherits Press {
+    in property <string> title;
+    in property <string> icon;
+    in property <Screen> target;
+    private property <bool> active: Nav.section == root.target;
+    label: root.title;
+    height: 44px;
+    border-radius: 12px;
+    background: active ? Theme.raised : transparent;
+    clicked => { Nav.go(root.target); }
+    Icon {
+        x: 14px;
+        y: 12px;
+        commands: root.icon;
+        color: root.active ? Theme.accent : Theme.dim;
+    }
+    Text {
+        x: 48px;
+        width: parent.width - self.x - 8px;
+        text: root.title;
+        color: root.active ? Theme.text : Theme.dim;
+        font-size: 16px;
+        font-weight: 600;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+export component NavRail inherits Rectangle {
+    Rectangle {
+        x: parent.width - 1px;
+        width: 1px;
+        background: Theme.line;
+    }
+    VerticalLayout {
+        width: parent.width - 1px;
+        padding: 14px;
+        padding-top: 24px;
+        spacing: 2px;
+        alignment: stretch;
+        Brand {
+            height: 44px;
+            // Знак по центру значков меню (24px), слово там же, где названия пунктов (48px).
+            inset: 17px;
+            logo: 28px;
+            gap: 17px;
+            font-size: 18px;
+        }
+        Rectangle { height: 20px; }
+        NavItem { title: Strings.nav-home; icon: Icons.home; target: Screen.home; }
+        NavItem { title: Strings.nav-search; icon: Icons.search; target: Screen.search; }
+        if Nav.has-library: NavItem { title: Strings.nav-library; icon: Icons.library; target: Screen.library; }
+        Rectangle {
+            vertical-stretch: 1;
+            min-height: 0;
+            clip: true;
+            Flickable {
+                width: parent.width;
+                height: parent.height;
+                content-height: side-list.preferred-height;
+                side-list := VerticalLayout {
+                    width: parent.width;
+                    alignment: start;
+                    if Sidebar.pins.length > 0: VerticalLayout {
+                        padding-top: 22px;
+                        padding-bottom: 6px;
+                        padding-left: 14px;
+                        Heading { text: Strings.nav-pinned; }
+                    }
+                    for pin in Sidebar.pins: SidebarRow { item: pin; }
+                    if Sidebar.playlists.length > 0: VerticalLayout {
+                        padding-top: Sidebar.pins.length > 0 ? 14px : 22px;
+                        padding-bottom: 6px;
+                        padding-left: 14px;
+                        Heading { text: Strings.nav-playlists; }
+                    }
+                    for playlist in Sidebar.playlists: SidebarRow { item: playlist; }
+                }
+            }
+        }
+        NavItem { title: Strings.nav-settings; icon: Icons.settings; target: Screen.settings; }
+    }
+}
+
+component Tab inherits RoundButton {
+    in property <Screen> target;
+    private property <bool> active: Nav.section == root.target;
+    size: 48px;
+    icon-size: 22px;
+    background: active ? Theme.light : Theme.raised;
+    icon-color: active ? #000000 : #ffffff;
+    ring: active ? #000000 : #ffffff;
+    clicked => { Nav.go(root.target); }
+}
+
+// Низ телефона: мини-плеер и четыре кнопки.
+export component BottomBar inherits Rectangle {
+    in property <bool> hide-cover;
+    background: Theme.panel;
+    border-top-left-radius: 28px;
+    border-top-right-radius: 28px;
+    height: layout.preferred-height;
+    layout := VerticalLayout {
+        padding: 12px;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 10px;
+        if Player.has-track: MiniPlayer { hide-cover: root.hide-cover; }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            height: 48px;
+            alignment: space-between;
+            Tab { icon: Icons.home; target: Screen.home; label: Strings.nav-home; }
+            Tab { icon: Icons.search; target: Screen.search; label: Strings.nav-search; }
+            if Nav.has-library: Tab { icon: Icons.library; target: Screen.library; label: Strings.nav-library; }
+            Tab { icon: Icons.settings; target: Screen.settings; label: Strings.nav-settings; }
+        }
+    }
+}
+
+// Узкое десктопное окно без боковой колонки: плеер полосой снизу.
+export component MiniBar inherits Rectangle {
+    in property <bool> hide-cover;
+    height: 76px;
+    background: Theme.panel;
+    border-radius: 20px;
+    MiniPlayer {
+        hide-cover: root.hide-cover;
+        x: 12px;
+        y: 12px;
+        width: parent.width - 24px;
+    }
+}

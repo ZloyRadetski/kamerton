@@ -1,0 +1,92 @@
+//! Форматирование чисел, времени и дат с учётом языка.
+
+use crate::i18n::{Catalog, Locale};
+
+pub fn tracks(cat: &Catalog, n: u64) -> String {
+    cat.count("count-tracks", n)
+}
+
+pub fn albums(cat: &Catalog, n: u64) -> String {
+    cat.count("count-albums", n)
+}
+
+/// Время трека: «3:14», «1:02:05».
+pub fn clock(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+/// Дата добавления: «сегодня» / «today», «3 дня назад» / «3 days ago», «12 мар. 2026» / «12 Mar 2026».
+pub fn added_date(cat: &Catalog, ts: i64, now: i64) -> String {
+    let day = ts.div_euclid(86_400);
+    let today = now.div_euclid(86_400);
+    let diff = today - day;
+    if diff == 0 {
+        return cat.get("date-today");
+    }
+    if diff == 1 {
+        return cat.get("date-yesterday");
+    }
+    if (2..=6).contains(&diff) {
+        return cat.count("date-days-ago", diff as u64);
+    }
+    let (y, m, d) = civil_from_days(day);
+    const MONTHS_RU: [&str; 12] = ["янв.", "фев.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сен.", "окт.", "ноя.", "дек."];
+    const MONTHS_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let months = match cat.locale() {
+        Locale::Ru => &MONTHS_RU,
+        Locale::En => &MONTHS_EN,
+    };
+    let month = months.get((m - 1) as usize).copied().unwrap_or("");
+    format!("{d} {month} {y}")
+}
+
+/// Формула Howard Hinnant: (год, месяц 1..=12, день 1..=31) из дней с 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn russian_and_english_plurals() {
+        let ru = Catalog::new(Locale::Ru);
+        let got: Vec<String> = [1, 2, 5, 11, 12, 21, 22, 25, 111].into_iter().map(|n| tracks(&ru, n)).collect();
+        assert_eq!(got, ["1 трек", "2 трека", "5 треков", "11 треков", "12 треков", "21 трек", "22 трека", "25 треков", "111 треков"]);
+        let en = Catalog::new(Locale::En);
+        assert_eq!(tracks(&en, 1), "1 track");
+        assert_eq!(tracks(&en, 2), "2 tracks");
+    }
+
+    #[test]
+    fn clock_formats() {
+        assert_eq!(clock(194_000), "3:14");
+        assert_eq!(clock(3_725_000), "1:02:05");
+    }
+
+    #[test]
+    fn added_date_formats() {
+        let ru = Catalog::new(Locale::Ru);
+        let en = Catalog::new(Locale::En);
+        let base = 20_524 * 86_400 + 43_200;
+        assert_eq!(added_date(&ru, base, base), "сегодня");
+        assert_eq!(added_date(&ru, base - 86_400, base), "вчера");
+        assert_eq!(added_date(&ru, base - 3 * 86_400, base), "3 дня назад");
+        assert_eq!(added_date(&ru, base - 5 * 86_400, base), "5 дней назад");
+        assert_eq!(added_date(&ru, base, base + 20 * 86_400), "12 мар. 2026");
+        assert_eq!(added_date(&en, base, base), "today");
+        assert_eq!(added_date(&en, base - 3 * 86_400, base), "3 days ago");
+        assert_eq!(added_date(&en, base, base + 20 * 86_400), "12 Mar 2026");
+    }
+}

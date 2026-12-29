@@ -1,0 +1,132 @@
+import "fonts/Onest.ttf";
+import "fonts/Unbounded.ttf";
+import { Theme, Covers } from "theme.slint";
+import { MainView } from "main-view.slint";
+import { NavRail, BottomBar, MiniBar } from "chrome.slint";
+import { PhonePlayer, DesktopPlayer, SidePlayer } from "player.slint";
+import { WelcomeView } from "welcome.slint";
+import { TrackMenu, SortDropdown, ToastView, CloseDialog } from "overlay.slint";
+import { Screen } from "types.slint";
+import { Strings } from "strings.slint";
+import { Nav, Home, Page, Search, Library, Player, Sidebar, Settings, Devices, Login, Menu, SortMenu, Toast, ClosePrompt } from "state.slint";
+
+export { Theme, Covers, Strings, Nav, Home, Page, Search, Library, Player, Sidebar, Settings, Devices, Login, Menu, SortMenu, Toast, ClosePrompt }
+export * from "types.slint";
+
+export component AppWindow inherits Window {
+    title: "Kamerton";
+    icon: @image-url("art/icon.png");
+    background: Theme.bg;
+    default-font-family: "Onest";
+    default-font-size: 15px;
+    min-width: Platform.os == OperatingSystemType.android ? 320px : 760px;
+    min-height: Platform.os == OperatingSystemType.android ? 480px : 560px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+
+    forward-focus: keys;
+
+    private property <bool> welcome: Nav.screen == Screen.start || Nav.screen == Screen.login;
+    private property <bool> player-shown;
+    private property <length> rail: Nav.wide ? 212px : 0px;
+    private property <length> aside: Nav.side-player ? 396px : 0px;
+    private property <length> main-width: self.width - rail - aside;
+
+    function report() {
+        Nav.resized(root.width, root.height);
+    }
+    changed width => { root.report(); }
+    changed height => { root.report(); }
+    init => { root.report(); }
+
+    keys := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                Nav.back();
+                return accept;
+            }
+            if root.welcome { return reject; }
+            if event.modifiers.control && (event.text == "f" || event.text == "F" || event.text == "а" || event.text == "А") {
+                if Nav.screen == Screen.collection || Nav.screen == Screen.library {
+                    Page.focus-find();
+                } else {
+                    Nav.go(Screen.search);
+                }
+                return accept;
+            }
+            if event.modifiers.control || event.modifiers.alt || event.modifiers.meta { return reject; }
+            if event.text == " " {
+                Player.toggle();
+                return accept;
+            }
+            if event.text == Key.LeftArrow || event.text == Key.RightArrow {
+                Player.seek-by(event.text == Key.LeftArrow ? -5 : 5);
+                return accept;
+            }
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                Player.set-volume(max(0.0, min(1.0, Player.volume + (event.text == Key.UpArrow ? 0.05 : -0.05))));
+                return accept;
+            }
+            reject
+        }
+
+        if !root.welcome: Rectangle {
+            if Nav.wide: NavRail {
+                x: 0;
+                width: root.rail;
+            }
+            private property <length> bottom: Nav.wide
+                ? (Player.has-track && !Nav.side-player ? 100px : 0px)
+                : bar.height;
+            main := MainView {
+                x: root.rail + (Nav.wide ? 16px : 0px);
+                y: Nav.wide ? 16px : 0px;
+                width: root.main-width - (Nav.wide ? 32px : 0px);
+                height: parent.height - self.y - parent.bottom;
+            }
+            bar := BottomBar {
+                visible: !Nav.wide;
+                hide-cover: root.player-shown;
+                x: 0;
+                y: parent.height - self.height;
+                width: parent.width;
+            }
+            if Nav.wide && !Nav.side-player && Player.has-track: MiniBar {
+                hide-cover: root.player-shown;
+                x: root.rail + 12px;
+                y: parent.height - self.height - 12px;
+                width: root.main-width - 24px;
+            }
+            if Nav.side-player: SidePlayer {
+                hide-cover: root.player-shown;
+                x: parent.width - self.width;
+                width: root.aside;
+            }
+        }
+        if root.welcome: WelcomeView {
+            login: Nav.screen == Screen.login;
+        }
+        if Player.has-track && !root.welcome && !Nav.wide: PhonePlayer {
+            width: parent.width;
+            height: parent.height;
+            open: Nav.player-open;
+            changed shown => { root.player-shown = self.shown; }
+        }
+        if Player.has-track && !root.welcome && Nav.wide: DesktopPlayer {
+            width: parent.width;
+            height: parent.height;
+            open: Nav.player-open;
+            changed shown => { root.player-shown = self.shown; }
+        }
+        if Menu.open: TrackMenu { }
+        if SortMenu.open: SortDropdown { }
+        if ClosePrompt.open: CloseDialog { }
+        if Toast.text != "" || Toast.is-error: ToastView {
+            limit: parent.width - 24px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - self.height - (Nav.wide ? 16px : 150px);
+        }
+    }
+}
