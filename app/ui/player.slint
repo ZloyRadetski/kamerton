@@ -241,11 +241,9 @@ component Lyrics inherits Rectangle {
     }
 }
 
-// Одна скруглённая коробка: название, перемотка, кнопки и текст.
-// Громкость прямо в плеере: значок выключает звук, колесо мыши над полосой меняет его.
-component VolumeControl inherits TouchArea {
-    in property <bool> bar: true;
-    in property <length> icon-size: 21px;
+// Громкость — просто значок: нажатие выключает звук, колесо мыши над ним меняет громкость.
+component VolumeButton inherits TouchArea {
+    width: 44px;
     height: 44px;
     scroll-event(event) => {
         if event.delta-y == 0px { return reject; }
@@ -253,24 +251,14 @@ component VolumeControl inherits TouchArea {
         accept
     }
     RoundButton {
-        x: 0;
-        size: 44px;
         icon: Player.volume <= 0.0 ? Icons.volume-off : Player.volume < 0.5 ? Icons.volume-low : Icons.volume;
-        icon-size: root.icon-size;
+        icon-size: 22px;
         label: Player.volume <= 0.0 ? Strings.player-unmute : Strings.player-mute;
         clicked => { Player.toggle-mute(); }
     }
-    if root.bar: Slider {
-        x: 48px;
-        y: (parent.height - self.height) / 2;
-        width: parent.width - self.x - 8px;
-        label: Strings.player-volume;
-        value: Player.volume;
-        live: true;
-        changed(v) => { Player.set-volume(v); }
-    }
 }
 
+// Одна скруглённая коробка: название, перемотка, кнопки и текст.
 export component ControlBox inherits Rectangle {
     in property <length> title-size: 23px;
     in property <length> lyrics-size: 18px;
@@ -280,9 +268,7 @@ export component ControlBox inherits Rectangle {
     in property <bool> lyrics-interactive: true;
     in property <bool> seen: true;
     out property <length> head-height: head.height;
-    // Ряд громкости под кнопками: на телефоне её меняют кнопками на корпусе.
-    in property <bool> volume;
-    out property <length> lyrics-y: transport.y + transport.height + (root.volume ? 40px : 0px);
+    out property <length> lyrics-y: transport.y + transport.height;
     out property <bool> seeking: seek.sliding;
     in property <bool> expandable: true;
     in property <bool> expanded;
@@ -517,12 +503,6 @@ export component ControlBox inherits Rectangle {
                 }
             }
         }
-    }
-    if root.volume: VolumeControl {
-        // Значок стоит ровно под перемешиванием.
-        x: 8px;
-        y: transport.y + transport.height;
-        width: parent.width - 16px;
     }
     if root.words && self.height - root.lyrics-y - 8px - self.footer >= root.lyrics-row: Lyrics {
         x: 16px;
@@ -770,7 +750,7 @@ export component DesktopPlayer inherits Rectangle {
     out property <bool> opaque: root.open && root.t >= 0.999;
     private property <length> art: max(0px, min(self.height - 32px, self.width - 32px - 12px - 360px));
     // Исходное положение и размер миниатюры: боковой плеер справа или нижняя полоса.
-    private property <length> side-art: max(80px, min(372px, self.height - 456px));
+    private property <length> side-art: max(80px, min(372px, self.height - 416px));
     private property <length> from-size: Nav.side-player ? root.side-art : 52px;
     private property <length> from-x: Nav.side-player ? self.width - 396px + (396px - root.side-art) / 2 : 212px + 24px;
     private property <length> from-y: Nav.side-player ? 12px : self.height - 76px;
@@ -813,14 +793,17 @@ export component DesktopPlayer inherits Rectangle {
         lyrics-size: 27px;
         lyrics-row: 58px;
         expandable: false;
-        volume: true;
+        VolumeButton {
+            x: parent.width - 16px - self.width;
+            y: parent.height - 16px - self.height;
+        }
     }
 }
 
 // Правая колонка на широком окне.
 export component SidePlayer inherits Rectangle {
     in property <bool> hide-cover;
-    private property <length> art: max(0px, min(self.width - 24px, self.height - 36px - 420px));
+    private property <length> art: max(0px, min(self.width - 24px, self.height - 36px - 380px));
     Rectangle {
         x: 0;
         width: 1px;
@@ -844,7 +827,6 @@ export component SidePlayer inherits Rectangle {
         lyrics-size: 16px;
         lyrics-row: 30px;
         expandable: false;
-        volume: true;
         reserved: 56px;
         RoundButton {
             x: parent.width - 16px - 44px - (Player.can-like ? 56px : 0px);
@@ -874,6 +856,7 @@ export component SidePlayer inherits Rectangle {
                 background: Theme.raised;
                 clicked => { Nav.go(item.to); }
             }
+            VolumeButton { }
         }
     }
 }
@@ -883,9 +866,7 @@ export component MiniPlayer inherits Rectangle {
     in property <bool> hide-cover;
     in property <bool> can-expand;
     in property <bool> volume;
-    // Полоса появляется, когда названию хватает места и рядом с ней.
-    private property <length> volume-width: root.width >= 600px ? 160px : 44px;
-    private property <length> buttons: 64px + (Player.can-save ? 52px : 0px) + (root.volume ? root.volume-width + 8px : 0px);
+    private property <length> buttons: 64px + (Player.can-save ? 52px : 0px) + (root.volume ? 52px : 0px);
     callback pull-open(length);
     callback drop-open(length, float);
     callback cancel-open();
@@ -1078,12 +1059,9 @@ export component MiniPlayer inherits Rectangle {
                 }
             }
         }
-        if root.volume: VolumeControl {
+        if root.volume: VolumeButton {
             x: parent.width - root.buttons + 8px;
             y: (parent.height - self.height) / 2;
-            width: root.volume-width;
-            bar: root.volume-width > 44px;
-            icon-size: 22px;
         }
         if Player.can-save: RoundButton {
             x: parent.width - 52px - 8px - self.width;

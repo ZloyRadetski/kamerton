@@ -67,6 +67,9 @@ pub const SCREENS: &[&str] = &[
     "long-drag",
     "lyrics-hover",
     "settings-hover",
+    "volume",
+    "volume-wheel",
+    "volume-player",
     "downloads",
     "downloads-playlist",
     "downloads-menu",
@@ -236,6 +239,9 @@ fn steps(screen: &str) -> Vec<Step> {
         "clip" => vec![act(Action::OpenPlayer(true)), film(640, 360, true)],
         "motion" => vec![act(Action::OpenPlayer(true)), film(480, 480, false)],
         "settings-video" => vec![go(Screen::Settings), scroll(500.0)],
+        "volume" => volume(false, 0.0),
+        "volume-wheel" => (0..3).flat_map(|_| volume(false, -120.0)).collect(),
+        "volume-player" => volume(true, 0.0),
         "settings-hover" => vec![go(Screen::Settings), hover(0.4)],
         _ => Vec::new(),
     }
@@ -282,6 +288,29 @@ fn scroll(by: f32) -> Step {
         let position = slint::LogicalPosition::new(size.width * 0.4, size.height * 0.5);
         window.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: -by });
     })
+}
+
+/// Нажать на значок громкости или, если `wheel` не ноль, крутить над ним колесо.
+fn volume(player: bool, wheel: f32) -> Vec<Step> {
+    let mut steps: Vec<Step> = if player { vec![act(Action::OpenPlayer(true))] } else { Vec::new() };
+    steps.push(Box::new(move |app| {
+        let window = app.ui.window();
+        let size = window.size().to_logical(window.scale_factor());
+        let (right, bottom) = match (player, size.width >= SIDE_FROM) {
+            (true, _) => (54.0, 54.0),
+            (false, true) => (50.0, 46.0),
+            (false, false) => (158.0, 50.0),
+        };
+        let (position, button) = (slint::LogicalPosition::new(size.width - right, size.height - bottom), PointerEventButton::Left);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        if wheel != 0.0 {
+            window.dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y: wheel });
+        } else {
+            window.dispatch_event(WindowEvent::PointerPressed { position, button });
+            window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        }
+    }));
+    steps
 }
 
 fn click(x: f32, y: f32) -> Step {
