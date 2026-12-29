@@ -30,10 +30,10 @@ const fn personal(profile: &'static Profile, build: Build) -> Plan {
 
 /// Клиенты без cookie: прямые AAC-потоки и запасные клиенты с расшифровкой.
 const ANONYMOUS: [Plan; 6] = [
+    anon(&IOS, None),
     anon(&ANDROID_VR, None),
     anon(&IOS_PRODUCER, None),
     anon(&VISIONOS, None),
-    anon(&IOS, None),
     anon(&TV_SIMPLY, Some(Build::Tv)),
     anon(&WEB_SAFARI, Some(Build::Web)),
 ];
@@ -45,16 +45,16 @@ const PREMIUM: [Plan; 3] = [
     personal(&TV_SIMPLY, Build::Tv),
 ];
 
-/// На бесплатном тарифе начинаем с прямого `ANDROID_VR` (мгновенный AAC без JS и без SABR),
+/// На бесплатном тарифе начинаем с прямого `IOS` / `ANDROID_VR` (мгновенный AAC без JS и без SABR),
 /// затем пробуем вошедшие клиенты (на случай возрастных ограничений) и остальные анонимные.
 const FREE: [Plan; 9] = [
+    anon(&IOS, None),
     anon(&ANDROID_VR, None),
     personal(&TV, Build::Tv),
     personal(&TV_SIMPLY, Build::Tv),
     personal(&WEB, Build::Web),
     anon(&IOS_PRODUCER, None),
     anon(&VISIONOS, None),
-    anon(&IOS, None),
     anon(&TV_SIMPLY, Some(Build::Tv)),
     anon(&WEB_SAFARI, Some(Build::Web)),
 ];

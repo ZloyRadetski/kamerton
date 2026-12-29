@@ -187,10 +187,13 @@ impl Api {
             .http
             .post(format!("{}/youtubei/v1/{endpoint}?prettyPrint=false", self.host(profile.origin)))
             .header("Content-Type", "application/json")
-            .header("Origin", profile.origin)
             .header("User-Agent", profile.user_agent)
             .header("X-Youtube-Client-Name", profile.number.to_string())
             .header("X-Youtube-Client-Version", &version);
+        // Мобильные клиенты (IOS / Android / visionOS) не шлют заголовок `Origin`: с ним WAF YouTube отвечает 403 Sorry.
+        if credentials.is_some() || profile.device.is_empty() {
+            request = request.header("Origin", profile.origin);
+        }
         if let Some(visitor) = &visitor {
             request = request.header("X-Goog-Visitor-Id", visitor);
         }
