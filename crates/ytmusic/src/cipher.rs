@@ -213,7 +213,7 @@ async fn current_id(api: &Api) -> Result<String> {
 
 /// Скрипты общие для всех, поэтому запрос всегда без cookie.
 async fn download(api: &Api, path: &str) -> Result<String> {
-    let mut response = api.http.get(format!("{}{path}", api.host(YOUTUBE))).send().await.map_err(network)?;
+    let mut response = api.http().get(format!("{}{path}", api.host(YOUTUBE))).send().await.map_err(network)?;
     match response.status().as_u16() {
         200 => {}
         429 => return Err(Error::RateLimited { retry_after_secs: None }),

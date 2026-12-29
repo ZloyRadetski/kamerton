@@ -364,19 +364,87 @@ async fn resolve_skips_a_client_whose_stream_is_cut_off() {
     let (base, log) = server(|request, base| {
         let client = request.body["context"]["client"]["clientName"].as_str().unwrap_or_default();
         match request.path.as_str() {
-            "/media/VISIONOS" => (206, "ab".into()),
-            path if path.starts_with("/media/") => (403, String::new()),
+            "/media/IOS_PRODUCER" => (206, "ab".into()),
+            // Как у YouTube: на отметке ровно в мегабайт ещё отвечает, а конец уже не отдаёт.
+            path if path.starts_with("/media/") => {
+                if request.headers.contains("range: bytes=1048576-") {
+                    (206, "ab".into())
+                } else {
+                    (403, String::new())
+                }
+            }
             _ => (200, player(base, client)),
         }
     })
     .await;
     let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
     let stream = service.resolve(&id(Kind::Track, "v1")).await.unwrap();
-    assert!(stream.url.ends_with("/media/VISIONOS"));
+    assert!(stream.url.ends_with("/media/IOS_PRODUCER"));
     assert_eq!((stream.content_length, stream.duration_ms), (Some(4_000_000), Some(248_000)));
     assert_eq!(stream.headers[0].0, "User-Agent");
     let log = log.lock().unwrap();
-    assert!(log.iter().filter(|r| r.path.starts_with("/media/")).all(|r| r.headers.contains("range: bytes=1048576-1048577")));
+    let probes: Vec<_> = log.iter().filter(|r| r.path.starts_with("/media/")).collect();
+    assert_eq!(probes.len(), 2);
+    assert!(probes.iter().all(|r| r.headers.contains("range: bytes=3999998-3999999")), "проверяем конец файла");
+}
+
+/// Сколько раз спросили плеер, если YouTube первые `refusals` раз отвечает отказом с такой причиной.
+async fn players_asked(reason: &'static str, refusals: usize) -> (bool, usize) {
+    let left = std::sync::atomic::AtomicUsize::new(refusals);
+    let (base, log) = server(move |request, base| match request.path.as_str() {
+        path if path.starts_with("/media/") => (206, "ab".into()),
+        path if path.contains("/browse") => (200, json!({"responseContext": {"visitorData": "visitor-1"}}).to_string()),
+        _ => {
+            use std::sync::atomic::Ordering::SeqCst;
+            if left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                (200, json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": reason}}).to_string())
+            } else {
+                (200, player(base, "x"))
+            }
+        }
+    })
+    .await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    let played = service.resolve(&id(Kind::Track, "v1")).await.is_ok();
+    let log = log.lock().unwrap();
+    let asked: Vec<_> = log.iter().filter(|r| r.path.contains("/player?")).collect();
+    assert!(asked.iter().all(|r| r.body["context"]["client"]["visitorData"] == "visitor-1"), "номер посетителя не теряем");
+    (played, asked.len())
+}
+
+#[tokio::test]
+async fn one_limited_client_does_not_stop_the_track() {
+    for (limited, plays) in [(1, true), (2, true), (usize::MAX, false)] {
+        let left = std::sync::atomic::AtomicUsize::new(limited);
+        let (base, log) = server(move |request, base| match request.path.as_str() {
+            path if path.starts_with("/media/") => (206, "ab".into()),
+            path if path.contains("/browse") => (200, json!({"responseContext": {"visitorData": "visitor-1"}}).to_string()),
+            _ => {
+                use std::sync::atomic::Ordering::SeqCst;
+                if left.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+                    (403, "automated queries".into())
+                } else {
+                    (200, player(base, "x"))
+                }
+            }
+        })
+        .await;
+        let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+        let result = service.resolve(&id(Kind::Track, "v1")).await;
+        assert_eq!(result.is_ok(), plays);
+        if !plays {
+            assert_eq!(result.unwrap_err(), Error::RateLimited { retry_after_secs: None });
+            let asked = log.lock().unwrap().iter().filter(|r| r.path.contains("/player?")).count();
+            assert_eq!(asked, 3, "при настоящей блокировке быстро останавливаемся");
+        }
+    }
+}
+
+#[tokio::test]
+async fn random_bot_refusal_is_retried_but_age_limit_is_not() {
+    assert_eq!(players_asked("Войдите в аккаунт, чтобы подтвердить, что вы не бот", 5).await, (true, 6));
+    // Оба прямых клиента по одному разу, дальше сразу запасной.
+    assert_eq!(players_asked("Войдите в аккаунт, чтобы подтвердить свой возраст", 2).await, (true, 3));
 }
 
 #[tokio::test]
@@ -398,7 +466,7 @@ async fn automated_query_block_is_rate_limiting() {
     let limited = Error::RateLimited { retry_after_secs: None };
     assert_eq!(service.home().await.unwrap_err(), limited);
     assert_eq!(service.resolve(&id(Kind::Track, "v1")).await.unwrap_err(), limited);
-    assert_eq!(log.lock().unwrap().len(), 2, "после отказа другие клиенты не пробуем");
+    assert_eq!(log.lock().unwrap().len(), 4, "по одному повтору на новом соединении, другие клиенты не пробуем");
 }
 
 /// Вошедший пользователь: веб-плеер отдаёт что скажут, телевизор — зашифрованный адрес.

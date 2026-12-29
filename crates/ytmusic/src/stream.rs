@@ -9,9 +9,18 @@ use crate::parse::{array, text};
 use kamerton_core::{AudioStream, AuthState, Error, Result, Service};
 use reqwest::Url;
 use serde_json::{Value, json};
+use std::time::Duration;
 
-/// Без защитного токена (PO token) YouTube часто отдаёт лишь первый мегабайт, дальше 403.
-const PROBE_AT: u64 = 1 << 20;
+/// Где проверять ссылку, если длину файла не сказали.
+const PROBE_AT: u64 = 2 << 20;
+/// Сколько ждать прямых клиентов в каждом круге. Отказы «вы не бот» и «слишком много запросов» относятся к соединению,
+/// поэтому перед повтором открываем новое. Обычный ответ приходит за доли секунды, а с отказом YouTube тянет
+/// до 10 секунд, поэтому сначала ждём мало. Всё вместе должно уложиться в 30 секунд, которые даёт плеер.
+const WAITS: [Duration; 4] =
+    [Duration::from_millis(1200), Duration::from_millis(1200), Duration::from_millis(2500), Duration::from_millis(5000)];
+/// Столько явных «слишком много запросов» терпим, прежде чем считать блокировку настоящей.
+const LIMITED: usize = 3;
+const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 400 });
 
 #[derive(Clone, Copy)]
 struct Plan {
@@ -28,56 +37,89 @@ const fn personal(profile: &'static Profile, build: Build) -> Plan {
     Plan { profile, build: Some(build), signed_in: true }
 }
 
-/// Клиенты без cookie: прямые AAC-потоки и запасные клиенты с расшифровкой.
-const ANONYMOUS: [Plan; 6] = [
-    anon(&IOS, None),
-    anon(&ANDROID_VR, None),
-    anon(&IOS_PRODUCER, None),
-    anon(&VISIONOS, None),
-    anon(&TV_SIMPLY, Some(Build::Tv)),
-    anon(&WEB_SAFARI, Some(Build::Web)),
-];
+/// Прямые AAC-потоки, которые без PO-токена скачиваются целиком.
+const DIRECT: [Plan; 2] = [anon(&VISIONOS, None), anon(&IOS_PRODUCER, None)];
+
+/// Запасные клиенты без cookie. `IOS` и `ANDROID_VR` без PO-токена обычно обрываются
+/// после первого мегабайта (около минуты звука), поэтому годятся только для коротких треков.
+const FALLBACK: [Plan; 4] =
+    [anon(&IOS, None), anon(&ANDROID_VR, None), anon(&TV_SIMPLY, Some(Build::Tv)), anon(&WEB_SAFARI, Some(Build::Web))];
 
 /// С Premium веб-плеер отдаёт 256 кбит/с AAC без PO-токена.
-const PREMIUM: [Plan; 3] = [
-    personal(&WEB, Build::Web),
-    personal(&TV, Build::Tv),
-    personal(&TV_SIMPLY, Build::Tv),
-];
+const PREMIUM: [Plan; 3] = [personal(&WEB, Build::Web), personal(&TV, Build::Tv), personal(&TV_SIMPLY, Build::Tv)];
 
-/// На бесплатном тарифе начинаем с прямого `IOS` / `ANDROID_VR` (мгновенный AAC без JS и без SABR),
-/// затем пробуем вошедшие клиенты (на случай возрастных ограничений) и остальные анонимные.
-const FREE: [Plan; 9] = [
-    anon(&IOS, None),
-    anon(&ANDROID_VR, None),
-    personal(&TV, Build::Tv),
-    personal(&TV_SIMPLY, Build::Tv),
-    personal(&WEB, Build::Web),
-    anon(&IOS_PRODUCER, None),
-    anon(&VISIONOS, None),
-    anon(&TV_SIMPLY, Some(Build::Tv)),
-    anon(&WEB_SAFARI, Some(Build::Web)),
-];
+/// На бесплатном тарифе вход нужен, только когда анонимно не вышло (например, возрастное ограничение).
+const FREE: [Plan; 3] = [personal(&TV, Build::Tv), personal(&TV_SIMPLY, Build::Tv), personal(&WEB, Build::Web)];
+
+/// Почему клиент не дал поток.
+struct Refusal {
+    error: Error,
+    /// Отказ случайный: тот же запрос стоит повторить.
+    again: bool,
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Self { error, again: false }
+    }
+}
 
 pub(crate) async fn resolve(service: &YtMusic, video: &str) -> Result<AudioStream> {
     let free = matches!(service.auth(), AuthState::SignedIn { premium: Some(false), .. });
-    let plans: Vec<Plan> = match service.auth() {
-        AuthState::SignedIn { premium: Some(false), .. } => FREE.to_vec(),
-        AuthState::SignedIn { .. } => PREMIUM.iter().chain(&ANONYMOUS).copied().collect(),
-        AuthState::SignedOut => ANONYMOUS.to_vec(),
+    let (before, after): (&'static [Plan], &'static [Plan]) = match service.auth() {
+        AuthState::SignedIn { premium: Some(false), .. } => (&[], &FREE),
+        AuthState::SignedIn { .. } => (&PREMIUM, &[]),
+        AuthState::SignedOut => (&[], &[]),
     };
+    let direct = WAITS.iter().enumerate().flat_map(|(round, wait)| DIRECT.map(|plan| (round, plan, Some(*wait))));
+    let once = |plans: &'static [Plan]| plans.iter().map(|plan| (0, *plan, None));
+    // Клиенты, которым повтор не поможет.
+    let mut hopeless = vec![];
+    let mut limited = 0;
     let mut failure = None;
-    for plan in plans {
-        match attempt(service, plan, video).await {
+    for (round, plan, wait) in once(before).chain(direct).chain(once(after)).chain(once(&FALLBACK)) {
+        if round > 0 {
+            if hopeless.contains(&plan.profile.name) {
+                continue;
+            }
+            tokio::time::sleep(PAUSE).await;
+        }
+        if !plan.signed_in {
+            ensure_visitor(service).await?;
+        }
+        let work = attempt(service, plan, video);
+        let result = match wait {
+            Some(wait) => tokio::time::timeout(wait, work).await.unwrap_or_else(|_| {
+                Err(Refusal { error: Error::Unavailable("YouTube слишком долго отвечает".into()), again: true })
+            }),
+            None => work.await,
+        };
+        let error = match result {
             Ok(stream) => return Ok(stream),
+            Err(Refusal { error, again }) => {
+                let limit = matches!(error, Error::RateLimited { retry_after_secs: None });
+                limited += usize::from(limit);
+                if again {
+                    service.api.reconnect();
+                } else if !limit {
+                    hopeless.push(plan.profile.name);
+                }
+                error
+            }
+        };
+        match error {
+            Error::RateLimited { retry_after_secs: None } if limited < LIMITED => {
+                tracing::debug!(client = plan.profile.name, "слишком много запросов, пробуем следующий");
+                failure.get_or_insert(error);
+            }
             // Дело не в клиенте: следующий не поможет, а лишний запрос только навредит.
-            Err(error @ (Error::Offline | Error::RateLimited { .. })) => return Err(error),
+            Error::Offline | Error::RateLimited { .. } => return Err(error),
             // На платном тарифе протухший вход сообщаем сразу, на бесплатном — играем через анонимного клиента.
-            Err(Error::AuthRequired) if plan.profile.name == WEB.name && !free => return Err(Error::AuthRequired),
-            Err(Error::AuthRequired) => {
+            Error::AuthRequired if plan.profile.name == WEB.name && !free => return Err(Error::AuthRequired),
+            Error::AuthRequired => {
                 tracing::debug!(client = plan.profile.name, "клиент потребовал вход, пробуем следующий");
             }
-            Err(error) => {
+            error => {
                 tracing::debug!(client = plan.profile.name, %error, "клиент не дал поток");
                 if plan.signed_in || failure.is_none() {
                     failure = Some(error);
@@ -85,10 +127,12 @@ pub(crate) async fn resolve(service: &YtMusic, video: &str) -> Result<AudioStrea
             }
         }
     }
+    // Все попытки впустую: возможно, YouTube невзлюбил именно этот номер посетителя.
+    service.api.forget_visitor();
     Err(failure.unwrap_or_else(|| Error::Unavailable("YouTube не дал звук этого трека".into())))
 }
 
-async fn attempt(service: &YtMusic, plan: Plan, video: &str) -> Result<AudioStream> {
+async fn attempt(service: &YtMusic, plan: Plan, video: &str) -> std::result::Result<AudioStream, Refusal> {
     let api = &service.api;
     let profile = plan.profile;
     let mut body = json!({ "videoId": video, "contentCheckOk": true, "racyCheckOk": true });
@@ -101,19 +145,11 @@ async fn attempt(service: &YtMusic, plan: Plan, video: &str) -> Result<AudioStre
         }
         None => None,
     };
-    let response = if plan.signed_in {
-        service.personal(profile, "player", body).await?
-    } else {
-        service.anonymous(profile, "player", body).await?
-    };
-    check_playable(&response).inspect_err(|_| {
-        // Отказ «ты бот» часто привязан к номеру посетителя.
-        if !plan.signed_in && response["playabilityStatus"]["status"] == "LOGIN_REQUIRED" {
-            api.forget_visitor();
-        }
-    })?;
+    let response =
+        if plan.signed_in { service.personal(profile, "player", body).await? } else { service.anonymous(profile, "player", body).await? };
+    check_playable(&response).map_err(|error| Refusal { again: !plan.signed_in && suspects_bot(&response), error })?;
     if response["videoDetails"]["videoId"].as_str().is_some_and(|id| id != video) {
-        return Err(Error::Unavailable("YouTube подменил трек".into()));
+        return Err(Error::Unavailable("YouTube подменил трек".into()).into());
     }
     let streaming = &response["streamingData"];
     let format = pick(streaming, player.is_some()).ok_or_else(|| {
@@ -141,6 +177,32 @@ async fn attempt(service: &YtMusic, plan: Plan, video: &str) -> Result<AudioStre
         content_length,
         duration_ms,
     })
+}
+
+/// Без номера посетителя YouTube почти всегда считает нас ботом. Обычно номер уже есть: его дала главная страница.
+async fn ensure_visitor(service: &YtMusic) -> Result<()> {
+    if service.api.has_visitor() {
+        return Ok(());
+    }
+    let ask = || service.anonymous(&WEB, "browse", json!({ "browseId": "FEmusic_home" }));
+    let mut reply = tokio::time::timeout(WAITS[2], ask()).await;
+    if reply.is_err() {
+        service.api.reconnect();
+        reply = tokio::time::timeout(WAITS[3], ask()).await;
+    }
+    match reply {
+        Ok(Err(error @ (Error::Offline | Error::RateLimited { .. }))) => Err(error),
+        // Без номера шансы хуже, но они есть.
+        _ => Ok(()),
+    }
+}
+
+/// `LOGIN_REQUIRED` бывает и из-за возраста или закрытого видео: там повтор не поможет.
+fn suspects_bot(response: &Value) -> bool {
+    let status = &response["playabilityStatus"];
+    // Язык ответа задаём мы сами (`hl`), но английский текст тоже встречается.
+    let reason = status["reason"].as_str().unwrap_or_default().to_lowercase();
+    status["status"] == "LOGIN_REQUIRED" && (reason.contains("бот") || reason.contains("bot"))
 }
 
 /// Готовый адрес из `url` или `signatureCipher`: подпись и `n` считает скрипт плеера.
@@ -213,10 +275,12 @@ fn pick(streaming: &Value, ciphered: bool) -> Option<&Value> {
     audio.or_else(|| array(&streaming["formats"]).iter().filter(usable).find(|f| f["itag"] == 18))
 }
 
-async fn probe(api: &Api, profile: &Profile, url: &str, length: Option<u64>) -> Result<()> {
-    let at = if length.is_some_and(|l| l <= PROBE_AT + 1) { 0 } else { PROBE_AT };
+/// Без PO-токена YouTube может отдать только начало, дальше 403. Граница плавает чуть за первым мегабайтом,
+/// поэтому спрашиваем самый конец файла.
+async fn probe(api: &Api, profile: &Profile, url: &str, length: Option<u64>) -> std::result::Result<(), Refusal> {
+    let at = length.map_or(PROBE_AT, |length| length.saturating_sub(2));
     let response = api
-        .http
+        .http()
         .get(url)
         .header("User-Agent", profile.user_agent)
         .header("Range", format!("bytes={at}-{}", at + 1))
@@ -225,10 +289,13 @@ async fn probe(api: &Api, profile: &Profile, url: &str, length: Option<u64>) -> 
         .map_err(network)?;
     match response.status().as_u16() {
         200 | 206 => Ok(()),
-        429 => Err(Error::RateLimited { retry_after_secs: None }),
-        // Файл короче мегабайта, а длину не сказали.
+        429 => Err(Error::RateLimited { retry_after_secs: None }.into()),
+        // Файл короче, а длину не сказали.
         416 => Ok(()),
-        _ => Err(Error::Unavailable("YouTube отдаёт только начало трека: без защитного токена целиком его не скачать".into())),
+        _ => Err(Refusal {
+            error: Error::Unavailable("YouTube отдаёт только начало трека: без защитного токена целиком его не скачать".into()),
+            again: true,
+        }),
     }
 }
 

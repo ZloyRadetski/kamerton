@@ -32,14 +32,22 @@ async fn open_album() {
 
 #[tokio::test]
 #[ignore = "ходит в YouTube"]
-async fn resolve_and_download_beginning() {
+async fn resolve_and_download_whole_track() {
     let stream = service().resolve(&MediaId::new("ytmusic", Kind::Track, TRACK)).await.unwrap();
     assert!(stream.mime.starts_with("audio/mp4"), "{}", stream.mime);
-    let mut request = reqwest::Client::new().get(&stream.url).header("Range", "bytes=0-262143");
-    for (name, value) in &stream.headers {
-        request = request.header(name, value);
+    let length = stream.content_length.unwrap();
+    let http = reqwest::Client::new();
+    // Кусками, как плеер: без защитного токена YouTube обрывает трек после первого мегабайта.
+    let mut at = 0;
+    while at < length {
+        let end = (at + 512 * 1024).min(length);
+        let mut request = http.get(&stream.url).header("Range", format!("bytes={at}-{}", end - 1));
+        for (name, value) in &stream.headers {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.map_err(reqwest::Error::without_url).unwrap();
+        assert_eq!(response.status().as_u16(), 206, "байт {at} из {length}");
+        assert_eq!(response.bytes().await.map_err(reqwest::Error::without_url).unwrap().len() as u64, end - at);
+        at = end;
     }
-    let response = request.send().await.map_err(reqwest::Error::without_url).unwrap();
-    assert_eq!(response.status().as_u16(), 206);
-    assert_eq!(response.bytes().await.map_err(reqwest::Error::without_url).unwrap().len(), 256 * 1024);
 }

@@ -129,35 +129,69 @@ pub(crate) struct Reply {
 }
 
 pub(crate) struct Api {
-    pub http: reqwest::Client,
+    http: Mutex<reqwest::Client>,
     /// Тесты подменяют адрес на локальный.
     pub base: String,
     /// Анонимный номер посетителя: без него YouTube не продолжает списки и чаще считает нас ботом.
     visitor: Mutex<Option<String>>,
 }
 
+fn client(base: &str) -> Result<reqwest::Client> {
+    // Провайдер уже мог выбрать кто-то другой — это не ошибка.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(30))
+        // Перенаправление от API — это всегда отказ, и куки по нему слать незачем.
+        .redirect(reqwest::redirect::Policy::none());
+    #[cfg(target_os = "android")]
+    let builder =
+        builder.tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|der| reqwest::Certificate::from_der(der).ok()));
+    #[cfg(not(test))]
+    let _ = base;
+    #[cfg(test)]
+    let builder = if base == ORIGIN { builder } else { builder.no_proxy() };
+    builder.build().map_err(|_| Error::Other("не удалось создать HTTP-клиент".into()))
+}
+
 impl Api {
     pub fn new(base: &str) -> Result<Self> {
-        // Провайдер уже мог выбрать кто-то другой — это не ошибка.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let builder = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(2)
-            .pool_idle_timeout(Duration::from_secs(30))
-            // Перенаправление от API — это всегда отказ, и куки по нему слать незачем.
-            .redirect(reqwest::redirect::Policy::none());
-        #[cfg(target_os = "android")]
-        let builder = builder
-            .tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|der| reqwest::Certificate::from_der(der).ok()));
-        #[cfg(test)]
-        let builder = if base == ORIGIN { builder } else { builder.no_proxy() };
-        let http = builder.build().map_err(|_| Error::Other("не удалось создать HTTP-клиент".into()))?;
+        let http = Mutex::new(client(base)?);
         Ok(Self { http, base: base.to_owned(), visitor: Mutex::new(None) })
     }
 
+    pub fn http(&self) -> reqwest::Client {
+        self.http.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Начать новые соединения. За прокси или VPN с несколькими выходами YouTube отказывает конкретному выходу,
+    /// и на старом соединении отказ повторялся бы вечно.
+    pub fn reconnect(&self) {
+        if let Ok(http) = client(&self.base) {
+            *self.http.lock().unwrap_or_else(|e| e.into_inner()) = http;
+        }
+    }
+
     pub async fn post(
+        &self,
+        profile: &Profile,
+        endpoint: &str,
+        body: Map<String, Value>,
+        credentials: Option<&Credentials>,
+    ) -> Result<Reply> {
+        let result = self.send(profile, endpoint, body.clone(), credentials).await;
+        if !matches!(result, Err(Error::RateLimited { retry_after_secs: None })) {
+            return result;
+        }
+        self.reconnect();
+        // Плеер повторяет сам, с другим клиентом. Отклонённый запрос YouTube не выполнял, повторять его безопасно.
+        if endpoint == "player" { result } else { self.send(profile, endpoint, body, credentials).await }
+    }
+
+    async fn send(
         &self,
         profile: &Profile,
         endpoint: &str,
@@ -184,7 +218,7 @@ impl Api {
         body.insert("context".into(), json!({ "client": client }));
 
         let mut request = self
-            .http
+            .http()
             .post(format!("{}/youtubei/v1/{endpoint}?prettyPrint=false", self.host(profile.origin)))
             .header("Content-Type", "application/json")
             .header("User-Agent", profile.user_agent)
@@ -239,6 +273,10 @@ impl Api {
         if self.base == ORIGIN { origin } else { &self.base }
     }
 
+    pub fn has_visitor(&self) -> bool {
+        self.visitor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     /// Посетитель привязан к аккаунту: после входа и выхода берём нового.
     pub fn forget_visitor(&self) {
         *self.visitor.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -273,12 +311,7 @@ fn status_error(status: u16, sorry: bool, retry_after_secs: Option<u64>, signed_
 fn logged_out(json: &Value) -> bool {
     let services = json.pointer("/responseContext/serviceTrackingParams").and_then(Value::as_array);
     let mut saw_zero = false;
-    for p in services
-        .into_iter()
-        .flatten()
-        .filter_map(|s| s.get("params").and_then(Value::as_array))
-        .flatten()
-    {
+    for p in services.into_iter().flatten().filter_map(|s| s.get("params").and_then(Value::as_array)).flatten() {
         if p["key"] == "logged_in" {
             if p["value"] == "1" {
                 return false;
