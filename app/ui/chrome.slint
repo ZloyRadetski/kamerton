@@ -10,14 +10,18 @@ import { Nav, Page, Player, Sidebar } from "state.slint";
 component SidebarRow inherits Rectangle {
     in property <PlaylistItem> item;
     private property <bool> opened: root.item.key == Nav.opened-card;
+    private property <bool> current: root.item.key == Player.source;
+    private property <bool> starting: root.item.key == Player.starting;
+    private property <bool> hot: row.hovered || row.has-focus || play-btn.hovered || play-btn.has-focus;
     height: 50px;
-    Press {
+    row := Press {
         x: 0;
         y: 0;
         width: parent.width;
         height: 48px;
         border-radius: 12px;
-        background: root.opened ? Theme.raised : transparent;
+        background: root.opened ? Theme.raised : (root.hot ? #ffffff12 : transparent);
+        flat: true;
         label: root.item.title;
         clicked => { Page.open-card(root.item.key); }
         context(x, y) => { Page.card-menu(root.item.key, x, y); }
@@ -40,12 +44,39 @@ component SidebarRow inherits Rectangle {
             x: 58px;
             width: parent.width - self.x - (root.item.pinned ? 34px : 8px);
             text: root.item.title;
-            color: root.item.key == Player.source ? Theme.accent : (root.opened ? Theme.text : Theme.soft);
+            color: root.current ? Theme.accent : (root.opened ? Theme.text : Theme.soft);
             font-size: 16px;
             font-weight: root.opened ? 600 : 500;
             vertical-alignment: center;
             overflow: elide;
             accessible-role: none;
+        }
+    }
+    play-btn := Press {
+        x: 14px;
+        y: 8px;
+        width: 32px;
+        height: 32px;
+        border-radius: root.item.round ? 16px : 8px;
+        background: self.hovered ? Theme.accent : #000000a8;
+        animate background { duration: 120ms; }
+        flat: true;
+        enabled: root.hot || root.current || root.starting;
+        opacity: root.hot || root.current || root.starting ? 1.0 : 0.0;
+        animate opacity { duration: 120ms; }
+        ring: self.hovered ? #000000 : #ffffff;
+        label: root.current && Player.playing ? Strings.action-pause : Strings.listen-card(root.item.title);
+        clicked => { Page.play-card(root.item.key); }
+        context(x, y) => { Page.card-menu(root.item.key, x, y); }
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            size: 16px;
+            weight: 1.6;
+            filled: true;
+            commands: root.current && Player.playing ? Icons.pause : Icons.play;
+            color: (play-btn.hovered ? #000000 : (root.current || root.starting ? Theme.accent : #ffffff))
+                .with-alpha(root.starting ? 0.25 + 0.75 * abs(sin(animation-tick() / 1s * 180deg)) : 1);
         }
     }
 }
