@@ -865,6 +865,19 @@ impl Controller {
         PageModel { can_clear: !upcoming.is_empty(), can_radio, queue_len: upcoming.len() as i32, ..ready(rows) }
     }
 
+    /// «+0,5 с»: на сколько строки позже своего времени.
+    fn lyrics_shift_text(&self) -> String {
+        let shift = self.lyrics_shift();
+        let sign = match shift {
+            0 => "",
+            1.. => "+",
+            _ => "−",
+        };
+        let seconds = (f64::from(shift.abs()) / 1000.0).to_string();
+        let seconds = seconds.replace('.', &self.catalog.get("decimal-mark"));
+        self.catalog.fmt("player-lyrics-shift", &[("seconds", &format!("{sign}{seconds}"))])
+    }
+
     fn player_model(&self) -> PlayerModel {
         let p = &self.player;
         let caps = self.capabilities();
@@ -913,6 +926,7 @@ impl Controller {
             lyrics: lyrics.map(|l| l.lines.iter().map(|l| l.text.clone()).collect()).unwrap_or_default(),
             lyrics_source: lyrics.map(|l| l.source.clone()).unwrap_or_default(),
             lyrics_state,
+            lyrics_shift: self.lyrics_shift_text(),
         }
     }
 

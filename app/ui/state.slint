@@ -211,6 +211,8 @@ export global Player {
     in property <int> line: -1;
     in property <LyricsState> lyrics-state;
     in property <string> lyrics-source;
+    // На сколько строки сдвинуты, например «+0,5 с».
+    in property <string> lyrics-shift;
     // Растёт, когда приходит другой текст.
     in property <int> lyrics-stamp;
     callback toggle();
@@ -228,6 +230,8 @@ export global Player {
     callback set-volume(float);
     callback toggle-mute();
     callback line-clicked(int);
+    // Позже (1) или раньше (-1) на шаг, 0 — как было.
+    callback shift-lyrics(int);
 }
 
 // Смена трека: старый уезжает, новый приезжает на его место. Что играло до этого, помним здесь.

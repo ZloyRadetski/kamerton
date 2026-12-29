@@ -486,6 +486,7 @@ impl App {
         set!(Player, set_volume, player.volume);
         set!(Player, set_lyrics_state, player.lyrics_state);
         set!(Player, set_lyrics_source, player.lyrics_source);
+        set!(Player, set_lyrics_shift, player.lyrics_shift);
         if fresh || old.player.lyrics != model.player.lyrics {
             let player = ui.global::<ui::Player>();
             player.set_lyrics(strings(&model.player.lyrics));
@@ -975,6 +976,7 @@ fn callbacks(ui: &AppWindow) {
     on!(Player.on_set_volume(volume) => Action::Volume(volume));
     on!(Player.on_toggle_mute() => Action::ToggleMute);
     on!(Player.on_line_clicked(line) => Action::LyricLine(line));
+    on!(Player.on_shift_lyrics(steps) => Action::ShiftLyrics(steps));
     on!(Settings.on_select(id) => Action::Select(id.into()));
     on!(Settings.on_connect(id) => Action::Connect(id.into()));
     on!(Settings.on_logout(id) => Action::Logout(id.into()));
@@ -1139,6 +1141,9 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_player_no_lyrics(g("player-no-lyrics"));
     s.set_player_collapse_lyrics(g("player-collapse-lyrics"));
     s.set_player_expand_lyrics(g("player-expand-lyrics"));
+    s.set_player_lyrics_earlier(g("player-lyrics-earlier"));
+    s.set_player_lyrics_later(g("player-lyrics-later"));
+    s.set_player_lyrics_reset(g("player-lyrics-reset"));
     s.set_player_collapse(g("player-collapse"));
     s.set_player_expand(g("player-expand"));
     s.set_player_save(g("player-save"));

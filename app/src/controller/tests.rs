@@ -956,6 +956,44 @@ fn lyrics_come_from_shared_base_when_service_has_none() {
 }
 
 #[test]
+fn lyrics_shift_moves_lines_and_is_kept_per_source() {
+    let a = Fake::new("a", "A", true);
+    let finder: LyricsFinder = Arc::new(|_, provider| {
+        Box::pin(async move {
+            let source = provider.as_str().to_owned();
+            let line = |at_ms, text: &str| LyricLine { at_ms: Some(at_ms), text: text.into() };
+            let found = matches!(provider, LyricsProvider::Kugou | LyricsProvider::Netease);
+            Ok(found.then(|| Lyrics { lines: vec![line(0, "раз"), line(600_000, "два")], source }))
+        })
+    });
+    let mut rig = Rig::with_finder(&[&a], Some(finder));
+    rig.until("вход", |m| hero(m).is_some());
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+    let model = rig.until("текст", |m| m.player.lyrics_source == "kugou");
+    let zero = model.player.lyrics_shift;
+    assert_eq!(rig.controller.position().line, 0);
+
+    // Текст обгонял музыку: сдвигаем позже, и первая строка ещё не наступила.
+    rig.ui(Action::ShiftLyrics(60));
+    assert_eq!(rig.controller.position().line, -1);
+    assert!(rig.controller.model().player.lyrics_shift.starts_with("+15"));
+    rig.ui(Action::ShiftLyrics(1));
+    assert_eq!(rig.controller.lyrics_shift(), prefs::LYRICS_SHIFT_MAX, "дальше предела не едет");
+
+    // У другого источника своё время, а вернувшись, находим прежний сдвиг.
+    rig.ui(Action::MoveLyricsProvider { id: "netease".into(), delta: -1 });
+    rig.until("другой источник", |m| m.player.lyrics_source == "netease" && m.player.lyrics_shift == zero);
+    rig.ui(Action::MoveLyricsProvider { id: "netease".into(), delta: 1 });
+    rig.until("прежний источник", |m| m.player.lyrics_source == "kugou" && m.player.lyrics_shift != zero);
+
+    rig.ui(Action::ShiftLyrics(0));
+    assert_eq!(rig.controller.position().line, 0);
+    rig.ui(Action::ShiftLyrics(-2));
+    assert!(rig.controller.model().player.lyrics_shift.starts_with('−'));
+    assert_eq!(rig.controller.lyrics_shift(), -2 * prefs::LYRICS_SHIFT_STEP);
+}
+
+#[test]
 fn lyrics_priority_live_over_plain_and_configurable_order() {
     let a = Fake::new("a", "A", true);
     let finder: LyricsFinder = Arc::new(|_track, provider| {

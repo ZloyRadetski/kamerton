@@ -100,6 +100,10 @@ pub fn default_lyrics_providers() -> Vec<LyricsProviderPref> {
 /// Самое долгое наложение треков, в секундах.
 pub const CROSSFADE_MAX: u32 = 12;
 
+/// Шаг и предел сдвига текста, в миллисекундах.
+pub const LYRICS_SHIFT_STEP: i32 = 250;
+pub const LYRICS_SHIFT_MAX: i32 = 15_000;
+
 fn default_true() -> bool {
     true
 }
@@ -197,6 +201,8 @@ pub struct Prefs {
     /// Порядок и включённость провайдеров текстов.
     #[serde(default, deserialize_with = "deserialize_lyrics_providers")]
     pub lyrics_providers: Vec<LyricsProviderPref>,
+    /// Трек и источник текста → на сколько миллисекунд показывать строки позже (меньше нуля — раньше).
+    pub lyrics_shifts: HashMap<String, i32>,
     /// Язык интерфейса: по умолчанию системный.
     pub language: Language,
     /// Что делать при закрытии окна, если есть трей.
@@ -233,6 +239,7 @@ impl Default for Prefs {
             motion: true,
             netease: true,
             lyrics_providers: default_lyrics_providers(),
+            lyrics_shifts: HashMap::new(),
             language: Language::Auto,
             close_action: CloseAction::Ask,
             autoplay: true,
@@ -306,6 +313,16 @@ impl Prefs {
 
     pub fn enabled_lyrics_providers(&self) -> Vec<LyricsProvider> {
         self.lyrics_providers.iter().filter(|p| p.enabled).map(|p| p.id).collect()
+    }
+
+    /// Сдвинуть текст на `steps` шагов; ноль возвращает его на место.
+    pub fn shift_lyrics(&mut self, key: String, steps: i32) {
+        let old = self.lyrics_shifts.get(&key).copied().unwrap_or(0);
+        let new = if steps == 0 { 0 } else { old.saturating_add(steps.saturating_mul(LYRICS_SHIFT_STEP)) };
+        match new.clamp(-LYRICS_SHIFT_MAX, LYRICS_SHIFT_MAX) {
+            0 => self.lyrics_shifts.remove(&key),
+            new => self.lyrics_shifts.insert(key, new),
+        };
     }
 
     pub fn toggle_lyrics_provider(&mut self, id: LyricsProvider) -> bool {

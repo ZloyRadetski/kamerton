@@ -51,6 +51,47 @@ component TrackCover inherits Rectangle {
     }
 }
 
+// Сдвиг текста: строки раньше или позже музыки, нажатие на число возвращает как было.
+component LyricsShift inherits Rectangle {
+    private property <length> side: Nav.wide ? 32px : 44px;
+    width: row.preferred-width;
+    height: root.side;
+    border-radius: self.height / 2;
+    background: Theme.raised;
+    // Нажатие мимо кнопок не должно попадать в строку под ними.
+    TouchArea { }
+    row := HorizontalLayout {
+        RoundButton {
+            size: root.side;
+            icon: Icons.minus;
+            icon-size: 16px;
+            label: Strings.player-lyrics-earlier;
+            clicked => { Player.shift-lyrics(-1); }
+        }
+        Press {
+            width: 60px;
+            border-radius: self.height / 2;
+            label: Strings.player-lyrics-reset;
+            clicked => { Player.shift-lyrics(0); }
+            Text {
+                text: Player.lyrics-shift;
+                color: Theme.text;
+                font-size: 13px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        RoundButton {
+            size: root.side;
+            icon: Icons.plus;
+            icon-size: 16px;
+            label: Strings.player-lyrics-later;
+            clicked => { Player.shift-lyrics(1); }
+        }
+    }
+}
+
 component Lyrics inherits Rectangle {
     in property <length> font-size;
     in property <length> line-height;
@@ -212,6 +253,12 @@ component Lyrics inherits Rectangle {
             height: view.height;
             quiet: root.synced;
             scroll-to(y) => { view.content-y = y; }
+        }
+        // На компьютере сдвиг виден под мышью, на телефоне — когда текст развёрнут.
+        if root.synced && (Nav.wide ? lyrics-hover.has-hover : Nav.lyrics-expanded && root.interactive): LyricsShift {
+            // Сверху на телефоне закрывал бы первую строку, снизу на компьютере — значок громкости.
+            x: parent.width - self.width - (Nav.wide ? 12px : 0px);
+            y: Nav.wide ? max(0px, (root.line-height - self.height) / 2) : parent.height - self.height;
         }
     }
     // Активная строка держится в чистой зоне с учётом её реальной высоты при переносе.

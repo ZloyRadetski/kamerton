@@ -165,6 +165,8 @@ pub enum Action {
     /// Выключить звук или вернуть прежнюю громкость.
     ToggleMute,
     LyricLine(i32),
+    /// Текст позже (больше нуля) или раньше на столько шагов; ноль — вернуть как было.
+    ShiftLyrics(i32),
     Select(String),
     Connect(String),
     Logout(String),
@@ -2596,6 +2598,18 @@ impl Controller {
         }
     }
 
+    /// У другого источника своё время строк, поэтому сдвиг помним для пары «трек и источник».
+    fn lyrics_shift_key(&self) -> Option<String> {
+        match (&self.lyrics_of, &self.lyrics.load) {
+            (Some(track), Load::Ready(Some(lyrics))) => Some(format!("{track} {}", lyrics.source)),
+            _ => None,
+        }
+    }
+
+    fn lyrics_shift(&self) -> i32 {
+        self.lyrics_shift_key().and_then(|key| self.prefs.lyrics_shifts.get(&key).copied()).unwrap_or(0)
+    }
+
     fn can_lyrics(&self) -> bool {
         self.capabilities().lyrics || self.finder.is_some()
     }
@@ -3117,7 +3131,13 @@ impl Controller {
                 if let Load::Ready(Some(lyrics)) = &self.lyrics.load
                     && let Some(at) = usize::try_from(i).ok().and_then(|i| lyrics.lines.get(i)).and_then(|l| l.at_ms)
                 {
-                    self.session.send(Command::Seek(at));
+                    self.session.send(Command::Seek(at.saturating_add_signed(self.lyrics_shift().into())));
+                }
+            }
+            Action::ShiftLyrics(steps) => {
+                if let Some(key) = self.lyrics_shift_key() {
+                    self.prefs.shift_lyrics(key, steps);
+                    self.save();
                 }
             }
             Action::Select(id) => {
@@ -3634,7 +3654,8 @@ impl Controller {
         let progress = self.duration().filter(|&d| d > 0).map_or(0.0, |d| (position as f64 / d as f64) as f32);
         let line = match &self.lyrics.load {
             Load::Ready(Some(lyrics)) if lyrics.lines.iter().all(|l| l.at_ms.is_some()) => {
-                lyrics.lines.iter().rposition(|l| l.at_ms.is_some_and(|at| at <= position)).map_or(-1, |i| i as i32)
+                let shift = i64::from(self.lyrics_shift());
+                lyrics.lines.iter().rposition(|l| l.at_ms.is_some_and(|at| at as i64 + shift <= position as i64)).map_or(-1, |i| i as i32)
             }
             _ => -1,
         };

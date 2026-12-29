@@ -67,6 +67,8 @@ pub const SCREENS: &[&str] = &[
     "long-drag",
     "lyrics-hover",
     "settings-hover",
+    "lyrics-shift",
+    "lyrics-shift-side",
     "volume",
     "volume-wheel",
     "volume-player",
@@ -239,6 +241,30 @@ fn steps(screen: &str) -> Vec<Step> {
         "clip" => vec![act(Action::OpenPlayer(true)), film(640, 360, true)],
         "motion" => vec![act(Action::OpenPlayer(true)), film(480, 480, false)],
         "settings-video" => vec![go(Screen::Settings), scroll(500.0)],
+        "lyrics-shift" => vec![
+            act(Action::OpenPlayer(true)),
+            act(Action::ToggleLyricsSize),
+            act(Action::ShiftLyrics(3)),
+            hover(0.7),
+            // Настоящее нажатие на «+»: сдвиг станет на шаг больше.
+            Box::new(|app| {
+                let size = app.ui.window().size().to_logical(app.ui.window().scale_factor());
+                let (x, y) = if size.width >= 720.0 { (60.0, 253.0) } else { (50.0, size.height - 38.0) };
+                let (position, button) = (slint::LogicalPosition::new(size.width - x, y), PointerEventButton::Left);
+                for event in [
+                    WindowEvent::PointerMoved { position },
+                    WindowEvent::PointerPressed { position, button },
+                    WindowEvent::PointerReleased { position, button },
+                ] {
+                    app.ui.window().dispatch_event(event);
+                }
+            }),
+        ],
+        "lyrics-shift-side" => vec![Box::new(|app| {
+            let size = app.ui.window().size().to_logical(app.ui.window().scale_factor());
+            let position = slint::LogicalPosition::new(size.width - 200.0, size.height - 120.0);
+            app.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        })],
         "volume" => volume(false, 0.0),
         "volume-wheel" => (0..3).flat_map(|_| volume(false, -120.0)).collect(),
         "volume-player" => volume(true, 0.0),

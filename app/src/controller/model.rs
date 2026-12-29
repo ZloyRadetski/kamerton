@@ -129,6 +129,7 @@ pub struct PlayerModel {
     pub lyrics: Vec<String>,
     pub lyrics_state: LyricsState,
     pub lyrics_source: String,
+    pub lyrics_shift: String,
 }
 
 /// Загрузки активного сервиса: настройки, сводка и открытый вопрос.
