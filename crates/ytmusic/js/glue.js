@@ -6,9 +6,18 @@ function prepare(player) {
   return jsc.default({ type: "player", player, requests: [], output_preprocessed: true }).preprocessed_player;
 }
 
-function solve(code, n, sig) {
-  const found = {};
-  Function("_result", code)(found);
-  const run = (kind, value) => (value == null ? null : String(found[kind](value)));
+let cachedKey = null;
+let cachedFound = null;
+
+function solve(key, code, n, sig) {
+  if (key == null || cachedKey !== key) {
+    cachedKey = null;
+    cachedFound = null;
+    const found = {};
+    Function("_result", code)(found);
+    cachedKey = key;
+    cachedFound = found;
+  }
+  const run = (kind, value) => (value == null ? null : String(cachedFound[kind](value)));
   return JSON.stringify({ n: run("n", n), sig: run("sig", sig) });
 }

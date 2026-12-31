@@ -26,7 +26,10 @@ use serde_json::{Map, Value, json};
 use std::{
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::AtomicUsize},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU16, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -69,6 +72,10 @@ pub struct YtMusic {
     cipher: Arc<Cipher>,
     /// Какой прямой клиент сработал в прошлый раз: с него и начинаем.
     lead: AtomicUsize,
+    /// Номер авторизованного клиента, который дал звук в прошлый раз (`0` — ещё не знаем).
+    signed_lead: AtomicU16,
+    /// Когда анонимные прямые клиенты не сработали при активном входе: временно пропускаем их.
+    anon_blocked: Mutex<Option<Instant>>,
     secrets: Arc<dyn SecretStore>,
     state: Mutex<State>,
     /// Запись и стирание секретов по очереди, чтобы поздняя запись не пережила выход.
@@ -130,6 +137,8 @@ impl YtMusic {
             gate: Gate::default(),
             cipher: Arc::new(Cipher::new(cache)),
             lead: AtomicUsize::new(0),
+            signed_lead: AtomicU16::new(0),
+            anon_blocked: Mutex::default(),
             secrets,
             state: Mutex::default(),
             store: Arc::default(),
@@ -275,6 +284,8 @@ impl YtMusic {
         *state = State { generation: state.generation + 1, session: Some(session), saved: Some(Instant::now()), unsaved: false };
         drop(state);
         drop(guard);
+        self.signed_lead.store(0, Ordering::Relaxed);
+        *self.anon_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(AuthState::SignedIn { account, premium })
     }
 
@@ -456,10 +467,18 @@ impl Service for YtMusic {
                 }
             });
         }
-        // Бесплатному тарифу скрипт плеера почти никогда не нужен.
-        if self.allow_browser && matches!(auth, AuthState::SignedIn { premium, .. } if premium != Some(false)) {
-            let (api, cipher) = (self.api.clone(), self.cipher.clone());
-            tokio::spawn(async move { cipher.warm_up(&api).await });
+        // Скрипты плеера готовим заранее: при входе TV нужен и бесплатному тарифу (если анонимный доступ
+        // закрыт проверкой «вы не бот»), и платному как основной запасной клиент.
+        if self.allow_browser {
+            let builds: &'static [cipher::Build] = match auth {
+                AuthState::SignedIn { premium: Some(false), .. } => &[cipher::Build::Tv],
+                AuthState::SignedIn { .. } => &[cipher::Build::Web, cipher::Build::Tv],
+                AuthState::SignedOut => &[],
+            };
+            if !builds.is_empty() {
+                let (api, cipher) = (self.api.clone(), self.cipher.clone());
+                tokio::spawn(async move { cipher.warm_up(&api, builds).await });
+            }
         }
         Ok(auth)
     }
@@ -511,6 +530,8 @@ impl Service for YtMusic {
             *state = State { generation: state.generation + 1, ..State::default() };
         }
         self.api.forget_visitor();
+        self.signed_lead.store(0, Ordering::Relaxed);
+        *self.anon_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let secrets = self.secrets.clone();
         blocking(move || {
             let _guard = guard;

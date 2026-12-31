@@ -865,6 +865,75 @@ async fn free_account_plays_via_android_vr_without_premium() {
     assert!(!vr.headers.contains("secret"), "на анонимного клиента ANDROID_VR cookie не уходят");
 }
 
+#[tokio::test]
+async fn signed_in_remembers_working_client() {
+    let sabr = || (200, r#"{"playabilityStatus":{"status":"OK"},"streamingData":{"serverAbrStreamingUrl":"https://x"}}"#.to_owned());
+    let (base, log) = server(signed_in_youtube(sabr)).await;
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    submit(&service, COOKIE).await.unwrap();
+    for _ in 0..3 {
+        service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    }
+    let log = log.lock().unwrap();
+    let web = log.iter().filter(|r| r.body["context"]["client"]["clientName"] == "WEB_REMIX" && r.path.contains("/player")).count();
+    let tv = log.iter().filter(|r| r.body["context"]["client"]["clientName"] == "TVHTML5" && r.path.contains("/player")).count();
+    assert_eq!(web, 1, "после первого отказа WEB_REMIX сразу ходим в TVHTML5");
+    assert_eq!(tv, 3);
+}
+
+#[tokio::test]
+async fn free_account_skips_bot_blocked_anon_after_first_failure() {
+    let (base, log) = server(|request, base| {
+        if request.path.contains("account_menu") {
+            let menu = json!({"actions": [{"openPopupAction": {"popup": {"multiPageMenuRenderer": {
+                "header": {"activeAccountHeaderRenderer": {"accountName": {"runs": [{"text": "Free"}]}}},
+                "sections": [{"browseId": "SPunlimited"}]
+            }}}}]});
+            return (200, menu.to_string());
+        }
+        if request.path == "/iframe_api" {
+            return (200, r"var scriptUrl = 'https:\/\/www.youtube.com\/s\/player\/0a1b2c3d\/www-widgetapi.js'".into());
+        }
+        if request.path.starts_with("/s/player/0a1b2c3d/") {
+            return (200, crate::cipher::tests::PLAYER.into());
+        }
+        if request.path.starts_with("/media/tv") {
+            return (206, "ab".into());
+        }
+        if request.path.contains("/browse") {
+            return (200, json!({"responseContext": {"visitorData": "v1"}}).to_string());
+        }
+        let client = request.body["context"]["client"]["clientName"].as_str().unwrap_or_default();
+        if client == "TVHTML5" {
+            let mut body: Value = serde_json::from_str(&player(base, "tv")).unwrap();
+            body["streamingData"]["adaptiveFormats"][0]["url"] = json!(format!("{base}/media/tv?n=abc&expire=1"));
+            return (200, body.to_string());
+        }
+        (200, json!({"playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Войдите в аккаунт, чтобы подтвердить, что вы не бот"}}).to_string())
+    })
+    .await;
+
+    let service = YtMusic::with_base(Arc::new(MemorySecrets::default()), None, &base).unwrap();
+    submit(&service, COOKIE).await.unwrap();
+    service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    let after_first: usize = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| matches!(r.body["context"]["client"]["clientName"].as_str(), Some("VISIONOS" | "IOS_PRODUCER")))
+        .count();
+    assert_eq!(after_first, 2, "при наличии входа не крутим 4 раунда анонимных отказов");
+
+    service.resolve(&id(Kind::Track, "v1")).await.unwrap();
+    let after_second: usize = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| matches!(r.body["context"]["client"]["clientName"].as_str(), Some("VISIONOS" | "IOS_PRODUCER")))
+        .count();
+    assert_eq!(after_second, 2, "на втором треке анонимных клиентов пропускаем сразу");
+}
+
 /// Просьба подождать останавливает страницы, но не музыку.
 #[tokio::test]
 async fn limit_stops_pages_but_not_the_stream() {

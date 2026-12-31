@@ -31,6 +31,8 @@ const AT_ONCE: usize = 3;
 const VISITOR_WAITS: [Duration; 2] = [Duration::from_millis(1200), Duration::from_millis(5000)];
 /// Адрес перестаём использовать заранее: трек ещё должен успеть доиграть.
 const SPARE: Duration = Duration::from_secs(15 * 60);
+/// Столько не повторяем анонимных клиентов при активном входе после их провала (например, проверка «вы не бот»).
+const ANON_RETRY: Duration = Duration::from_secs(20 * 60);
 /// Столько явных «слишком много запросов» терпим, прежде чем считать блокировку настоящей.
 const LIMITED: usize = 3;
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 400 });
@@ -83,12 +85,26 @@ struct Refusal {
     error: Error,
     /// Отказ случайный: тот же запрос стоит повторить.
     again: bool,
+    /// Отказ относится к соединению API (а не к CDN потока) — имеет смысл переподключиться.
+    reconnect: bool,
 }
 
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
-        Self { error, again: false }
+        Self { error, again: false, reconnect: false }
     }
+}
+
+fn anon_is_blocked(service: &YtMusic) -> bool {
+    service.anon_blocked.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < ANON_RETRY)
+}
+
+fn mark_anon_blocked(service: &YtMusic) {
+    *service.anon_blocked.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+fn clear_anon_blocked(service: &YtMusic) {
+    *service.anon_blocked.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Что известно после неудачных попыток.
@@ -124,7 +140,7 @@ impl Tries {
         Ok(())
     }
 
-    /// Клиенты по очереди, каждый по одному разу.
+    /// Клиенты по очереди, каждый по одному разу. Для вошедших сначала пробуем последнего сработавшего.
     async fn each(
         &mut self,
         service: &YtMusic,
@@ -132,14 +148,22 @@ impl Tries {
         video: &str,
         media: Option<&reqwest::Client>,
     ) -> Result<Option<Opened>> {
-        for &plan in plans {
+        let lead = service.signed_lead.load(Relaxed);
+        let first = (lead != 0).then(|| plans.iter().position(|p| p.signed_in && p.profile.number == lead)).flatten();
+        let ordered = first.into_iter().chain((0..plans.len()).filter(|&i| Some(i) != first)).map(|i| plans[i]);
+        for plan in ordered {
             if !plan.signed_in {
                 ensure_visitor(&service.api).await?;
             }
             match attempt(service, plan, video, self.want, media).await {
-                Ok(stream) => return Ok(Some(stream)),
-                Err(Refusal { error, again }) => {
-                    if again {
+                Ok(stream) => {
+                    if plan.signed_in {
+                        service.signed_lead.store(plan.profile.number, Relaxed);
+                    }
+                    return Ok(Some(stream));
+                }
+                Err(Refusal { error, reconnect, .. }) => {
+                    if reconnect {
                         service.api.reconnect();
                     }
                     self.refused(plan, error)?;
@@ -150,15 +174,18 @@ impl Tries {
     }
 
     /// Прямые клиенты наперегонки: побеждает первый, кто дал рабочий адрес. Его соединение оставляем для следующих треков.
-    async fn race(&mut self, service: &YtMusic, video: &str) -> Result<Option<Opened>> {
+    /// Когда за гонкой есть авторизованный запасной путь (`has_fallback`), не крутим лишние круги при отказе «вы не бот».
+    async fn race(&mut self, service: &YtMusic, video: &str, has_fallback: bool) -> Result<Option<Opened>> {
         ensure_visitor(&service.api).await?;
         let want = self.want;
         let lead = service.lead.load(Relaxed);
-        let mut queue = (0..WAITS.len()).flat_map(|round| (0..DIRECT.len()).map(move |i| (round, (lead + i) % DIRECT.len()))).peekable();
+        let rounds = if has_fallback { 1 } else { WAITS.len() };
+        let mut queue = (0..rounds).flat_map(|round| (0..DIRECT.len()).map(move |i| (round, (lead + i) % DIRECT.len()))).peekable();
         // Клиенты, которым повтор не поможет.
         let mut hopeless = vec![];
         let mut running = JoinSet::new();
         let mut stale = false;
+        let mut reconnect_api = false;
         let mut due = Instant::now();
         loop {
             while queue.next_if(|(round, i)| *round > 0 && hopeless.contains(i)).is_some() {}
@@ -171,7 +198,7 @@ impl Tries {
                 Some(done) = running.join_next(), if !running.is_empty() => {
                     let (i, api, result): (usize, Arc<Api>, std::result::Result<Opened, Refusal>) =
                         done.map_err(|_| Error::Other("запрос адреса прервался".into()))?;
-                    let Refusal { error, again } = match result {
+                    let Refusal { error, again, reconnect } = match result {
                         Ok(stream) => {
                             service.lead.store(i, Relaxed);
                             service.api.adopt(&api);
@@ -180,6 +207,7 @@ impl Tries {
                         Err(refusal) => refusal,
                     };
                     stale |= again;
+                    reconnect_api |= reconnect;
                     if !again && !matches!(error, Error::RateLimited { retry_after_secs: None } | Error::Offline) {
                         hopeless.push(i);
                     }
@@ -198,7 +226,7 @@ impl Tries {
                     let video = video.to_owned();
                     running.spawn(async move {
                         let result = tokio::time::timeout(WAITS[round], direct(&api, DIRECT[i].profile, &video, want, media.as_ref())).await.unwrap_or_else(|_| {
-                            Err(Refusal { error: Error::Unavailable("YouTube слишком долго отвечает".into()), again: true })
+                            Err(Refusal { error: Error::Unavailable("YouTube слишком долго отвечает".into()), again: true, reconnect: true })
                         });
                         (i, api, result)
                     });
@@ -206,7 +234,7 @@ impl Tries {
                 }
             }
         }
-        if stale {
+        if reconnect_api && !has_fallback {
             service.api.reconnect();
         }
         Ok(None)
@@ -214,23 +242,37 @@ impl Tries {
 }
 
 pub(crate) async fn resolve(service: &YtMusic, video: &str) -> Result<AudioStream> {
+    let signed_in = matches!(service.auth(), AuthState::SignedIn { .. });
     let free = matches!(service.auth(), AuthState::SignedIn { premium: Some(false), .. });
+    let skip_anon = signed_in && anon_is_blocked(service);
     let (before, after): (&[Plan], &[Plan]) = match service.auth() {
+        AuthState::SignedIn { premium: Some(false), .. } if skip_anon => (&FREE, &[]),
         AuthState::SignedIn { premium: Some(false), .. } => (&[], &FREE),
         AuthState::SignedIn { .. } => (&PREMIUM, &[]),
         AuthState::SignedOut => (&[], &[]),
     };
+    let media = service.media.get();
     let mut tries = Tries { want: Want::Sound, free, limited: 0, failure: None };
-    if let Some(found) = tries.each(service, before, video, service.media.get()).await? {
+    if let Some(found) = tries.each(service, before, video, media).await? {
         return Ok(found.stream);
     }
-    if let Some(found) = tries.race(service, video).await? {
-        return Ok(found.stream);
-    }
-    for plans in [after, &FALLBACK] {
-        if let Some(found) = tries.each(service, plans, video, None).await? {
+    if !skip_anon {
+        if let Some(found) = tries.race(service, video, !after.is_empty()).await? {
+            clear_anon_blocked(service);
             return Ok(found.stream);
         }
+        if signed_in {
+            mark_anon_blocked(service);
+        }
+    }
+    for plans in [after, &FALLBACK] {
+        if let Some(found) = tries.each(service, plans, video, media).await? {
+            return Ok(found.stream);
+        }
+    }
+    if skip_anon && let Some(found) = tries.race(service, video, true).await? {
+        clear_anon_blocked(service);
+        return Ok(found.stream);
     }
     // Все попытки впустую: возможно, YouTube невзлюбил именно этот номер посетителя.
     service.api.forget_visitor();
@@ -239,11 +281,29 @@ pub(crate) async fn resolve(service: &YtMusic, video: &str) -> Result<AudioStrea
 
 /// Картинка видео без звука.
 pub(crate) async fn picture(service: &YtMusic, video: &str, size: u32) -> Result<Clip> {
+    let signed_in = matches!(service.auth(), AuthState::SignedIn { .. });
+    let skip_anon = signed_in && anon_is_blocked(service);
+    let media = service.media.get();
     let mut tries = Tries { want: Want::Picture(size), free: true, limited: 0, failure: None };
-    // Звук важнее: сначала анонимные клиенты, а вход тратим, только если без него клип не показывают.
-    let mut opened = tries.race(service, video).await?;
-    if opened.is_none() && matches!(service.auth(), AuthState::SignedIn { .. }) {
-        opened = tries.each(service, &FREE, video, None).await?;
+    let mut opened = if skip_anon {
+        tries.each(service, &FREE, video, media).await?
+    } else {
+        let found = tries.race(service, video, signed_in).await?;
+        if found.is_some() {
+            clear_anon_blocked(service);
+        } else if signed_in {
+            mark_anon_blocked(service);
+        }
+        found
+    };
+    if opened.is_none() && signed_in && !skip_anon {
+        opened = tries.each(service, &FREE, video, media).await?;
+    }
+    if opened.is_none() && skip_anon {
+        opened = tries.race(service, video, true).await?;
+        if opened.is_some() {
+            clear_anon_blocked(service);
+        }
     }
     let Some(Opened { stream, format }) = opened else {
         return Err(tries.failure.unwrap_or_else(|| Error::Unavailable("YouTube не дал картинку клипа".into())));
@@ -296,7 +356,10 @@ async fn direct(
 
 /// Можно ли играть этот ответ и что из него брать.
 fn accept<'a>(response: &'a Value, video: &str, want: Want, ciphered: bool, signed_in: bool) -> std::result::Result<&'a Value, Refusal> {
-    check_playable(response).map_err(|error| Refusal { again: !signed_in && suspects_bot(response), error })?;
+    check_playable(response).map_err(|error| {
+        let bot = !signed_in && suspects_bot(response);
+        Refusal { again: bot, reconnect: bot, error }
+    })?;
     if response["videoDetails"]["videoId"].as_str().is_some_and(|id| id != video) {
         return Err(Error::Unavailable("YouTube подменил трек".into()).into());
     }
@@ -499,6 +562,7 @@ async fn probe(http: &reqwest::Client, profile: &Profile, mut url: String, lengt
     Err(Refusal {
         error: Error::Unavailable("YouTube отдаёт только начало трека: без защитного токена целиком его не скачать".into()),
         again: true,
+        reconnect: false,
     })
 }
 

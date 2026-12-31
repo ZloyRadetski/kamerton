@@ -9,7 +9,11 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -25,6 +29,11 @@ const TIME: Duration = Duration::from_secs(60);
 /// Разбор плеера рекурсивный, обычного стека потока ему мало.
 const THREAD_STACK: usize = 16 << 20;
 const JS_STACK: usize = 12 << 20;
+/// Для уже подготовленного скрипта хватает компактного движка, который сам выгружается в простое.
+const SOLVER_MEMORY: usize = 128 << 20;
+const SOLVER_THREAD_STACK: usize = 4 << 20;
+const SOLVER_JS_STACK: usize = 2 << 20;
+const SOLVER_IDLE: Duration = Duration::from_secs(3 * 60);
 
 /// Сборка плеера. Разным клиентам нужны разные; список — из yt-dlp (Unlicense).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,7 +76,6 @@ enum Code {
     /// Скачан, но ещё не подготовлен: подготовка занимает секунды.
     Raw(Arc<str>),
     Prepared(Arc<str>),
-    OnDisk,
 }
 
 #[derive(Default)]
@@ -76,16 +84,57 @@ struct Known {
     players: HashMap<(String, Build), (u64, Code)>,
 }
 
+struct SolveJob {
+    key: String,
+    code: Arc<str>,
+    n: Option<String>,
+    sig: Option<String>,
+    reply: tokio::sync::oneshot::Sender<Result<Solved>>,
+}
+
+/// Тёплый поток QuickJS для уже подготовленных скриптов: держит скомпилированные функции `n`/`sig`
+/// и завершается после простоя, освобождая память.
+#[derive(Default)]
+struct WarmSolver {
+    tx: Mutex<Option<mpsc::Sender<SolveJob>>>,
+}
+
+impl WarmSolver {
+    fn send(&self, mut job: SolveJob) -> Result<()> {
+        let mut slot = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = slot.as_ref() {
+            match sender.send(job) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::SendError(returned)) => {
+                    job = returned;
+                    *slot = None;
+                }
+            }
+        }
+        let sender = spawn_solver()?;
+        let sent = sender.send(job);
+        *slot = Some(sender);
+        sent.map_err(|_| broken("расчёт прервался"))
+    }
+
+    async fn solve(&self, key: String, code: Arc<str>, n: Option<String>, sig: Option<String>) -> Result<Solved> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send(SolveJob { key, code, n, sig, reply: tx })?;
+        rx.await.map_err(|_| broken("расчёт прервался"))?
+    }
+}
+
 pub(crate) struct Cipher {
     /// Без папки подготовленный плеер держим в памяти.
     dir: Option<PathBuf>,
     /// Заодно не даёт готовить один и тот же плеер дважды.
     known: tokio::sync::Mutex<Known>,
+    solver: WarmSolver,
 }
 
 impl Cipher {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir, known: Default::default() }
+        Self { dir, known: Default::default(), solver: WarmSolver::default() }
     }
 
     fn file(&self, id: &str, build: Build) -> Option<PathBuf> {
@@ -111,11 +160,14 @@ impl Cipher {
             return Ok(Player { id, build, sts: *sts });
         }
         let saved = match self.file(&id, build) {
-            Some(file) => tokio::fs::read_to_string(file).await.ok().and_then(|text| unpack(&text).map(|(sts, _)| sts)),
+            Some(file) => tokio::fs::read_to_string(file)
+                .await
+                .ok()
+                .and_then(|text| unpack(&text).map(|(sts, code)| (sts, Arc::<str>::from(code)))),
             None => None,
         };
         let (sts, code) = match saved {
-            Some(sts) => (sts, Code::OnDisk),
+            Some((sts, code)) => (sts, Code::Prepared(code)),
             None => {
                 let script = download(api, &format!("/s/player/{id}/{}", build.path())).await?;
                 let sts = timestamp(&script).ok_or_else(|| Error::ServiceChanged("в плеере YouTube нет метки подписи".into()))?;
@@ -126,19 +178,20 @@ impl Cipher {
         Ok(Player { id, build, sts })
     }
 
-    /// Подготовить скрипт заранее: после обновления плеера YouTube это занимает секунды.
-    pub async fn warm_up(&self, api: &Api) {
-        let build = Build::Web;
-        let ready = async {
-            let player = self.player(api, build).await?;
-            let raw = matches!(self.known.lock().await.players.get(&(player.id.clone(), build)), Some((_, Code::Raw(_))));
-            if raw {
-                self.solve(&player, Some("ZdZIqFPQK-Ty8wId".into()), None).await?;
+    /// Подготовить скрипты заранее: после обновления плеера YouTube это занимает секунды.
+    pub async fn warm_up(&self, api: &Api, builds: &[Build]) {
+        for &build in builds {
+            let ready = async {
+                let player = self.player(api, build).await?;
+                let raw = matches!(self.known.lock().await.players.get(&(player.id.clone(), build)), Some((_, Code::Raw(_))));
+                if raw {
+                    self.solve(&player, Some("ZdZIqFPQK-Ty8wId".into()), None).await?;
+                }
+                Ok::<_, Error>(())
+            };
+            if let Err(error) = ready.await {
+                tracing::debug!(?build, %error, "скрипт плеера YouTube не подготовлен заранее");
             }
-            Ok::<_, Error>(())
-        };
-        if let Err(error) = ready.await {
-            tracing::debug!(%error, "скрипт плеера YouTube не подготовлен заранее");
         }
     }
 
@@ -146,42 +199,42 @@ impl Cipher {
         if n.is_none() && sig.is_none() {
             return Ok(Solved::default());
         }
-        let mut known = self.known.lock().await;
         let key = (player.id.clone(), player.build);
         let lost = || Error::Unavailable("плеер YouTube обновился, попробуй ещё раз".into());
         let file = self.file(&player.id, player.build);
-        let source = match known.players.get(&key) {
-            Some((_, Code::Raw(code))) => Source::Raw(code.clone()),
-            Some((_, Code::Prepared(code))) => Source::Prepared(code.clone()),
-            Some((_, Code::OnDisk)) => {
-                let text = match &file {
-                    Some(file) => tokio::fs::read_to_string(file).await.ok(),
-                    None => None,
-                };
-                match text.as_deref().and_then(unpack) {
-                    Some((_, code)) => Source::Prepared(code.into()),
-                    None => {
-                        known.players.remove(&key);
-                        return Err(lost());
+        let prepared = {
+            let mut known = self.known.lock().await;
+            match known.players.get(&key) {
+                Some((_, Code::Prepared(code))) => code.clone(),
+                Some((_, Code::Raw(script))) => {
+                    let script = script.clone();
+                    match in_thread(move || prepare_script(&script)).await {
+                        Ok(code) => {
+                            if let Some(file) = &file {
+                                let _ = self.save(file, player, &code).await;
+                            }
+                            let prepared: Arc<str> = code.into();
+                            known.players.insert(key.clone(), (player.sts, Code::Prepared(prepared.clone())));
+                            prepared
+                        }
+                        Err(error) => {
+                            known.players.remove(&key);
+                            if let Some(file) = &file {
+                                let _ = tokio::fs::remove_file(file).await;
+                            }
+                            return Err(error);
+                        }
                     }
                 }
+                None => return Err(lost()),
             }
-            None => return Err(lost()),
         };
-        match in_thread(move || run(source, n.as_deref(), sig.as_deref())).await {
-            Ok((solved, None)) => Ok(solved),
-            Ok((solved, Some(code))) => {
-                let stored = match file {
-                    Some(file) => self.save(&file, player, &code).await.is_ok(),
-                    None => false,
-                };
-                let code = if stored { Code::OnDisk } else { Code::Prepared(code.into()) };
-                known.players.insert(key, (player.sts, code));
-                Ok(solved)
-            }
+        let cache_key = format!("{}-{}", player.id, player.build.name());
+        match self.solver.solve(cache_key, prepared, n, sig).await {
+            Ok(solved) => Ok(solved),
             Err(error) => {
                 // Испорченный файл не должен ломать звук навсегда: в следующий раз скачаем заново.
-                known.players.remove(&key);
+                self.known.lock().await.players.remove(&key);
                 if let Some(file) = file {
                     let _ = tokio::fs::remove_file(file).await;
                 }
@@ -253,6 +306,7 @@ fn timestamp(script: &str) -> Option<u64> {
     })
 }
 
+#[cfg(test)]
 enum Source {
     Raw(Arc<str>),
     Prepared(Arc<str>),
@@ -274,17 +328,12 @@ fn broken(what: &str) -> Error {
     Error::ServiceChanged(format!("не удалось открыть адрес звука YouTube: {what}"))
 }
 
-/// Решить загадки. Для нового плеера вернуть и подготовленный код, чтобы не готовить его снова.
-fn run(source: Source, n: Option<&str>, sig: Option<&str>) -> Result<(Solved, Option<String>)> {
-    let (prepared, fresh): (Arc<str>, _) = match source {
-        Source::Prepared(code) => (code, None),
-        Source::Raw(script) => {
-            let code: String = sandbox(&[LIB, GLUE, CORE], |ctx| ctx.globals().get::<_, Function>("prepare")?.call((&*script,)))?;
-            (code.as_str().into(), Some(code))
-        }
-    };
-    let json: String = sandbox(&[GLUE], |ctx| ctx.globals().get::<_, Function>("solve")?.call((&*prepared, n, sig)))?;
-    let json: Value = serde_json::from_str(&json).map_err(|_| broken("непонятный ответ"))?;
+fn prepare_script(script: &str) -> Result<String> {
+    sandbox(&[LIB, GLUE, CORE], |ctx| ctx.globals().get::<_, Function>("prepare")?.call((script,)))
+}
+
+fn parse_solved(json: &str, n: Option<&str>, sig: Option<&str>) -> Result<Solved> {
+    let json: Value = serde_json::from_str(json).map_err(|_| broken("непонятный ответ"))?;
     let answer = |key: &str, question: Option<&str>| -> Result<Option<String>> {
         let Some(question) = question else { return Ok(None) };
         match json[key].as_str() {
@@ -293,7 +342,79 @@ fn run(source: Source, n: Option<&str>, sig: Option<&str>) -> Result<(Solved, Op
             _ => Err(broken("плеер изменился")),
         }
     };
-    Ok((Solved { n: answer("n", n)?, sig: answer("sig", sig)? }, fresh))
+    Ok(Solved { n: answer("n", n)?, sig: answer("sig", sig)? })
+}
+
+fn spawn_solver() -> Result<mpsc::Sender<SolveJob>> {
+    let (tx, rx) = mpsc::channel::<SolveJob>();
+    std::thread::Builder::new()
+        .name("youtube-js-warm".into())
+        .stack_size(SOLVER_THREAD_STACK)
+        .spawn(move || solver_loop(rx))
+        .map_err(|_| Error::Other("не удалось запустить расчёт адреса".into()))?;
+    Ok(tx)
+}
+
+fn make_warm_vm(epoch: Instant, deadline: &Arc<AtomicU64>) -> Option<(Runtime, Context)> {
+    let runtime = Runtime::new().ok()?;
+    runtime.set_memory_limit(SOLVER_MEMORY);
+    runtime.set_max_stack_size(SOLVER_JS_STACK);
+    let check = deadline.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || epoch.elapsed().as_millis() as u64 > check.load(Relaxed))));
+    let context = Context::full(&runtime).ok()?;
+    context.with(|ctx| ctx.eval::<(), _>(GLUE)).ok()?;
+    Some((runtime, context))
+}
+
+fn solver_loop(rx: mpsc::Receiver<SolveJob>) {
+    let epoch = Instant::now();
+    let deadline = Arc::new(AtomicU64::new(u64::MAX));
+    let mut vm: Option<(Runtime, Context)> = None;
+    while let Ok(job) = rx.recv_timeout(SOLVER_IDLE) {
+        if vm.is_none() {
+            vm = make_warm_vm(epoch, &deadline);
+        }
+        let Some((_, context)) = &vm else {
+            let _ = job.reply.send(Err(broken("не запустился QuickJS")));
+            continue;
+        };
+        let limit = epoch.elapsed().as_millis() as u64 + TIME.as_millis() as u64;
+        deadline.store(limit, Relaxed);
+        let raw = context.with(|ctx| {
+            ctx.globals()
+                .get::<_, Function>("solve")
+                .and_then(|f| f.call::<_, String>((job.key.as_str(), &*job.code, job.n.as_deref(), job.sig.as_deref())))
+                .map_err(|error| {
+                    let detail = ctx.catch().as_exception().and_then(|e| e.message()).unwrap_or_default();
+                    tracing::warn!(%error, %detail, "скрипт плеера YouTube не выполнился");
+                    broken("плеер изменился")
+                })
+        });
+        deadline.store(u64::MAX, Relaxed);
+        let failed = raw.is_err();
+        let result = raw.and_then(|json| parse_solved(&json, job.n.as_deref(), job.sig.as_deref()));
+        // После ошибки JS сбрасываем движок: следующий вызов создаст чистый.
+        if failed {
+            vm = None;
+        }
+        let _ = job.reply.send(result);
+    }
+}
+
+/// Решить загадки. Для нового плеера вернуть и подготовленный код, чтобы не готовить его снова.
+#[cfg(test)]
+fn run(source: Source, n: Option<&str>, sig: Option<&str>) -> Result<(Solved, Option<String>)> {
+    let (prepared, fresh): (Arc<str>, _) = match source {
+        Source::Prepared(code) => (code, None),
+        Source::Raw(script) => {
+            let code = prepare_script(&script)?;
+            (code.as_str().into(), Some(code))
+        }
+    };
+    let json: String = sandbox(&[GLUE], |ctx| {
+        ctx.globals().get::<_, Function>("solve")?.call((Option::<&str>::None, &*prepared, n, sig))
+    })?;
+    Ok((parse_solved(&json, n, sig)?, fresh))
 }
 
 fn sandbox<T>(scripts: &[&str], work: impl for<'js> FnOnce(&rquickjs::Ctx<'js>) -> rquickjs::Result<T>) -> Result<T> {
@@ -361,6 +482,21 @@ document.body.append("не должно выполниться");
         assert_eq!(timestamp(PLAYER), Some(20_810_001));
         assert_eq!(timestamp("a.signatureTimestamp=b;c={signatureTimestamp: 20810}"), Some(20810));
         assert_eq!(timestamp("нет"), None);
+    }
+
+    #[tokio::test]
+    async fn warm_solver_reuses_and_switches_keys() {
+        let solver = WarmSolver::default();
+        let (_, code) = run(raw(), Some("abc"), Some("abc=/+")).unwrap();
+        let code: Arc<str> = code.unwrap().into();
+        for (key, n, want_n) in [("p1-web", "abcd", "dcba"), ("p1-web", "1234", "4321"), ("p1-tv", "xyz", "zyx")] {
+            let solved = solver.solve(key.into(), code.clone(), Some(n.into()), Some("xSIG".into())).await.unwrap();
+            assert_eq!(solved, Solved { n: Some(want_n.into()), sig: Some("SIG".into()) });
+        }
+        // После сломанного скрипта движок пересоздаётся и продолжает работать.
+        assert!(solver.solve("bad".into(), "это не js".into(), Some("abc".into()), None).await.is_err());
+        let recovered = solver.solve("p1-web".into(), code, Some("hi".into()), None).await.unwrap();
+        assert_eq!(recovered, Solved { n: Some("ih".into()), sig: None });
     }
 
     /// Без аккаунта: только общедоступные скрипты.

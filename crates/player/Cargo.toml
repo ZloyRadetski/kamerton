@@ -12,7 +12,7 @@ tracing.workspace = true
 symphonia = { version = "0.6", default-features = false, features = ["aac", "isomp4", "mp3", "flac", "wav", "pcm"] }
 cpal = "0.18"
 rtrb = "0.4"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 bytes = "1"
 
