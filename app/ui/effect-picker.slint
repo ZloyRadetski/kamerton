@@ -1,0 +1,204 @@
+// Выбор эффектов: каждый плиткой со своим рисунком, по разделам.
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, RoundButton, Switch } from "widgets.slint";
+import { Fx, FxRow, FxGroup } from "effects.slint";
+import { Strings } from "strings.slint";
+import { Nav } from "state.slint";
+
+component Tile inherits Press {
+    in property <FxRow> effect;
+    callback hover(bool);
+    label: root.effect.name;
+    accessible-role: switch;
+    accessible-checkable: true;
+    accessible-checked: root.effect.enabled;
+    height: Nav.wide ? 100px : 104px;
+    border-radius: 14px;
+    background: root.effect.enabled ? #262626 : #141414;
+    animate background { duration: 180ms; easing: ease-out; }
+    changed hovered => { root.hover(self.hovered); }
+    Rectangle {
+        border-width: 1px;
+        border-color: root.effect.enabled ? #3d3d3d : #262626;
+        border-radius: root.border-radius;
+    }
+    VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                width: 48px;
+                height: 48px;
+                source: root.effect.icon;
+                opacity: root.effect.enabled ? 1.0 : 0.35;
+                accessible-role: none;
+            }
+        }
+        HorizontalLayout {
+            padding-left: 4px;
+            padding-right: 4px;
+            Text {
+                height: 30px;
+                horizontal-stretch: 1;
+                text: root.effect.name;
+                color: root.effect.enabled ? Theme.text : Theme.faded;
+                font-size: 12.5px;
+                font-weight: 600;
+                wrap: word-wrap;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+    if root.effect.enabled: Rectangle {
+        x: parent.width - self.width - 6px;
+        y: 6px;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: Theme.accent;
+        Icon {
+            x: 3px;
+            y: 3px;
+            size: 10px;
+            weight: 4.5;
+            color: #111111;
+            commands: Icons.check;
+        }
+    }
+}
+
+component Section inherits VerticalLayout {
+    in property <FxGroup> data;
+    in property <int> columns;
+    in property <length> inner;
+    in-out property <string> hint;
+    private property <int> rows: ceil(root.data.items.length / root.columns);
+    private property <length> cell: (root.inner - (root.columns - 1) * 8px) / root.columns;
+    private property <length> tile: Nav.wide ? 100px : 104px;
+    private property <string> title: root.data.group == 0 ? Strings.effects-group-feelings
+        : root.data.group == 1 ? Strings.effects-group-nature
+        : root.data.group == 2 ? Strings.effects-group-life
+        : Strings.effects-group-own;
+    spacing: 6px;
+    HorizontalLayout {
+        height: 32px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.title;
+            color: Theme.text;
+            font-size: 15px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Press {
+            horizontal-stretch: 0;
+            width: action.preferred-width;
+            border-radius: 8px;
+            label: action.text + ", " + root.title;
+            clicked => { Fx.set-group(root.data.group, root.data.all-off); }
+            action := Text {
+                height: 100%;
+                text: root.data.all-off ? Strings.effects-group-on : Strings.effects-group-off;
+                color: Theme.accent;
+                font-size: 13px;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+        }
+    }
+    Rectangle {
+        height: root.rows * root.tile + (root.rows - 1) * 8px;
+        for effect[i] in root.data.items: Tile {
+            x: mod(i, root.columns) * (root.cell + 8px);
+            y: floor(i / root.columns) * (root.tile + 8px);
+            width: root.cell;
+            effect: effect;
+            clicked => { Fx.toggle-one(effect.id); }
+            hover(over) => {
+                if over {
+                    root.hint = effect.name + ": " + effect.words;
+                } else if root.hint == effect.name + ": " + effect.words {
+                    root.hint = "";
+                }
+            }
+        }
+    }
+}
+
+export component EffectsView inherits ScrollView {
+    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+    horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+    private property <string> hint;
+    private property <length> pad: Nav.wide ? 0px : 14px;
+    private property <length> inner: max(0px, min(640px, root.visible-width - 2 * root.pad));
+    private property <int> columns: clamp(floor((root.inner + 8px) / 100px), 2, 6);
+    VerticalLayout {
+        alignment: start;
+        padding-left: root.pad;
+        padding-right: root.pad;
+        padding-bottom: 16px;
+        HorizontalLayout {
+            alignment: start;
+            VerticalLayout {
+                width: root.inner;
+                padding-top: Nav.wide ? 0px : 18px;
+                spacing: 10px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    height: 44px;
+                    RoundButton {
+                        icon: Icons.chevron-left;
+                        weight: 2.4;
+                        background: #262626;
+                        label: Strings.nav-back;
+                        clicked => { Nav.back(); }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: Strings.settings-effects-title;
+                        color: Theme.text;
+                        font-family: Theme.display-font;
+                        font-size: Nav.wide ? 21px : 17px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Press {
+                        width: 52px;
+                        height: 44px;
+                        border-radius: 14px;
+                        label: Strings.effects-master;
+                        accessible-role: switch;
+                        accessible-checkable: true;
+                        accessible-checked: Fx.enabled;
+                        clicked => { Fx.toggle(); }
+                        Switch { on: Fx.enabled; }
+                    }
+                }
+                Text {
+                    min-height: Nav.wide ? 18px : 36px;
+                    text: root.hint != "" ? root.hint : Fx.hint;
+                    color: Theme.dim;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+                VerticalLayout {
+                    spacing: Nav.wide ? 8px : 12px;
+                    opacity: Fx.enabled ? 1.0 : 0.4;
+                    for data in Fx.groups: Section {
+                        data: data;
+                        columns: root.columns;
+                        inner: root.inner;
+                        hint <=> root.hint;
+                    }
+                }
+            }
+        }
+    }
+}

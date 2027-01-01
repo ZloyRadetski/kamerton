@@ -43,10 +43,20 @@ export struct FxSpot {
     word: string,
 }
 
+// Эффект на экране выбора.
 export struct FxRow {
     id: string,
     name: string,
+    words: string,
     enabled: bool,
+    icon: image,
+}
+
+// Раздел экрана выбора: 0 — чувства, 1 — природа, 2 — жизнь, 3 — свои.
+export struct FxGroup {
+    group: int,
+    all-off: bool,
+    items: [FxRow],
 }
 
 // Два места — столько эффектов видно одновременно.
@@ -54,7 +64,11 @@ export global Fx {
     // Есть ли чем рисовать: программный рендер не умеет поворачивать картинки.
     in property <bool> supported;
     in property <bool> enabled;
-    in property <[FxRow]> list;
+    // Значки есть, только пока открыт экран выбора.
+    in property <[FxGroup]> groups;
+    // Для строки настроек и для экрана выбора: сколько включено.
+    in property <string> summary;
+    in property <string> hint;
     // В каких строках есть эффекты: их перенос задаём сами, чтобы знать, где слово.
     in property <[bool]> marked;
     // Эффект идёт или вот-вот начнётся: часы песни нужны каждый кадр.
@@ -80,6 +94,7 @@ export global Fx {
     pure callback spot(int, int, int, int, float, float) -> FxSpot;
     callback toggle();
     callback toggle-one(string);
+    callback set-group(int, bool);
 }
 
 // Частицы и волны одного слоя; начало координат — левый верхний угол слова.

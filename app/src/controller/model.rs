@@ -2,7 +2,10 @@
 
 use crate::i18n::Locale;
 use crate::video::Moving;
-use kamerton_core::MediaId;
+use kamerton_core::{
+    MediaId,
+    effects::{Group, Motion},
+};
 use std::sync::Arc;
 use crate::ui::{ErrorFix, ErrorKind, LoadState, LoginFieldKind, LyricsState, PageStatus, RowKind, Screen, Turn};
 
@@ -292,13 +295,22 @@ pub struct SettingsModel {
     pub confirm_logout: String,
     pub effects: bool,
     pub effect_list: Vec<EffectRowModel>,
+    /// Строка настроек: сколько эффектов включено.
+    pub effects_summary: String,
+    /// Подсказка на экране выбора, пока ни на что не наведено.
+    pub effects_hint: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct EffectRowModel {
     pub id: String,
     pub name: String,
+    /// Примеры слов через запятую.
+    pub words: String,
     pub enabled: bool,
+    pub group: Group,
+    pub motion: Motion,
+    pub colors: Vec<[u8; 3]>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

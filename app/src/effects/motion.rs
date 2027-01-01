@@ -1,6 +1,8 @@
 //! Движение частиц — формулы из демо, один в один. Координаты считаются от левого
 //! верхнего угла слова: `w` — его ширина, `u` — кегль, высота рамки 1,35 кегля.
 
+mod scenes;
+
 use super::art::{Art, Rgb};
 use kamerton_core::effects::Motion;
 use std::f32::consts::{PI, TAU};
@@ -20,6 +22,7 @@ pub struct Particle {
     pub angle: f32,
     pub alpha: f32,
     pub flip: bool,
+    pub mirror: bool,
 }
 
 /// Волна под словом: заливка с затуханием вниз и светлый гребень.
@@ -99,7 +102,8 @@ impl Draw<'_> {
         if alpha <= 0.01 || s <= 0.3 {
             return;
         }
-        let particle = Particle { art, color, x, y, w: s * sx.abs(), h: s * sy.abs(), angle, alpha: unit(alpha), flip: sy < 0.0 };
+        let (w, h, alpha) = (s * sx.abs(), s * sy.abs(), unit(alpha));
+        let particle = Particle { art, color, x, y, w, h, angle, alpha, flip: sy < 0.0, mirror: sx < 0.0 };
         self.layer(front).particles.push(particle);
     }
 
@@ -124,7 +128,10 @@ pub fn frame(motion: Motion, colors: &[Rgb], t: f32, w: f32, u: f32) -> Frame {
     let h = u * 1.35;
     let (cx, mid, top, base) = (w / 2.0, h / 2.0, h * 0.18, h * 0.85);
     let life = unit(t / 0.18) * unit((LIFE - t) / 0.6);
-    if !matches!(motion, Motion::Night | Motion::Rays | Motion::Wave) {
+    // Эти рисуют свой свет сами или обходятся без него.
+    let own_light = matches!(motion, Motion::Night | Motion::Rays | Motion::Wave | Motion::Stamps | Motion::Lashes | Motion::Lightning)
+        || matches!(motion, Motion::Clouds | Motion::Wings | Motion::Shatter | Motion::Clock | Motion::Wisps | Motion::Crown);
+    if !own_light {
         let color = d.col(0);
         d.glow(false, color, cx, mid, w + u * 2.6, u * 3.0, life * 0.55);
     }
@@ -588,6 +595,18 @@ pub fn frame(motion: Motion, colors: &[Rgb], t: f32, w: f32, u: f32) -> Frame {
                 d.dot(true, art, color, x, y, s, (a * 7.0 + i as f32).sin() * 0.3, 1.0 - q * q * q);
             }
         }
+        Motion::Stamps => scenes::stamps(&mut d, t, w, u),
+        Motion::Lashes => scenes::lashes(&mut d, t, w, u),
+        Motion::Blooms => scenes::blooms(&mut d, t, w, u),
+        Motion::Gusts => scenes::gusts(&mut d, t, w, u),
+        Motion::Lightning => scenes::lightning(&mut d, t, w, u),
+        Motion::Clouds => scenes::clouds(&mut d, t, w, u),
+        Motion::Wings => scenes::wings(&mut d, t, w, u),
+        Motion::Shatter => scenes::shatter(&mut d, t, w, u),
+        Motion::Clock => scenes::clock(&mut d, t, w, u),
+        Motion::Confetti => scenes::confetti(&mut d, t, w, u),
+        Motion::Wisps => scenes::wisps(&mut d, t, w, u),
+        Motion::Crown => scenes::crown(&mut d, t, w, u),
     }
     d.frame
 }

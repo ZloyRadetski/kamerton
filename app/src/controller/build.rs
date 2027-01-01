@@ -132,7 +132,7 @@ impl Controller {
             return Screen::Login;
         }
         let top = self.top().screen;
-        if self.active.is_none() && !self.busy() && self.failed_switch.is_none() && (self.signed_in().is_empty() || top != Screen::Settings)
+        if self.active.is_none() && !self.busy() && self.failed_switch.is_none() && (self.signed_in().is_empty() || !matches!(top, Screen::Settings | Screen::Effects))
         {
             return Screen::Start;
         }
@@ -1032,15 +1032,33 @@ impl Controller {
             Locale::Ru => "ru",
             Locale::En => "en",
         };
-        let effect_list = self
+        let effect_list: Vec<EffectRowModel> = self
             .matcher
             .effects()
             .iter()
-            .map(|e| EffectRowModel { id: e.id.clone(), name: e.name(language).into(), enabled: !self.prefs.effects_off.contains(&e.id) })
+            .map(|e| EffectRowModel {
+                id: e.id.clone(),
+                name: e.name(language).into(),
+                words: e.sample_words(language),
+                enabled: !self.prefs.effects_off.contains(&e.id),
+                group: e.group,
+                motion: e.motion,
+                colors: e.colors.clone(),
+            })
             .collect();
+        let on = effect_list.iter().filter(|e| e.enabled).count().to_string();
+        let total = effect_list.len().to_string();
+        let counted = [("on", on.as_str()), ("total", total.as_str())];
+        let effects_summary = match self.prefs.effects {
+            true => self.catalog.fmt("effects-count", &counted),
+            false => self.catalog.get("effects-all-disabled"),
+        };
+        let effects_hint = self.catalog.fmt("effects-hint", &counted);
         let mut model = SettingsModel {
             effects: self.prefs.effects,
             effect_list,
+            effects_summary,
+            effects_hint,
             tint: self.prefs.tint,
             autoplay: self.prefs.autoplay,
             words: self.prefs.words,

@@ -17,27 +17,56 @@ const REPEAT_MS: u64 = 2000;
 /// Сколько эффектов видно одновременно.
 const AT_ONCE: usize = 2;
 
-const BUILTIN: [(&str, &str); 14] = [
-    ("love", include_str!("../effects/love.toml")),
-    ("heart", include_str!("../effects/heart.toml")),
-    ("fire", include_str!("../effects/fire.toml")),
-    ("night", include_str!("../effects/night.toml")),
-    ("star", include_str!("../effects/star.toml")),
-    ("rain", include_str!("../effects/rain.toml")),
-    ("snow", include_str!("../effects/snow.toml")),
-    ("tears", include_str!("../effects/tears.toml")),
-    ("sun", include_str!("../effects/sun.toml")),
-    ("money", include_str!("../effects/money.toml")),
-    ("fly", include_str!("../effects/fly.toml")),
-    ("dream", include_str!("../effects/dream.toml")),
-    ("sea", include_str!("../effects/sea.toml")),
-    ("music", include_str!("../effects/music.toml")),
+/// В порядке, в котором их показывают настройки.
+const BUILTIN: [(Group, &str, &str); 26] = [
+    (Group::Feelings, "love", include_str!("../effects/love.toml")),
+    (Group::Feelings, "heart", include_str!("../effects/heart.toml")),
+    (Group::Feelings, "kiss", include_str!("../effects/kiss.toml")),
+    (Group::Feelings, "tears", include_str!("../effects/tears.toml")),
+    (Group::Feelings, "broken", include_str!("../effects/broken.toml")),
+    (Group::Feelings, "eyes", include_str!("../effects/eyes.toml")),
+    (Group::Feelings, "dream", include_str!("../effects/dream.toml")),
+    (Group::Feelings, "angel", include_str!("../effects/angel.toml")),
+    (Group::Nature, "fire", include_str!("../effects/fire.toml")),
+    (Group::Nature, "sea", include_str!("../effects/sea.toml")),
+    (Group::Nature, "flowers", include_str!("../effects/flowers.toml")),
+    (Group::Nature, "sun", include_str!("../effects/sun.toml")),
+    (Group::Nature, "star", include_str!("../effects/star.toml")),
+    (Group::Nature, "night", include_str!("../effects/night.toml")),
+    (Group::Nature, "sky", include_str!("../effects/sky.toml")),
+    (Group::Nature, "rain", include_str!("../effects/rain.toml")),
+    (Group::Nature, "storm", include_str!("../effects/storm.toml")),
+    (Group::Nature, "snow", include_str!("../effects/snow.toml")),
+    (Group::Nature, "wind", include_str!("../effects/wind.toml")),
+    (Group::Nature, "smoke", include_str!("../effects/smoke.toml")),
+    (Group::Life, "music", include_str!("../effects/music.toml")),
+    (Group::Life, "party", include_str!("../effects/party.toml")),
+    (Group::Life, "money", include_str!("../effects/money.toml")),
+    (Group::Life, "fly", include_str!("../effects/fly.toml")),
+    (Group::Life, "time", include_str!("../effects/time.toml")),
+    (Group::Life, "crown", include_str!("../effects/crown.toml")),
 ];
 
+/// Раздел в настройках.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Group {
+    Feelings,
+    Nature,
+    Life,
+    /// Свои эффекты пользователя.
+    #[default]
+    Own,
+}
+
+impl Group {
+    pub const ALL: [Self; 4] = [Self::Feelings, Self::Nature, Self::Life, Self::Own];
+}
+
 /// Как движутся частицы.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Motion {
+    #[default]
     Burst,
     Beat,
     Flames,
@@ -52,6 +81,18 @@ pub enum Motion {
     Bubbles,
     Wave,
     Notes,
+    Stamps,
+    Lashes,
+    Blooms,
+    Gusts,
+    Lightning,
+    Clouds,
+    Wings,
+    Shatter,
+    Clock,
+    Confetti,
+    Wisps,
+    Crown,
 }
 
 type Words = BTreeMap<String, Vec<String>>;
@@ -83,12 +124,25 @@ pub struct Effect {
     name: BTreeMap<String, String>,
     pub motion: Motion,
     pub colors: Vec<[u8; 3]>,
+    pub group: Group,
+    words: Words,
 }
 
 impl Effect {
     /// Название на языке интерфейса, а если такого нет — на английском или любом.
     pub fn name(&self, language: &str) -> &str {
         self.name.get(language).or_else(|| self.name.get("en")).or_else(|| self.name.values().next()).map_or(&self.id, String::as_str)
+    }
+
+    /// Несколько слов для примера: на языке интерфейса и английское.
+    pub fn sample_words(&self, language: &str) -> String {
+        let list = |language: &str| self.words.get(language).into_iter().flatten();
+        let mut words: Vec<&String> =
+            if language == "en" { list("en").take(3).collect() } else { list(language).take(2).chain(list("en").take(1)).collect() };
+        if words.is_empty() {
+            words = self.words.values().flatten().take(3).collect();
+        }
+        words.iter().map(|w| w.as_str()).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -165,21 +219,21 @@ impl Matcher {
         }
 
         let mut matcher = Self::default();
-        for (id, text) in BUILTIN {
+        for (group, id, text) in BUILTIN {
             // Испорченная замена не отнимает встроенный эффект.
             if let Some(replacement) = own.remove(id) {
-                match matcher.add(id, &replacement, true) {
+                match matcher.add(group, id, &replacement, true) {
                     Ok(()) => continue,
                     Err(e) => errors.push(format!("{id}.toml: {e}")),
                 }
             }
-            if let Err(e) = matcher.add(id, text, false) {
+            if let Err(e) = matcher.add(group, id, text, false) {
                 errors.push(format!("{id}: {e}"));
             }
         }
         // Свои идут после встроенных и потому перехватывают у них общие слова.
         for (id, text) in own {
-            if let Err(e) = matcher.add(&id, &text, true) {
+            if let Err(e) = matcher.add(Group::Own, &id, &text, true) {
                 errors.push(format!("{id}.toml: {e}"));
             }
         }
@@ -187,7 +241,7 @@ impl Matcher {
     }
 
     /// `own` — файл пользователя: к его словам подбираются формы по основе.
-    fn add(&mut self, id: &str, text: &str, own: bool) -> Result<(), String> {
+    fn add(&mut self, group: Group, id: &str, text: &str, own: bool) -> Result<(), String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string())?;
         let colors = file.colors.iter().map(|c| parse_color(c)).collect::<Option<Vec<_>>>();
         let colors = colors.filter(|c| !c.is_empty()).ok_or("colors: нужны цвета вида #ff3355")?;
@@ -196,7 +250,7 @@ impl Matcher {
             Name::ByLanguage(names) => names,
         };
         let index = self.effects.len();
-        self.effects.push(Effect { id: id.to_owned(), name, motion: file.motion, colors });
+        self.effects.push(Effect { id: id.to_owned(), name, motion: file.motion, colors, group, words: file.words.clone() });
         self.skip.push(file.skip.values().flatten().map(|w| normalize(w)).collect());
 
         for (language, words) in file.words.iter().chain(&file.forms) {

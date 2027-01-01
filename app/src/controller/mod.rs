@@ -22,7 +22,7 @@ use crate::{
     ui::{ErrorFix, Screen, Turn},
 };
 use kamerton_core::{
-    effects::Matcher,
+    effects::{Group, Matcher},
     arrange::{CollectionSort, CollectionSortKey, Sort, SortKey, fold, matches},
     blocklist::{filter_autoplay, filter_shelves},
     gate::background,
@@ -185,6 +185,8 @@ pub enum Action {
     ToggleTint,
     ToggleEffects,
     ToggleEffect(String),
+    /// Включить или выключить весь раздел эффектов.
+    SetEffectGroup(Group, bool),
     ToggleSmooth,
     SetCrossfade(i32),
     ToggleWords,
@@ -2469,7 +2471,7 @@ impl Controller {
         self.sort_menu = None;
         self.columns_menu = None;
         match screen {
-            Screen::Queue | Screen::Devices => {
+            Screen::Queue | Screen::Devices | Screen::Effects => {
                 if self.top().screen == screen {
                     self.player_open = false;
                 } else {
@@ -3462,6 +3464,16 @@ impl Controller {
                 self.prefs.effects_off.retain(|off| *off != id);
                 if self.prefs.effects_off.len() == before {
                     self.prefs.effects_off.push(id);
+                }
+                self.save();
+            }
+            Action::SetEffectGroup(group, on) => {
+                let ids = self.matcher.effects().iter().filter(|e| e.group == group).map(|e| &e.id);
+                for id in ids {
+                    self.prefs.effects_off.retain(|off| off != id);
+                    if !on {
+                        self.prefs.effects_off.push(id.clone());
+                    }
                 }
                 self.save();
             }

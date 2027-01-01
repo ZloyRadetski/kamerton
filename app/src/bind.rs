@@ -4,10 +4,10 @@ use crate::{
     controller::{Action, CloseAction, Controller, LinkTo, Msg, Place, Sink, model::*},
     covers,
     i18n::{Catalog, Locale},
-    ui::{self, AppWindow, ErrorKind},
+    ui::{self, AppWindow, ErrorKind, Screen},
     video::{self, Moving, Shown},
 };
-use kamerton_core::arrange::SortKey;
+use kamerton_core::{arrange::SortKey, effects::Group};
 use slint::{ComponentHandle, Model as _, ModelRc, SharedString, VecModel};
 use std::{
     cell::{Cell, RefCell},
@@ -564,13 +564,14 @@ impl App {
         if effects_changed {
             let fx = ui.global::<ui::Fx>();
             fx.set_enabled(model.settings.effects);
-            let rows: Vec<ui::FxRow> = model
-                .settings
-                .effect_list
-                .iter()
-                .map(|e| ui::FxRow { id: e.id.as_str().into(), name: e.name.as_str().into(), enabled: e.enabled })
-                .collect();
-            fx.set_list(ModelRc::new(VecModel::from(rows)));
+            fx.set_summary(model.settings.effects_summary.as_str().into());
+            fx.set_hint(model.settings.effects_hint.as_str().into());
+        }
+        let picking = model.screen == Screen::Effects;
+        if picking && (effects_changed || old.screen != Screen::Effects) {
+            effect_groups(ui, &model.settings.effect_list);
+        } else if !picking && (fresh || old.screen == Screen::Effects) {
+            ui.global::<ui::Fx>().set_groups(ModelRc::default());
         }
 
         if fresh || old.sidebar_pins != model.sidebar_pins {
@@ -1163,6 +1164,7 @@ fn callbacks(ui: &AppWindow, lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLi
     on!(Settings.on_toggle_tint() => Action::ToggleTint);
     on!(Fx.on_toggle() => Action::ToggleEffects);
     on!(Fx.on_toggle_one(id) => Action::ToggleEffect(id.into()));
+    on!(Fx.on_set_group(group, on) => Action::SetEffectGroup(Group::ALL[(group.max(0) as usize).min(Group::ALL.len() - 1)], on));
     on!(Settings.on_toggle_smooth() => Action::ToggleSmooth);
     on!(Settings.on_set_crossfade(seconds) => Action::SetCrossfade(seconds));
     on!(Settings.on_toggle_autoplay() => Action::ToggleAutoplay);
@@ -1359,7 +1361,13 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_settings_tint_title(g("settings-tint-title"));
     s.set_settings_tint_info(g("settings-tint-info"));
     s.set_settings_effects_title(g("settings-effects-title"));
-    s.set_settings_effects_info(g("settings-effects-info"));
+    s.set_effects_master(g("effects-master"));
+    s.set_effects_group_feelings(g("effects-group-feelings"));
+    s.set_effects_group_nature(g("effects-group-nature"));
+    s.set_effects_group_life(g("effects-group-life"));
+    s.set_effects_group_own(g("effects-group-own"));
+    s.set_effects_group_on(g("effects-group-on"));
+    s.set_effects_group_off(g("effects-group-off"));
     s.set_settings_words_title(g("settings-words-title"));
     s.set_settings_words_info(g("settings-words-info"));
     s.set_settings_clips_title(g("settings-clips-title"));
@@ -1504,6 +1512,49 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_stats_empty_title(g("stats-empty-title"));
     s.set_stats_empty_hint(g("stats-empty-hint"));
     s.set_stats_home(g("stats-home"));
+}
+
+/// Плитки выбора эффектов. Уже показанные обновляются на месте, чтобы не пересоздаваться под пальцем.
+fn effect_groups(ui: &AppWindow, effects: &[EffectRowModel]) {
+    let fx = ui.global::<ui::Fx>();
+    let side = (48.0 * ui.window().scale_factor()).ceil() as u32;
+    let groups: Vec<(i32, Vec<ui::FxRow>)> = Group::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, group)| {
+            let rows = effects.iter().filter(|e| e.group == *group).map(|e| ui::FxRow {
+                id: e.id.as_str().into(),
+                name: e.name.as_str().into(),
+                words: e.words.as_str().into(),
+                enabled: e.enabled,
+                icon: crate::effects::icon(e.motion, &e.colors, side, !e.enabled),
+            });
+            (i as i32, rows.collect::<Vec<_>>())
+        })
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect();
+    let all_off = |rows: &[ui::FxRow]| rows.iter().all(|r| !r.enabled);
+    let shown = fx.get_groups();
+    let same = shown.row_count() == groups.len()
+        && shown.iter().zip(&groups).all(|(old, (group, rows))| old.group == *group && old.items.row_count() == rows.len());
+    if same {
+        for (i, (group, rows)) in groups.into_iter().enumerate() {
+            let Some(old) = shown.row_data(i) else { continue };
+            let off = all_off(&rows);
+            for (at, row) in rows.into_iter().enumerate() {
+                old.items.set_row_data(at, row);
+            }
+            if old.all_off != off {
+                shown.set_row_data(i, ui::FxGroup { group, all_off: off, items: old.items });
+            }
+        }
+        return;
+    }
+    let groups: Vec<ui::FxGroup> = groups
+        .into_iter()
+        .map(|(group, rows)| ui::FxGroup { group, all_off: all_off(&rows), items: ModelRc::new(VecModel::from(rows)) })
+        .collect();
+    fx.set_groups(ModelRc::new(VecModel::from(groups)));
 }
 
 #[cfg(test)]

@@ -55,6 +55,8 @@ export global Nav {
             : -1;
     }
     in property <bool> can-go-back;
+    // Где стояла прокрутка настроек, когда из них открыли экран эффектов.
+    in-out property <length> settings-return;
     in property <string> service-name;
     in property <string> context;
     // Смена страницы: `turn-t` идёт от 0 до 1 с замедлением, `turn-fade` — проявление.

@@ -4,7 +4,7 @@ colors = ["#b98cff", "#7fe3ff", "#ff9ed6"]
 
 [words]
 ru = [
-  "сон", "мечта", "сниться",
+  "сон", "мечта", "сниться", "спать", 
 ]
 en = [
   "dream", "dreams", "dreaming", "dreamed", "dreamt", "dreamer",

@@ -5,6 +5,7 @@ import { Icon, Icons, Logo } from "icons.slint";
 import { Press, RoundButton, PillButton, Chip, Heading, Label, Input, Switch, ScrollThumb, Cover } from "widgets.slint";
 import { RowView } from "rows.slint";
 import { SettingsView, DevicesView } from "settings.slint";
+import { EffectsView } from "effect-picker.slint";
 import { Screen, PageStatus, ErrorKind, ErrorFix, RowKind, Turn } from "types.slint";
 import { Strings } from "strings.slint";
 import { Nav, Home, Page, Search, Library, Downloads, Flight } from "state.slint";
@@ -715,6 +716,21 @@ export component MainView inherits Rectangle {
                     draggable: Nav.wide;
                     near: settings-hover.has-hover;
                     scroll-to(y) => { settings-view.content-y = y; }
+                }
+            }
+            if Nav.screen == Screen.effects: effects-hover := TouchArea {
+                effects-view := EffectsView {
+                    width: parent.width;
+                    height: parent.height;
+                }
+                ScrollThumb {
+                    x: parent.width - self.width;
+                    y: 0;
+                    offset: effects-view.content-y;
+                    content-length: effects-view.content-height;
+                    draggable: Nav.wide;
+                    near: effects-hover.has-hover;
+                    scroll-to(y) => { effects-view.content-y = y; }
                 }
             }
             if Nav.screen == Screen.devices: devices-hover := TouchArea {

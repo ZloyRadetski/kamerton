@@ -2,7 +2,10 @@
 //! здесь частицы двигаются по часам песни. Текст эффектов не ждёт и от них не зависит.
 
 mod art;
+mod icon;
 mod motion;
+
+pub use icon::icon;
 
 use crate::{
     lyrics::wrap_words,
@@ -188,7 +191,7 @@ fn pooled<T: Clone + Default + 'static>(model: &VecModel<T>, rows: impl ExactSiz
 
 fn sprites(model: &VecModel<ui::FxSprite>, particles: &[motion::Particle], art: &mut art::Cache) {
     let rows = particles.iter().map(|p| ui::FxSprite {
-        image: art.get(p.art, p.color),
+        image: art.get(p.art, p.color, p.mirror),
         x: p.x - p.w / 2.0,
         y: p.y - p.h / 2.0,
         w: p.w,

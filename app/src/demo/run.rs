@@ -89,6 +89,11 @@ pub const SCREENS: &[&str] = &[
     "clip",
     "motion",
     "settings-video",
+    "effects",
+    "effects-off",
+    "effects-hover",
+    "effects-row",
+    "effects-back",
 ];
 
 type Step = Box<dyn FnOnce(&bind::App)>;
@@ -283,6 +288,13 @@ fn steps(screen: &str) -> Vec<Step> {
         "volume-wheel" => (0..3).flat_map(|_| volume(false, -120.0)).collect(),
         "volume-player" => volume(true, 0.0),
         "settings-hover" => vec![go(Screen::Settings), hover(0.4)],
+        "effects" => vec![go(Screen::Settings), go(Screen::Effects)],
+        "effects-off" => vec![go(Screen::Effects), act(Action::ToggleEffect("kiss".into())), act(Action::ToggleEffect("rain".into()))],
+        // Мышь над плиткой второго ряда природы.
+        "effects-hover" => vec![go(Screen::Settings), go(Screen::Effects), hover(0.3)],
+        // Настоящие нажатия: строка в настройках, потом «назад» — на то же место.
+        "effects-row" => vec![go(Screen::Settings), scroll(400.0)],
+        "effects-back" => vec![go(Screen::Settings), scroll(400.0), click(0.42, 0.5), click(0.195, 0.048)],
         _ => Vec::new(),
     }
 }

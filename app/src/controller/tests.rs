@@ -9,7 +9,7 @@ use super::{
 use crate::ui::LoadState;
 use crate::ui::{ErrorKind, LyricsState, PageStatus, RowKind};
 use async_trait::async_trait;
-use kamerton_core::*;
+use kamerton_core::{effects::Group, *};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2507,4 +2507,29 @@ fn counted_listen_refreshes_the_open_statistics() {
     std::thread::sleep(Duration::from_millis(30));
     assert!(rig.controller.handle(Msg::State(Box::new(state))), "модель надо пересобрать");
     assert_eq!(stats(&mut rig).facts[0].value, "2");
+}
+
+#[test]
+fn effects_screen_opens_over_settings_and_switches_whole_groups() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| m.service_name == "A");
+    rig.ui(Action::Go(Screen::Settings));
+    rig.ui(Action::Go(Screen::Effects));
+    let model = rig.controller.model();
+    assert_eq!(model.screen, Screen::Effects);
+    assert_eq!(model.section, Screen::Settings, "в меню остаются настройки");
+
+    let on = |model: &Model, group| model.settings.effect_list.iter().filter(|e| e.group == group && e.enabled).count();
+    let (feelings, nature) = (on(&model, Group::Feelings), on(&model, Group::Nature));
+    assert!(feelings > 0 && nature > 0);
+    rig.ui(Action::ToggleEffect("love".into()));
+    rig.ui(Action::SetEffectGroup(Group::Feelings, false));
+    let model = rig.controller.model();
+    assert_eq!((on(&model, Group::Feelings), on(&model, Group::Nature)), (0, nature));
+    rig.ui(Action::SetEffectGroup(Group::Feelings, true));
+    assert_eq!(on(&rig.controller.model(), Group::Feelings), feelings, "включились все, и выключенный по отдельности тоже");
+
+    rig.ui(Action::Back);
+    assert_eq!(rig.controller.model().screen, Screen::Settings);
 }
