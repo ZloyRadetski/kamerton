@@ -1,5 +1,6 @@
 //! Что и сколько раз слушали. Хранится только на этом компьютере.
 
+use chrono::{DateTime, Local, TimeZone};
 use kamerton_core::{Blocklist, MediaId, Track};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -37,8 +38,13 @@ impl Heard {
 #[serde(transparent)]
 pub struct Listens(HashMap<MediaId, Heard>);
 
+/// Номер сегодняшнего дня от 1970 года по местному времени: так день считает сам слушатель.
 pub fn today() -> u32 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| (d.as_secs() / 86_400) as u32)
+    day_of(&Local::now())
+}
+
+fn day_of<Tz: TimeZone>(moment: &DateTime<Tz>) -> u32 {
+    moment.date_naive().to_epoch_days().max(0) as u32
 }
 
 impl Listens {
@@ -170,6 +176,16 @@ mod tests {
 
     fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
+    }
+
+    #[test]
+    fn day_follows_the_local_clock() {
+        let moscow = chrono::FixedOffset::east_opt(3 * 3600).unwrap();
+        let at = |day, hour| day_of(&moscow.with_ymd_and_hms(2027, 1, day, hour, 30, 0).unwrap());
+        // Половина первого ночи: по Гринвичу ещё вчера, а у слушателя уже новый день.
+        assert_eq!(at(1, 0), 20_819);
+        assert_eq!(at(1, 23), 20_819);
+        assert_eq!(at(2, 0), 20_820);
     }
 
     #[test]
