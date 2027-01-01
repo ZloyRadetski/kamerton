@@ -273,6 +273,7 @@ component PageList inherits ListView {
         item: item;
         bleed-side: root.bleed-side;
         bleed-top: root.bleed-top;
+        page-height: root.height;
     }
 }
 
@@ -582,7 +583,8 @@ component ChipBar inherits Rectangle {
 
 export component MainView inherits Rectangle {
     private property <bool> paged: Nav.screen == Screen.home || Nav.screen == Screen.search
-        || Nav.screen == Screen.library || Nav.screen == Screen.collection || Nav.screen == Screen.queue;
+        || Nav.screen == Screen.library || Nav.screen == Screen.collection || Nav.screen == Screen.queue
+        || Nav.screen == Screen.stats;
     // Вкладки приезжают сбоку, вложенные страницы всплывают снизу, при возврате опускаются сверху.
     private property <bool> inner: Nav.turn == Turn.inner || Nav.turn == Turn.inner-left || Nav.turn == Turn.inner-right;
     private property <length> shift-x: (1.0 - Nav.turn-t) * (Nav.turn == Turn.left || Nav.turn == Turn.inner-left ? -48px
@@ -598,9 +600,11 @@ export component MainView inherits Rectangle {
         if root.landed { Flight.stop(); }
     }
     // Страница с шапкой занимает всё место до краёв окна, чтобы цвет обложки начинался от самого верха.
-    // Кнопка «назад» тогда лежит поверх списка.
-    private property <bool> bleed: Nav.screen == Screen.collection && Page.status == PageStatus.ready
-        && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header;
+    private property <bool> rows-ready: Page.status == PageStatus.ready && Page.rows.length > 0;
+    // У шапки коллекции поверх списка лежит кнопка «назад», у вкладки статистики её нет.
+    private property <bool> back-over: Nav.screen == Screen.collection && root.rows-ready && Page.rows[0].kind == RowKind.header;
+    private property <bool> bleed: root.back-over
+        || (Nav.screen == Screen.stats && root.rows-ready && Page.rows[0].kind == RowKind.stats-head);
     // Поля вокруг этого вида на компьютере, см. app.slint.
     private property <length> edge: root.bleed && Nav.wide ? 16px : 0px;
     private property <length> scrolled;
@@ -646,7 +650,7 @@ export component MainView inherits Rectangle {
             act => { Page.queue-clear(); }
         }
         if Nav.screen == Screen.devices: BackHeader { title: Strings.nav-devices; }
-        if Nav.screen == Screen.collection && !root.bleed: BackHeader { }
+        if Nav.screen == Screen.collection && !root.back-over: BackHeader { }
 
         Rectangle {
             vertical-stretch: 1;
@@ -665,12 +669,12 @@ export component MainView inherits Rectangle {
                     width: parent.width;
                     height: parent.height;
                     bleed-side: root.edge;
-                    bleed-top: root.bleed ? root.edge + 60px : 0px;
+                    bleed-top: root.back-over ? root.edge + 60px : root.edge;
                     moved(y) => { root.scrolled = y; }
                 }
                 ScrollThumb {
                     x: parent.width - self.width;
-                    y: root.bleed ? root.edge + 60px : 0px;
+                    y: root.back-over ? root.edge + 60px : 0px;
                     height: parent.height - self.y;
                     page: page-list.height;
                     offset: page-list.content-y;
@@ -681,7 +685,7 @@ export component MainView inherits Rectangle {
                 }
             }
             // При прокрутке под кнопкой «назад» проступает фон, чтобы строки не лезли под неё.
-            if root.bleed: Rectangle {
+            if root.back-over: Rectangle {
                 x: -root.edge;
                 y: -root.edge;
                 width: parent.width + 2 * root.edge;
@@ -690,7 +694,7 @@ export component MainView inherits Rectangle {
                 opacity: clamp(root.scrolled / 60px, 0, 1);
                 TouchArea { enabled: root.scrolled > 30px; }
             }
-            if root.bleed: BackHeader {
+            if root.back-over: BackHeader {
                 x: 0;
                 y: 0;
                 width: parent.width;

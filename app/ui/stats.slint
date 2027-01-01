@@ -1,0 +1,556 @@
+// Вкладка «Статистика». Всё посчитано и переведено в контроллере, здесь только расстановка.
+// Компоненты — строки общего списка: высоту они сообщают сами. Где переносить, решают по `avail`,
+// а не по своей ширине: иначе высота строки зависела бы сама от себя.
+import { Theme } from "theme.slint";
+import { Icon, Icons } from "icons.slint";
+import { Press, PillButton, Cover, Heading, Label, Chip } from "widgets.slint";
+import { Screen, StatsRank } from "types.slint";
+import { Strings } from "strings.slint";
+import { Nav, Page, Stats } from "state.slint";
+
+// Где у шрифтов проходит базовая линия, в долях кегля.
+global Baseline {
+    out property <float> display: 0.995;
+    out property <float> text: 0.97;
+}
+
+component PeriodChip inherits Chip {
+    in property <int> period;
+    active: Stats.period == root.period;
+    background: self.active ? #ffffff : #00000059;
+    pad-left: 18px;
+    pad-right: 18px;
+    clicked => { Stats.set-period(root.period); }
+}
+
+// Крупное число или единица времени, выровненные по базовой линии числа.
+component Digits inherits VerticalLayout {
+    in property <string> text;
+    in property <length> size;
+    in property <length> big;
+    padding-top: (root.big - root.size) * Baseline.display;
+    alignment: start;
+    Text {
+        text: root.text;
+        color: Theme.text;
+        font-family: Theme.display-font;
+        font-size: root.size;
+        font-weight: 700;
+        letter-spacing: self.font-size * -0.04;
+    }
+}
+
+export component StatsHead inherits VerticalLayout {
+    in property <length> avail;
+    private property <bool> stacked: root.avail < title.preferred-width + 14px + chips.preferred-width;
+    private property <bool> compare-below: Stats.can-play && root.avail < play.preferred-width + 20px + compare.preferred-width;
+    private property <length> big: Nav.wide ? 96px : 60px;
+    private property <length> small: Nav.wide ? 32px : 22px;
+    padding-top: Nav.wide ? 24px : 18px;
+    padding-bottom: Nav.wide ? 28px : 24px;
+    spacing: 14px;
+
+    Rectangle {
+        height: root.stacked ? 90px : 44px;
+        title := Text {
+            x: 0;
+            y: 0;
+            width: self.preferred-width;
+            height: root.stacked ? 32px : 44px;
+            text: Strings.nav-stats;
+            color: Theme.text;
+            font-size: Nav.wide ? 32px : 26px;
+            font-weight: 700;
+            letter-spacing: self.font-size * -0.025;
+            vertical-alignment: center;
+        }
+        chips := HorizontalLayout {
+            x: root.stacked ? 0px : parent.width - self.width;
+            y: parent.height - self.height;
+            width: root.stacked ? parent.width : self.preferred-width;
+            height: 44px;
+            spacing: 6px;
+            for name[i] in [Strings.stats-week, Strings.stats-month, Strings.stats-quarter]: PeriodChip {
+                text: name;
+                period: i;
+                // В свою ширину растягиваться некуда, а на отдельной строке занимают её целиком.
+                horizontal-stretch: 1;
+            }
+        }
+    }
+    Rectangle {
+        height: 8px;
+    }
+    Text {
+        text: Stats.range;
+        color: Theme.text;
+        font-size: 15px;
+        font-weight: 600;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 12px;
+        height: root.big * 1.24;
+        Digits { text: Stats.hours; size: root.big; big: root.big; }
+        Digits { text: Strings.stats-hours; size: root.small; big: root.big; }
+        Digits { text: Stats.minutes; size: root.big; big: root.big; }
+        Digits { text: Strings.stats-minutes; size: root.small; big: root.big; }
+    }
+    Rectangle {
+        height: !Stats.can-play && Stats.compare == "" ? 0px : root.compare-below ? 48px + 14px + compare.preferred-height : 48px;
+        play := PillButton {
+            x: 0;
+            y: 0;
+            width: self.preferred-width;
+            visible: Stats.can-play;
+            text: Strings.stats-play;
+            icon: Icons.play;
+            filled-icon: true;
+            ink: #000000;
+            background: #ffffff;
+            pad-left: 18px;
+            pad-right: 22px;
+            clicked => { Page.play-all(false); }
+        }
+        compare := Text {
+            x: Stats.can-play && !root.compare-below ? play.width + 20px : 0px;
+            y: root.compare-below ? 62px : 0px;
+            width: parent.width - self.x;
+            height: root.compare-below ? self.preferred-height : parent.height;
+            text: Stats.compare;
+            color: Theme.soft;
+            font-size: 15px;
+            font-weight: 500;
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component StatsFacts inherits Rectangle {
+    private property <int> columns: Nav.wide ? 4 : 2;
+    private property <int> lines: Nav.wide ? 1 : 2;
+    private property <length> size: Nav.wide ? 32px : 28px;
+    private property <length> cell: (self.width - (root.columns - 1) * 16px) / root.columns;
+    private property <length> cell-h: root.size * 1.24 + 22px;
+    private property <length> top: Nav.wide ? 12px : 8px;
+    height: root.top + root.lines * root.cell-h + (root.lines - 1) * 20px;
+
+    for fact[i] in Stats.facts: Rectangle {
+        x: mod(i, root.columns) * (root.cell + 16px);
+        y: root.top + floor(i / root.columns) * (root.cell-h + 20px);
+        width: root.cell;
+        height: root.cell-h;
+        accessible-role: text;
+        accessible-label: fact.value + " " + fact.suffix + " " + fact.label;
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            width: self.preferred-width;
+            height: root.size * 1.24;
+            spacing: 5px;
+            Text {
+                text: fact.value;
+                color: Theme.text;
+                font-family: Theme.display-font;
+                font-size: root.size;
+                font-weight: 700;
+                letter-spacing: self.font-size * -0.03;
+                accessible-role: none;
+            }
+            if fact.suffix != "": VerticalLayout {
+                padding-top: root.size * Baseline.display - 15px * Baseline.text;
+                alignment: start;
+                Text {
+                    text: fact.suffix;
+                    color: Theme.faded;
+                    font-size: 15px;
+                    font-weight: 500;
+                    accessible-role: none;
+                }
+            }
+        }
+        Label {
+            x: 0;
+            y: parent.height - self.height;
+            width: parent.width;
+            height: 18px;
+            text: fact.label;
+            accessible-role: none;
+        }
+    }
+}
+
+export component StatsChart inherits VerticalLayout {
+    in property <length> avail;
+    // Столбик под мышью и выбранный касанием; без них показываем самый громкий.
+    private property <int> hovered: -1;
+    private property <int> picked: -1;
+    private property <int> shown: root.hovered >= 0 ? root.hovered : root.picked >= 0 ? root.picked : Stats.loudest;
+    private property <int> period: Stats.period;
+    private property <length> plot-h: Nav.wide ? 180px : 140px;
+    // Слева от графика место под числа шкалы.
+    private property <length> axis: 36px;
+    private property <length> gap: Stats.period == 0 ? (Nav.wide ? 18px : 10px)
+        : Stats.period == 1 ? (Nav.wide ? 4px : 2px)
+        : (Nav.wide ? 10px : 5px);
+    private property <length> slot: (root.avail - root.axis - (Stats.bars.length - 1) * root.gap) / max(1, Stats.bars.length);
+    private property <bool> streak-below: root.avail < title.preferred-width + 20px + streak.preferred-width;
+    private property <bool> value-below: root.avail < name.preferred-width + 8px + value.preferred-width;
+    changed period => {
+        root.hovered = -1;
+        root.picked = -1;
+    }
+    function point(bar: int, on: bool) {
+        if on {
+            root.hovered = bar;
+        } else if root.hovered == bar {
+            root.hovered = -1;
+        }
+    }
+    padding-top: Nav.wide ? 40px : 32px;
+    spacing: 16px;
+
+    Rectangle {
+        height: root.streak-below ? 56px : 28px;
+        title := Heading {
+            x: 0;
+            y: 0;
+            width: min(self.preferred-width, parent.width);
+            height: 28px;
+            text: Stats.chart-title;
+            font-size: Nav.wide ? 21px : 19px;
+        }
+        streak := Label {
+            x: root.streak-below ? 0px : parent.width - self.width;
+            y: parent.height - self.height - (root.streak-below ? 0px : 3px);
+            width: min(self.preferred-width, parent.width);
+            height: 20px;
+            text: Stats.streak;
+        }
+    }
+    Rectangle {
+        height: root.value-below ? 40px : 20px;
+        name := Label {
+            x: 0;
+            y: 0;
+            width: min(self.preferred-width, parent.width);
+            height: 20px;
+            text: root.hovered < 0 && root.picked < 0 ? Stats.loudest-title : Stats.bars[root.shown].name;
+        }
+        value := Text {
+            x: root.value-below ? 0px : name.width + 8px;
+            y: parent.height - self.height;
+            width: self.preferred-width;
+            height: 20px;
+            text: Stats.bars[root.shown].value;
+            color: Theme.text;
+            font-size: 14px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        height: root.plot-h + 32px;
+        for mark[i] in [Stats.scale-top, Stats.scale-half, "0"]: Text {
+            x: 0;
+            y: i * root.plot-h / 2 - self.height / 2;
+            text: mark;
+            color: Theme.faded;
+            font-size: 12px;
+            accessible-role: none;
+        }
+        for i in 3: Rectangle {
+            x: root.axis;
+            y: min(i * root.plot-h / 2, root.plot-h - 1px);
+            width: parent.width - root.axis;
+            height: 1px;
+            background: i == 2 ? Theme.track : Theme.line;
+        }
+        for bar[i] in Stats.bars: Press {
+            x: root.axis + i * (root.slot + root.gap);
+            y: 0;
+            width: root.slot;
+            height: root.plot-h;
+            flat: true;
+            label: bar.name + ", " + bar.value;
+            clicked => { root.picked = i; }
+            changed hovered => { root.point(i, self.hovered); }
+            changed has-focus => { root.point(i, self.has-focus); }
+            Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: parent.height - self.height;
+                width: min(parent.width, 44px);
+                height: bar.share > 0 ? max(4px, bar.share * root.plot-h) : 2px;
+                background: bar.share == 0 ? Theme.track : i == root.shown ? #ffffff : Theme.accent;
+                border-top-left-radius: 4px;
+                border-top-right-radius: 4px;
+            }
+        }
+        // Подпись по центру своего столбика и может выходить за него.
+        for bar[i] in Stats.bars: Text {
+            x: root.axis + i * (root.slot + root.gap) + (root.slot - self.width) / 2;
+            y: root.plot-h + 16px;
+            width: self.preferred-width;
+            height: 16px;
+            text: bar.tick;
+            color: Theme.faded;
+            font-size: 12px;
+            accessible-role: none;
+        }
+    }
+}
+
+// Строка топа: у треков подпись и «N раз», у исполнителей круглая обложка и полоска.
+component RankRow inherits Rectangle {
+    in property <StatsRank> item;
+    in property <int> place;
+    in property <bool> artist;
+    // Подсветка выступает за строку, как у обычной строки трека.
+    private property <length> bleed: 6px;
+    private property <length> text-x: root.bleed + 94px;
+    height: 64px;
+
+    line := Press {
+        x: -root.bleed;
+        y: 2px;
+        width: root.width + 2 * root.bleed;
+        height: 60px;
+        border-radius: 16px;
+        flat: true;
+        enabled: !root.artist || root.item.index >= 0;
+        has-context: !root.artist;
+        background: self.hovered ? #ffffff12 : transparent;
+        label: root.item.title + ", " + (root.artist ? "" : root.item.info + ", ") + root.item.count + " " + root.item.unit;
+        clicked => {
+            if root.artist {
+                cover.open(root.item.index);
+            } else {
+                Page.play-track(root.item.index);
+            }
+        }
+        context(x, y) => {
+            if !root.artist { Page.menu(root.item.index, x, y); }
+        }
+        Text {
+            x: root.bleed;
+            width: 22px;
+            text: root.place;
+            color: Theme.faded;
+            font-family: Theme.display-font;
+            font-size: 15px;
+            font-weight: 700;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        cover := Cover {
+            x: root.bleed + 34px;
+            y: 6px;
+            width: 48px;
+            height: 48px;
+            radius: root.artist ? 24px : 10px;
+            cover: root.item.cover;
+        }
+        if root.artist: VerticalLayout {
+            x: root.text-x;
+            width: parent.width - self.x - root.bleed;
+            alignment: center;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.item.title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.item.count;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    accessible-role: none;
+                }
+            }
+            Rectangle {
+                height: 4px;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * root.item.share;
+                    border-radius: 2px;
+                    background: Theme.accent;
+                }
+            }
+        }
+        if !root.artist: HorizontalLayout {
+            x: root.text-x;
+            width: parent.width - self.x - root.bleed;
+            spacing: 12px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.item.title;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+                Label {
+                    text: root.item.info;
+                    accessible-role: none;
+                }
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: 4px;
+                Text {
+                    text: root.item.count;
+                    color: Theme.text;
+                    font-size: 15px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+                Text {
+                    text: root.item.unit;
+                    color: Theme.faded;
+                    font-size: 15px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}
+
+component RankList inherits Rectangle {
+    in property <string> title;
+    in property <[StatsRank]> items;
+    in property <bool> artists;
+    out property <length> needed: 38px + root.items.length * 64px;
+    height: root.needed;
+
+    Heading {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: 28px;
+        text: root.title;
+        font-size: Nav.wide ? 21px : 19px;
+    }
+    for item[i] in root.items: RankRow {
+        x: 0;
+        y: 38px + i * 64px;
+        width: root.width;
+        item: item;
+        place: i + 1;
+        artist: root.artists;
+    }
+}
+
+export component StatsTops inherits Rectangle {
+    in property <length> avail;
+    // Рядом, когда в обе колонки входит по 380 точек.
+    private property <bool> side: root.avail >= 808px;
+    private property <bool> has-artists: Stats.artists.length > 0;
+    private property <length> top: Nav.wide ? 40px : 32px;
+    private property <length> between: Nav.wide ? 40px : 32px;
+    private property <length> column: root.side ? (self.width - 48px) / 2 : self.width;
+    height: root.top + (!root.has-artists ? tracks.needed
+        : root.side ? max(tracks.needed, artists.needed)
+        : tracks.needed + root.between + artists.needed);
+
+    tracks := RankList {
+        x: 0;
+        y: root.top;
+        width: root.column;
+        title: Strings.stats-tracks;
+        items: Stats.tracks;
+    }
+    artists := RankList {
+        x: root.side ? root.column + 48px : 0px;
+        y: root.side ? root.top : root.top + tracks.needed + root.between;
+        width: root.column;
+        visible: root.has-artists;
+        title: Strings.stats-artists;
+        items: Stats.artists;
+        artists: true;
+    }
+}
+
+export component StatsNote inherits VerticalLayout {
+    padding-top: Nav.wide ? 32px : 24px;
+    padding-bottom: Nav.wide ? 32px : 28px;
+    Text {
+        text: Strings.stats-note;
+        color: Theme.faded;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+}
+
+// Ещё нечего считать: занимает всю страницу, приглашение прижато к низу.
+export component StatsEmpty inherits VerticalLayout {
+    padding-top: Nav.wide ? 8px : 18px;
+    padding-bottom: 24px;
+    spacing: 16px;
+
+    Text {
+        text: Strings.nav-stats;
+        color: Theme.text;
+        font-size: Nav.wide ? 32px : 26px;
+        font-weight: 700;
+        letter-spacing: self.font-size * -0.025;
+    }
+    Rectangle {
+        min-height: 24px;
+        vertical-stretch: 1;
+    }
+    Rectangle {
+        width: 88px;
+        height: 88px;
+        border-radius: 44px;
+        background: Theme.accent;
+        Icon {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            commands: Icons.stats;
+            size: 40px;
+            color: #000000;
+        }
+    }
+    Text {
+        max-width: 420px;
+        text: Strings.stats-empty-title;
+        color: Theme.text;
+        font-family: Theme.display-font;
+        font-size: 28px;
+        font-weight: 700;
+        letter-spacing: self.font-size * -0.03;
+        wrap: word-wrap;
+    }
+    Text {
+        max-width: 420px;
+        text: Strings.stats-empty-hint;
+        color: Theme.dim;
+        font-size: 16px;
+        wrap: word-wrap;
+    }
+    HorizontalLayout {
+        alignment: start;
+        PillButton {
+            text: Strings.stats-home;
+            ink: #000000;
+            background: #ffffff;
+            clicked => { Nav.go(Screen.home); }
+        }
+    }
+}

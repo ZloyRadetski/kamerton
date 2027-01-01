@@ -641,29 +641,34 @@ fn home() -> kamerton_app::ui::AppWindow {
 
 /// Где по горизонтали стоит карточка или трек с таким названием (и по вертикали её середина).
 fn place(ui: &kamerton_app::ui::AppWindow, title: &str) -> (f32, f32) {
+    let start = format!("{title}, ");
+    let (x, y, _) = locate(ui, |label| label.starts_with(&start)).unwrap_or_else(|| panic!("нет «{title}»"));
+    (x, y)
+}
+
+/// Левый край, середина по высоте и ширина первого элемента с подходящим доступным названием.
+fn locate(ui: &kamerton_app::ui::AppWindow, matches: impl Fn(&str) -> bool) -> Option<(f32, f32, f32)> {
     use i_slint_core::accessibility::AccessibleStringProperty;
     use i_slint_core::item_tree::ItemRc;
     use i_slint_core::window::WindowInner;
 
-    fn find(item: ItemRc, start: &str) -> Option<ItemRc> {
-        let label = item.accessible_string_property(AccessibleStringProperty::Label);
-        if label.is_some_and(|l| l.starts_with(start)) {
+    fn find(item: ItemRc, matches: &dyn Fn(&str) -> bool) -> Option<ItemRc> {
+        if item.accessible_string_property(AccessibleStringProperty::Label).is_some_and(|l| matches(&l)) {
             return Some(item);
         }
         let mut child = item.first_child();
         while let Some(c) = child {
             child = c.next_sibling();
-            if let Some(found) = find(c, start) {
+            if let Some(found) = find(c, matches) {
                 return Some(found);
             }
         }
         None
     }
-    let root = ItemRc::new_root(WindowInner::from_pub(ui.window()).component());
-    let item = find(root, &format!("{title}, ")).unwrap_or_else(|| panic!("нет «{title}»"));
+    let item = find(ItemRc::new_root(WindowInner::from_pub(ui.window()).component()), &matches)?;
     let geometry = item.geometry();
     let origin = item.map_to_window(geometry.origin);
-    (origin.x, origin.y + geometry.height() / 2.0)
+    Some((origin.x, origin.y + geometry.height() / 2.0, geometry.width()))
 }
 
 /// Отпустить палец после точек и дождаться остановки.
@@ -1200,4 +1205,81 @@ fn hero_button_keeps_its_margin() {
         let button = span(&ui, "Слушать");
         assert!(button.0 > card.0 && button.1 <= card.1 - 17.0, "{width}: {card:?} {button:?}");
     }
+}
+
+/// Вкладка «Статистика» на телефоне с выдуманными неделей и топом треков.
+fn statistics() -> kamerton_app::ui::AppWindow {
+    use kamerton_app::ui::{AppWindow, Nav, Page, PageStatus, Row, RowKind, Screen, Stats, StatsBar, StatsRank, Strings};
+    use slint::{ModelRc, VecModel};
+
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    ui.window().set_size(slint::LogicalSize::new(360.0, 900.0));
+    ui.global::<Nav>().set_screen(Screen::Stats);
+    ui.global::<Nav>().set_wide(false);
+    ui.global::<Page>().set_status(PageStatus::Ready);
+    ui.global::<Strings>().set_stats_week("Week".into());
+    let stats = ui.global::<Stats>();
+    stats.set_period(1);
+    stats.set_loudest(0);
+    stats.set_loudest_title("Loudest".into());
+    let bars: Vec<_> = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        .iter()
+        .map(|&day| StatsBar { share: 0.5, tick: day.into(), name: day.into(), value: "5 plays".into() })
+        .collect();
+    stats.set_bars(ModelRc::new(VecModel::from(bars)));
+    let tracks: Vec<_> =
+        (0..20).map(|i| StatsRank { index: i, title: format!("Top{i}").into(), count: "3".into(), ..Default::default() }).collect();
+    stats.set_tracks(ModelRc::new(VecModel::from(tracks)));
+    let rows: Vec<_> = [RowKind::StatsHead, RowKind::StatsFacts, RowKind::StatsChart, RowKind::StatsTops]
+        .into_iter()
+        .map(|kind| Row { kind, ..Default::default() })
+        .collect();
+    ui.global::<Page>().set_rows(ModelRc::new(VecModel::from(rows)));
+    ui.show().unwrap();
+    wait_still();
+    ui
+}
+
+/// Середина элемента с точно таким названием.
+fn center(ui: &kamerton_app::ui::AppWindow, label: &str) -> (f32, f32) {
+    let (x, y, width) = locate(ui, |l| l == label).unwrap_or_else(|| panic!("нет «{label}»"));
+    (x + width / 2.0, y)
+}
+
+fn tap(ui: &kamerton_app::ui::AppWindow, at: (f32, f32)) {
+    drag_window(ui.window(), 16, &[at, at]);
+    wait_still();
+}
+
+#[test]
+fn stats_period_switches_by_tap() {
+    use kamerton_app::ui::Stats;
+    let ui = statistics();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = asked.clone();
+    ui.global::<Stats>().on_set_period(move |period| log.borrow_mut().push(period));
+    tap(&ui, center(&ui, "Week"));
+    assert_eq!(*asked.borrow(), [0]);
+}
+
+/// Касание столбика выводит над графиком его день вместо самого громкого.
+#[test]
+fn stats_bar_is_picked_by_tap() {
+    let ui = statistics();
+    center(&ui, "Loudest");
+    tap(&ui, center(&ui, "Tue, 5 plays"));
+    center(&ui, "Tue");
+    assert!(locate(&ui, |l| l == "Loudest").is_none());
+}
+
+/// Палец ведёт вверх, начав со столбика: едет страница, день не выбирается.
+#[test]
+fn stats_page_scrolls_over_chart() {
+    let ui = statistics();
+    let (x, y) = center(&ui, "Tue, 5 plays");
+    drag_window(ui.window(), 16, &[(x, y), (x, y - 12.0), (x, y - 60.0), (x, y - 140.0)]);
+    wait_still();
+    assert!(center(&ui, "Tue, 5 plays").1 < y - 60.0, "страница не уехала");
+    center(&ui, "Loudest");
 }

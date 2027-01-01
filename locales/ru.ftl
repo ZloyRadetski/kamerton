@@ -409,10 +409,10 @@ stats-nothing = За это время ничего не слушали
 stats-listened = Вы слушали музыку · { $range }
 stats-more-week = На { $percent }% больше, чем неделей раньше
 stats-less-week = На { $percent }% меньше, чем неделей раньше
-stats-same-week = Столько же, сколько неделей раньше
+stats-same-week = Столько же, сколько и неделей раньше
 stats-more-month = На { $percent }% больше, чем месяцем раньше
 stats-less-month = На { $percent }% меньше, чем месяцем раньше
-stats-same-month = Столько же, сколько месяцем раньше
+stats-same-month = Столько же, сколько и месяцем раньше
 stats-all-history = Это вся история, что хранится
 stats-fact-plays = { $n ->
     [one] прослушивание

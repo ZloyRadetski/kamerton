@@ -4,6 +4,7 @@ import { Icon, Icons } from "icons.slint";
 import { Press, RoundButton, PillButton, Cover, Heading, Label, LinkText, ArtistLinks, Chip, Input } from "widgets.slint";
 import { Row, RowKind, TrackData, CardData, LoadState, ColLayout } from "types.slint";
 import { Strings } from "strings.slint";
+import { StatsHead, StatsFacts, StatsChart, StatsTops, StatsNote, StatsEmpty } from "stats.slint";
 import { Nav, Page, Player, SortMenu, TrackColumns, Downloads, Flight } from "state.slint";
 
 // Кнопка поверх обложки, пока на строке мышь.
@@ -1625,9 +1626,11 @@ component ToolsRow inherits Rectangle {
 
 export component RowView inherits Rectangle {
     in property <Row> item;
-    // Список расширен до краёв окна на `bleed-side`, а над шапкой оставлено `bleed-top` под кнопку «назад».
+    // Список расширен до краёв окна на `bleed-side`, а над шапкой оставлено `bleed-top`.
     in property <length> bleed-side;
     in property <length> bleed-top;
+    // Видимая высота списка: пустая статистика занимает её целиком.
+    in property <length> page-height;
     // Поля есть всегда: в них выступает подсветка строки.
     private property <length> pad: (Nav.wide ? 8px : 16px) + root.bleed-side;
     private property <length> inner: self.width - 2 * pad;
@@ -1637,7 +1640,13 @@ export component RowView inherits Rectangle {
     private property <bool> header-wrap: Nav.wide && inner < 580px
         && (Page.can-radio || Page.can-download || item.index >= 0 || item.round);
     private property <length> header-h: Nav.wide ? (inner >= 580px ? 214px : header-wrap ? 210px : 170px) : 146px;
-    height: item.kind == RowKind.hero ? hero-h
+    private property <bool> stats-row: item.kind == RowKind.stats-head || item.kind == RowKind.stats-facts
+        || item.kind == RowKind.stats-chart || item.kind == RowKind.stats-tops || item.kind == RowKind.stats-note
+        || item.kind == RowKind.stats-empty;
+    height: item.kind == RowKind.stats-head ? stats.preferred-height + root.bleed-top
+        : item.kind == RowKind.stats-empty ? max(stats.preferred-height, root.page-height)
+        : stats-row ? stats.preferred-height
+        : item.kind == RowKind.hero ? hero-h
         : item.kind == RowKind.section ? (item.flag ? 40px : Nav.wide ? 64px : 60px)
         : item.kind == RowKind.cards ? card-width + (item.boxed ? 64px + 12px : 48px + 16px)
         : item.kind == RowKind.card-carousel ? ((Nav.wide ? 188px : 154px) + 68px)
@@ -1654,12 +1663,13 @@ export component RowView inherits Rectangle {
 
     // Цвет обложки за шапкой: сверху в полную силу, к списку сходит в фон.
     // Рисуется в самой строке: после ухода первой строки прокрутка ListView известна лишь примерно.
-    private property <color> glow: item.kind != RowKind.header ? Theme.bg
-        : item.cover == -1 ? Theme.accent.darker(1.2)
+    private property <bool> headed: item.kind == RowKind.header || item.kind == RowKind.stats-head;
+    private property <color> glow: !root.headed ? Theme.bg
+        : item.cover == -1 || item.kind == RowKind.stats-head ? Theme.accent.darker(1.2)
         : Covers.deep(item.cover, Covers.generation);
     animate glow { duration: 240ms; }
 
-    if root.item.kind == RowKind.header: Rectangle {
+    if root.headed: Rectangle {
         background: @linear-gradient(180deg, root.glow 0%, root.glow.mix(Theme.bg, 0.55) 55%, Theme.bg 100%);
     }
 
@@ -1668,6 +1678,17 @@ export component RowView inherits Rectangle {
         width: root.inner;
         height: root.height;
 
+        // Строки статистики сами знают свою высоту, здесь только выбор нужной.
+        stats := VerticalLayout {
+            y: root.item.kind == RowKind.stats-head ? root.bleed-top : 0px;
+            height: root.height - self.y;
+            if root.item.kind == RowKind.stats-head: StatsHead { avail: root.inner; }
+            if root.item.kind == RowKind.stats-facts: StatsFacts { }
+            if root.item.kind == RowKind.stats-chart: StatsChart { avail: root.inner; }
+            if root.item.kind == RowKind.stats-tops: StatsTops { avail: root.inner; }
+            if root.item.kind == RowKind.stats-note: StatsNote { }
+            if root.item.kind == RowKind.stats-empty: StatsEmpty { }
+        }
         if root.item.kind == RowKind.hero: HeroRow {
             width: parent.width;
             item: root.item;
