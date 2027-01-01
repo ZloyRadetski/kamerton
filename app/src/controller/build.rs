@@ -113,6 +113,7 @@ impl Controller {
             track_columns,
             close_prompt: self.close_prompt,
             toast: self.toast_model(),
+            update: self.update_model(),
             downloads: self.downloads_model(),
             stats,
             locale: Some(self.catalog.locale()),
@@ -1276,6 +1277,114 @@ impl Controller {
                 }),
                 can_undo: t.undo.is_some(),
             },
+        }
+    }
+
+    fn update_model(&self) -> UpdateModel {
+        use super::UpdatePhase;
+        use crate::updater;
+        let current = updater::CURRENT_VERSION.to_owned();
+        let default_title = format!("Kamerton {current}");
+        let self_update = updater::can_self_update();
+        let base = UpdateModel {
+            title: default_title.clone(),
+            current_version: current,
+            auto_check: self.prefs.auto_update,
+            release_url: updater::RELEASES_URL.to_owned(),
+            repo_url: updater::REPO_URL.to_owned(),
+            ..UpdateModel::default()
+        };
+        let can_install_rel = |r: &updater::ReleaseInfo| self_update && r.asset.is_some() && r.checksums_url.is_some();
+        let is_skipped = |ver: &str| self.prefs.skipped_version.as_deref() == Some(ver);
+
+        match &self.update.phase {
+            UpdatePhase::Idle => UpdateModel {
+                status_text: self.catalog.get("settings-updates-idle"),
+                ..base
+            },
+            UpdatePhase::Checking { manual } => UpdateModel {
+                checking: *manual,
+                status_text: if *manual {
+                    self.catalog.get("settings-updates-checking")
+                } else {
+                    self.catalog.get("settings-updates-idle")
+                },
+                ..base
+            },
+            UpdatePhase::UpToDate => UpdateModel {
+                status_text: self.catalog.get("settings-updates-up-to-date"),
+                ..base
+            },
+            UpdatePhase::Available(rel) => {
+                let can_install = can_install_rel(rel);
+                let skipped = is_skipped(&rel.version);
+                UpdateModel {
+                    title: self.catalog.fmt("settings-updates-available", &[("version", &rel.version)]),
+                    badge: !skipped,
+                    available_version: rel.version.clone(),
+                    release_url: rel.html_url.clone(),
+                    can_install,
+                    can_skip: !skipped,
+                    status_text: self.catalog.get(if can_install {
+                        "settings-updates-available-info"
+                    } else {
+                        "settings-updates-available-manual"
+                    }),
+                    ..base
+                }
+            }
+            UpdatePhase::Downloading { release, progress } => {
+                let pct = progress.to_string();
+                UpdateModel {
+                    title: self.catalog.fmt("settings-updates-available", &[("version", &release.version)]),
+                    downloading: true,
+                    progress: i32::from(*progress),
+                    available_version: release.version.clone(),
+                    release_url: release.html_url.clone(),
+                    can_install: true,
+                    status_text: self.catalog.fmt("settings-updates-downloading", &[("percent", &pct)]),
+                    ..base
+                }
+            }
+            UpdatePhase::ReadyToRestart { version, .. } => UpdateModel {
+                title: self.catalog.fmt("settings-updates-ready", &[("version", version)]),
+                badge: true,
+                ready_restart: true,
+                available_version: version.clone(),
+                status_text: self.catalog.get("settings-updates-ready-info"),
+                ..base
+            },
+            UpdatePhase::AndroidPrompted(rel) => UpdateModel {
+                title: self.catalog.fmt("settings-updates-available", &[("version", &rel.version)]),
+                available_version: rel.version.clone(),
+                release_url: rel.html_url.clone(),
+                can_install: can_install_rel(rel),
+                status_text: self.catalog.get("settings-updates-android-prompt"),
+                ..base
+            },
+            UpdatePhase::AndroidPermissionNeeded(rel) => UpdateModel {
+                title: self.catalog.fmt("settings-updates-available", &[("version", &rel.version)]),
+                available_version: rel.version.clone(),
+                release_url: rel.html_url.clone(),
+                can_install: can_install_rel(rel),
+                status_text: self.catalog.get("settings-updates-android-perm"),
+                ..base
+            },
+            UpdatePhase::Failed { message, release } => {
+                let can_install = release.as_ref().is_some_and(can_install_rel);
+                UpdateModel {
+                    title: release
+                        .as_ref()
+                        .map(|r| self.catalog.fmt("settings-updates-available", &[("version", &r.version)]))
+                        .unwrap_or(default_title),
+                    available_version: release.as_ref().map(|r| r.version.clone()).unwrap_or_default(),
+                    release_url: release.as_ref().map(|r| r.html_url.clone()).unwrap_or_else(|| updater::RELEASES_URL.to_owned()),
+                    can_install,
+                    status_text: self.catalog.fmt("settings-updates-failed", &[("error", message)]),
+                    is_error: true,
+                    ..base
+                }
+            }
         }
     }
 }

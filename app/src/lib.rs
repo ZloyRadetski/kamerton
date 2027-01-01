@@ -15,11 +15,12 @@ pub mod lyrics;
 mod motion;
 #[cfg(target_os = "linux")]
 mod mpris;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 mod single;
 mod text;
 #[cfg(target_os = "linux")]
 mod tray;
+pub mod updater;
 mod video;
 
 pub mod ui {
@@ -133,11 +134,12 @@ pub fn run(backends: Vec<Backend>, options: Options) -> Result<(), slint::Platfo
 
 /// То же, но сервисы создаются уже внутри tokio-рантайма.
 pub fn run_with(options: Options, factory: impl FnOnce() -> Vec<Backend>) -> Result<(), slint::PlatformError> {
-    // Второй запуск открывает уже работающее окно.
-    #[cfg(target_os = "linux")]
+    // Второй запуск открывает уже работающее окно (Linux) или не запускает копию (Windows).
+    #[cfg(any(target_os = "linux", windows))]
     if options.data_dir.is_some() && single::activate_existing() {
         return Ok(());
     }
+    updater::cleanup_after_start(options.data_dir.as_deref());
     select_renderer(options.renderer.as_deref())?;
     let app = App::start(options.data_dir, factory, file_picker(), lyrics::finder())?;
     app.inner.ui.show()?;
@@ -145,6 +147,7 @@ pub fn run_with(options: Options, factory: impl FnOnce() -> Vec<Backend>) -> Res
     let _ = slint::invoke_from_event_loop(bind::enforce_min_window_size);
     let result = slint::run_event_loop_until_quit();
     app.stop();
+    updater::relaunch_if_requested();
     result
 }
 
@@ -262,7 +265,7 @@ impl App {
         for task in self.tasks {
             task.abort();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.single_instance {
             single::cleanup();
         }

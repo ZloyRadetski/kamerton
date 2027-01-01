@@ -11,6 +11,9 @@ i-slint-core = { path = "vendor/i-slint-core" }
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.101"
+description = "One lightweight music player for your music services"
+license = "GPL-3.0-only"
+repository = "https://github.com/ZloyRadetski/kamerton"
 
 [workspace.dependencies]
 kamerton-core = { path = "crates/core" }

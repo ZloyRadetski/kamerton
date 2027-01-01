@@ -823,3 +823,27 @@ export global Toast {
     callback act(ErrorFix);
     callback undo();
 }
+
+export global Update {
+    in property <string> title;
+    in property <string> current-version;
+    in property <bool> auto-check: true;
+    in property <bool> badge;
+    in property <bool> checking;
+    in property <bool> downloading;
+    in property <int> progress;
+    in property <bool> ready-restart;
+    in property <string> available-version;
+    in property <string> release-url;
+    in property <string> repo-url;
+    in property <bool> can-install;
+    in property <string> status-text;
+    in property <bool> is-error;
+    in property <bool> can-skip;
+    callback toggle-auto();
+    callback check();
+    callback install();
+    callback cancel();
+    callback restart();
+    callback skip();
+}

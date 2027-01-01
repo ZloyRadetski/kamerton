@@ -233,6 +233,13 @@ pub struct Prefs {
     pub effects: bool,
     /// Эффекты, выключенные по отдельности.
     pub effects_off: Vec<String>,
+    /// Проверять обновления Kamerton автоматически.
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// Unix-время последней проверки обновлений.
+    pub last_update_check: u64,
+    /// Версия, бейдж которой пользователь решил скрыть.
+    pub skipped_version: Option<String>,
 }
 
 impl Default for Prefs {
@@ -261,6 +268,9 @@ impl Default for Prefs {
             last: HashMap::new(),
             effects: true,
             effects_off: Vec::new(),
+            auto_update: true,
+            last_update_check: 0,
+            skipped_version: None,
         }
     }
 }

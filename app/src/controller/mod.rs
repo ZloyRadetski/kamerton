@@ -256,6 +256,13 @@ pub enum Action {
     DownloadsAnswer(bool),
     /// Удалить не до конца скачанный список.
     DownloadsDiscard,
+    UpdateToggleAuto,
+    UpdateCheck,
+    UpdateInstall,
+    UpdateCancel,
+    UpdateSkip,
+    UpdateRestart,
+    AndroidUpdateResult { status: i32, message: String },
 }
 
 /// Чей это ответ: сервис и номер запроса.
@@ -310,6 +317,9 @@ pub enum Msg {
     LyricsStored(Ticket, MediaId, Result<Option<Lyrics>>),
     FolderPicked(String, Option<PathBuf>),
     Relocated(bool),
+    UpdateChecked(bool, std::result::Result<crate::updater::CheckOutcome, String>),
+    UpdateProgress(u8),
+    UpdateFinished(std::result::Result<crate::updater::InstallOutcome, String>),
 }
 
 /// Где нажали на ссылку.
@@ -340,6 +350,26 @@ pub type LyricsFinder =
 
 /// Окно выбора файла. `None` — на платформе его нет, путь вписывают руками.
 pub type FilePicker = Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = Option<PathBuf>> + Send>> + Send + Sync>;
+
+#[derive(Default)]
+enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking { manual: bool },
+    UpToDate,
+    Available(crate::updater::ReleaseInfo),
+    Downloading { release: crate::updater::ReleaseInfo, progress: u8 },
+    ReadyToRestart { version: String, path: PathBuf },
+    AndroidPrompted(crate::updater::ReleaseInfo),
+    AndroidPermissionNeeded(crate::updater::ReleaseInfo),
+    Failed { message: String, release: Option<crate::updater::ReleaseInfo> },
+}
+
+#[derive(Default)]
+struct UpdateState {
+    phase: UpdatePhase,
+    task: Option<AbortHandle>,
+}
 
 #[derive(Default)]
 enum Load<T> {
@@ -930,6 +960,7 @@ pub struct Controller {
     meter: listens::Meter,
     /// Части страницы загрузок: с какого трека начинаются и как называются.
     sections: Vec<(usize, String)>,
+    update: UpdateState,
 }
 
 impl Controller {
@@ -1025,6 +1056,7 @@ impl Controller {
             listens,
             meter: listens::Meter::default(),
             sections: Vec::new(),
+            update: UpdateState::default(),
         }
     }
 
@@ -1104,6 +1136,7 @@ impl Controller {
             self.restore(id);
         }
         self.start_downloads();
+        self.maybe_auto_check_update();
     }
 
     fn restore(&mut self, id: &str) {
@@ -1432,6 +1465,13 @@ impl Controller {
             }
             Msg::FolderPicked(id, folder) => self.on_folder(&id, folder),
             Msg::Relocated(ok) => self.on_relocated(ok),
+            Msg::UpdateChecked(manual, result) => self.on_update_checked(manual, result),
+            Msg::UpdateProgress(pct) => {
+                if let UpdatePhase::Downloading { progress, .. } = &mut self.update.phase {
+                    *progress = pct;
+                }
+            }
+            Msg::UpdateFinished(result) => self.on_update_finished(result),
         }
         self.load_film();
         true
@@ -3568,6 +3608,16 @@ impl Controller {
             Action::ClosePromptOpen(open) => {
                 self.close_prompt = open;
             }
+            Action::UpdateToggleAuto => {
+                self.prefs.auto_update = !self.prefs.auto_update;
+                self.save();
+            }
+            Action::UpdateCheck => self.start_update_check(true),
+            Action::UpdateInstall => self.start_update_install(),
+            Action::UpdateCancel => self.cancel_update_download(),
+            Action::UpdateSkip => self.skip_update(),
+            Action::UpdateRestart => self.restart_for_update(),
+            Action::AndroidUpdateResult { status, message } => self.on_android_update_result(status, message),
             Action::LoginSubmit(value) => self.submit(value),
             Action::LoginBack => self.cancel_login(),
             Action::MenuClose => self.menu = None,
@@ -4015,6 +4065,160 @@ impl Controller {
 
     fn failure(error: &Error) -> model::Failure {
         model::Failure { kind: errors::kind(error), fix: errors::fix(error), detail: errors::detail(error) }
+    }
+
+    fn maybe_auto_check_update(&mut self) {
+        if self.data.is_none() {
+            return;
+        }
+        let now = crate::updater::unix_now();
+        if !crate::updater::should_auto_check(self.prefs.auto_update, self.prefs.last_update_check, now) {
+            return;
+        }
+        self.update.phase = UpdatePhase::Checking { manual: false };
+        let handle = self.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Msg::UpdateChecked(false, crate::updater::check_latest().await)
+        });
+        self.update.task = Some(handle);
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if matches!(self.update.phase, UpdatePhase::Checking { .. } | UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToRestart { .. }) {
+            return;
+        }
+        if let Some(prev) = self.update.task.take() {
+            prev.abort();
+        }
+        self.update.phase = UpdatePhase::Checking { manual };
+        let handle = self.spawn(async move { Msg::UpdateChecked(manual, crate::updater::check_latest().await) });
+        self.update.task = Some(handle);
+    }
+
+    fn on_update_checked(&mut self, manual: bool, result: std::result::Result<crate::updater::CheckOutcome, String>) {
+        self.update.task = None;
+        match result {
+            Ok(crate::updater::CheckOutcome::UpToDate) => {
+                self.prefs.last_update_check = crate::updater::unix_now();
+                self.save();
+                self.update.phase = if manual { UpdatePhase::UpToDate } else { UpdatePhase::Idle };
+            }
+            Ok(crate::updater::CheckOutcome::Available(release)) => {
+                self.prefs.last_update_check = crate::updater::unix_now();
+                self.save();
+                self.update.phase = UpdatePhase::Available(release);
+            }
+            Err(message) => {
+                if manual {
+                    self.update.phase = UpdatePhase::Failed { message, release: None };
+                } else {
+                    tracing::debug!("фоновая проверка обновлений не удалась: {message}");
+                    self.update.phase = UpdatePhase::Idle;
+                }
+            }
+        }
+    }
+
+    fn update_release(&self) -> Option<crate::updater::ReleaseInfo> {
+        match &self.update.phase {
+            UpdatePhase::Available(r)
+            | UpdatePhase::AndroidPrompted(r)
+            | UpdatePhase::AndroidPermissionNeeded(r) => Some(r.clone()),
+            UpdatePhase::Failed { release: Some(r), .. } => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    fn start_update_install(&mut self) {
+        if matches!(self.update.phase, UpdatePhase::Downloading { .. } | UpdatePhase::ReadyToRestart { .. }) {
+            return;
+        }
+        let Some(release) = self.update_release() else { return };
+        if let Some(prev) = self.update.task.take() {
+            prev.abort();
+        }
+        self.update.phase = UpdatePhase::Downloading { release: release.clone(), progress: 0 };
+        let sink = self.sink.clone();
+        let data = self.data.clone();
+        let handle = self.runtime.spawn(async move {
+            let progress_sink = sink.clone();
+            let result = crate::updater::download_and_install(release, data, move |pct| {
+                progress_sink(Msg::UpdateProgress(pct));
+            })
+            .await;
+            sink(Msg::UpdateFinished(result));
+        });
+        self.update.task = Some(handle.abort_handle());
+    }
+
+    fn cancel_update_download(&mut self) {
+        if let Some(handle) = self.update.task.take() {
+            handle.abort();
+        }
+        if let UpdatePhase::Downloading { release, .. } = std::mem::take(&mut self.update.phase) {
+            self.update.phase = UpdatePhase::Available(release);
+        }
+    }
+
+    fn on_update_finished(&mut self, result: std::result::Result<crate::updater::InstallOutcome, String>) {
+        self.update.task = None;
+        let current = match std::mem::take(&mut self.update.phase) {
+            UpdatePhase::Downloading { release, .. } => Some(release),
+            other => {
+                self.update.phase = other;
+                return;
+            }
+        };
+        match result {
+            Ok(crate::updater::InstallOutcome::ReadyToRestart(path)) => {
+                let version = current.map(|r| r.version).unwrap_or_default();
+                self.update.phase = UpdatePhase::ReadyToRestart { version, path };
+            }
+            Ok(crate::updater::InstallOutcome::AndroidPrompted) => {
+                if let Some(release) = current {
+                    self.update.phase = UpdatePhase::AndroidPrompted(release);
+                }
+            }
+            Ok(crate::updater::InstallOutcome::AndroidPermissionNeeded) => {
+                if let Some(release) = current {
+                    self.update.phase = UpdatePhase::AndroidPermissionNeeded(release);
+                }
+            }
+            Err(message) => {
+                self.update.phase = UpdatePhase::Failed { message, release: current };
+            }
+        }
+    }
+
+    fn skip_update(&mut self) {
+        if let Some(release) = self.update_release() {
+            self.prefs.skipped_version = Some(release.version);
+            self.save();
+        }
+    }
+
+    fn restart_for_update(&mut self) {
+        if let UpdatePhase::ReadyToRestart { path, .. } = &self.update.phase {
+            crate::updater::schedule_relaunch(path.clone());
+            crate::bind::quit_app();
+        }
+    }
+
+    fn on_android_update_result(&mut self, status: i32, message: String) {
+        let release = self.update_release();
+        match status {
+            0 => {
+                self.update.phase = UpdatePhase::UpToDate;
+            }
+            1 => {
+                if let Some(r) = release {
+                    self.update.phase = UpdatePhase::Available(r);
+                }
+            }
+            _ => {
+                self.update.phase = UpdatePhase::Failed { message, release };
+            }
+        }
     }
 }
 

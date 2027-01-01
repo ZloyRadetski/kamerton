@@ -416,6 +416,25 @@ pub struct ToastModel {
     pub can_undo: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UpdateModel {
+    pub title: String,
+    pub current_version: String,
+    pub auto_check: bool,
+    pub badge: bool,
+    pub checking: bool,
+    pub downloading: bool,
+    pub progress: i32,
+    pub ready_restart: bool,
+    pub available_version: String,
+    pub release_url: String,
+    pub repo_url: String,
+    pub can_install: bool,
+    pub status_text: String,
+    pub is_error: bool,
+    pub can_skip: bool,
+}
+
 /// Что показывать на месте большой обложки.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilmModel {
@@ -465,6 +484,7 @@ pub struct Model {
     pub track_columns: TrackColumnsModel,
     pub close_prompt: bool,
     pub toast: ToastModel,
+    pub update: UpdateModel,
     pub downloads: DownloadsModel,
     /// Есть только на вкладке «Статистика».
     pub stats: Option<StatsModel>,

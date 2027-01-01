@@ -4,7 +4,7 @@ import { Icon, Icons } from "icons.slint";
 import { Press, RoundButton, PillButton, Slider, Switch, Heading, Label } from "widgets.slint";
 import { Fx } from "effects.slint";
 import { Strings } from "strings.slint";
-import { Nav, Settings, Devices, Player, Downloads } from "state.slint";
+import { Nav, Settings, Devices, Player, Downloads, Update } from "state.slint";
 import { Screen } from "types.slint";
 
 component Card inherits Rectangle {
@@ -602,6 +602,123 @@ export component SettingsView inherits ScrollView {
                                 }
                             }
                         }
+                    }
+                }
+                Rectangle { height: 20px; }
+                Heading { text: Strings.settings-updates; }
+                Rectangle { height: 10px; }
+                Card {
+                    Option {
+                        title: Strings.settings-updates-auto-title;
+                        info: Strings.settings-updates-auto-info;
+                        on: Update.auto-check;
+                        clicked => { Update.toggle-auto(); }
+                    }
+                    VerticalLayout {
+                        padding: 10px;
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 8px;
+                            min-height: 46px;
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+                                Text {
+                                    text: Update.title;
+                                    color: Theme.text;
+                                    font-size: 16px;
+                                    font-weight: 700;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+                                if Update.status-text != "": Text {
+                                    text: Update.status-text;
+                                    color: Update.is-error ? #ff8f7a : Theme.dim;
+                                    font-size: 14px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
+                                    accessible-role: none;
+                                }
+                            }
+                            if Update.ready-restart: VerticalLayout {
+                                alignment: center;
+                                SmallButton {
+                                    text: Strings.settings-updates-restart;
+                                    border-color: Theme.accent;
+                                    clicked => { Update.restart(); }
+                                }
+                            }
+                            if !Update.ready-restart && Update.downloading: VerticalLayout {
+                                alignment: center;
+                                SmallButton {
+                                    text: Strings.settings-updates-cancel;
+                                    clicked => { Update.cancel(); }
+                                }
+                            }
+                            if !Update.ready-restart && !Update.downloading && Update.available-version != "": HorizontalLayout {
+                                spacing: 8px;
+                                if Update.can-skip: VerticalLayout {
+                                    alignment: center;
+                                    SmallButton {
+                                        text: Strings.settings-updates-skip;
+                                        clicked => { Update.skip(); }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    SmallButton {
+                                        text: Update.can-install ? Strings.settings-updates-install : Strings.settings-updates-open-github;
+                                        border-color: Theme.accent;
+                                        clicked => {
+                                            if Update.can-install {
+                                                Update.install();
+                                            } else {
+                                                Nav.open-link(Update.release-url);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if !Update.ready-restart && !Update.downloading && Update.available-version == "": VerticalLayout {
+                                alignment: center;
+                                SmallButton {
+                                    text: Strings.settings-updates-check;
+                                    enabled: !Update.checking;
+                                    clicked => { Update.check(); }
+                                }
+                            }
+                        }
+                        if Update.downloading: Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.bg;
+                            clip: true;
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                width: parent.width * clamp(Update.progress, 0, 100) / 100;
+                                height: parent.height;
+                                border-radius: 3px;
+                                background: Theme.accent;
+                                animate width { duration: 140ms; easing: ease-out; }
+                            }
+                        }
+                        if Update.available-version != "" && !Update.downloading && Update.can-install: HorizontalLayout {
+                            alignment: start;
+                            SmallButton {
+                                height: 36px;
+                                text: Strings.settings-updates-notes;
+                                clicked => { Nav.open-link(Update.release-url); }
+                            }
+                        }
+                    }
+                    Action {
+                        title: Strings.settings-updates-about-title;
+                        info: Strings.settings-updates-about-info;
+                        button: Strings.settings-updates-open-repo;
+                        clicked => { Nav.open-link(Update.repo-url); }
                     }
                 }
             }

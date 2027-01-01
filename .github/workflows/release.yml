@@ -1,0 +1,215 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Создать черновик релиза (только для ручной проверки)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      draft: ${{ steps.meta.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        run: |
+          set -eu
+          cargo_ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+            expected="v$cargo_ver"
+            if [ "$tag" != "$expected" ]; then
+              echo "::error::Тег $tag не совпадает с версией $cargo_ver в Cargo.toml (ожидался $expected)"
+              exit 1
+            fi
+            publish="true"
+            draft="false"
+          else
+            tag="v$cargo_ver"
+            if [ "${{ inputs.publish_draft }}" = "true" ]; then
+              publish="true"
+              draft="true"
+            else
+              publish="false"
+              draft="false"
+            fi
+          fi
+          case "$cargo_ver" in
+            *-*) prerelease="true" ;;
+            *) prerelease="false" ;;
+          esac
+          echo "version=$cargo_ver" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: Build Linux AppImage (x86_64)
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libfontconfig1-dev pkg-config curl ca-certificates
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked -p kamerton
+      - name: Download appimagetool
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+      - name: Package AppImage
+        env:
+          KAMERTON_VERSION_NAME: ${{ needs.prepare.outputs.version }}
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+        run: |
+          mkdir -p dist
+          packaging/linux/build-appimage.sh \
+            target/release/kamerton \
+            "dist/kamerton-${{ needs.prepare.outputs.tag }}-linux-x86_64.AppImage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: dist/kamerton-*-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (x86_64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked -p kamerton
+      - name: Package ZIP
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag }}"
+          $stage = Join-Path $env:RUNNER_TEMP "kamerton-win"
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
+          Copy-Item "target/release/kamerton.exe" "$stage/kamerton.exe"
+          Copy-Item "LICENSE" "$stage/LICENSE"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/kamerton-$tag-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/kamerton-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android APK (arm64-v8a)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android SDK platform and build-tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" >/dev/null
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare Android signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+        run: |
+          set -eu
+          ks="$RUNNER_TEMP/kamerton.p12"
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$ks"
+            chmod 600 "$ks"
+            echo "KAMERTON_KEYSTORE=$ks" >> "$GITHUB_ENV"
+          elif [ "$PUBLISH" = "true" ]; then
+            echo "::error::Для публикации релиза задай секреты ANDROID_KEYSTORE_BASE64 и ANDROID_KEYSTORE_PASSWORD"
+            exit 1
+          else
+            echo "::warning::Секреты подписи не заданы — создаю временный ключ только для тестовой сборки"
+            keytool -genkeypair -keystore "$ks" -storetype PKCS12 -storepass "dry-run-only" -alias kamerton \
+              -keyalg RSA -keysize 3072 -validity 1 -dname "CN=Kamerton Dry Run" 2>/dev/null
+            echo "KAMERTON_KEYSTORE=$ks" >> "$GITHUB_ENV"
+            echo "DRY_RUN_PASS=dry-run-only" >> "$GITHUB_ENV"
+          fi
+      - name: Build and sign APK
+        env:
+          KAMERTON_VERSION_NAME: ${{ needs.prepare.outputs.version }}
+          KAMERTON_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || env.DRY_RUN_PASS }}
+          KAMERTON_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'kamerton' }}
+        run: |
+          mkdir -p dist
+          packaging/android/build.sh "dist/kamerton-${{ needs.prepare.outputs.tag }}-android-arm64.apk"
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kamerton.p12"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64
+          path: dist/kamerton-*-android-arm64.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-linux, build-windows, build-android]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum kamerton-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${{ needs.prepare.outputs.tag }}"
+          args=("$tag" dist/kamerton-* dist/SHA256SUMS.txt --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "Kamerton $tag" --generate-notes)
+          if [ "${{ needs.prepare.outputs.prerelease }}" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ "${{ needs.prepare.outputs.draft }}" = "true" ]; then
+            args+=(--draft)
+          fi
+          gh release create "${args[@]}"

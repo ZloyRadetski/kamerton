@@ -170,6 +170,27 @@ pub(crate) fn haptic() {
     let _ = call(jni_str!("haptic"), jni_sig!("()V"), &[]);
 }
 
+pub(crate) enum ApkInstall {
+    Prompted,
+    PermissionNeeded,
+}
+
+pub(crate) fn install_apk(path: &Path) -> std::result::Result<ApkInstall, String> {
+    let (vm, class) = bridge().map_err(|e| format!("нет связи с Android Bridge: {e}"))?;
+    let path_str = path.to_str().ok_or_else(|| "некорректный путь к APK".to_owned())?;
+    let code = vm
+        .attach_current_thread(|env| {
+            let arg = env.new_string(path_str)?;
+            env.call_static_method(class, jni_str!("installApk"), jni_sig!("(Ljava/lang/String;)I"), &[JValue::Object(&arg)])?.i()
+        })
+        .map_err(|e| format!("не удалось запустить установку APK: {e}"))?;
+    match code {
+        0 => Ok(ApkInstall::Prompted),
+        1 => Ok(ApkInstall::PermissionNeeded),
+        other => Err(format!("ошибка установщика Android ({other})")),
+    }
+}
+
 /// Секреты в личной папке приложения, зашифрованные ключом из хранилища ключей телефона.
 struct Secrets;
 
@@ -283,4 +304,20 @@ extern "system" fn Java_com_radetski_kamerton_Bridge_onBack(_env: EnvUnowned<'_>
             }
         });
     });
+}
+
+/// Итог системной установки APK: 0 — успех, 1 — отменено пользователем, 2 — ошибка.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_radetski_kamerton_Bridge_onUpdateResult(
+    mut env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    status: jint,
+    message: JString<'_>,
+) {
+    let text = env
+        .with_env(|env| message.try_to_string(env))
+        .into_outcome()
+        .ok()
+        .unwrap_or_default();
+    crate::bind::dispatch(crate::controller::Action::AndroidUpdateResult { status, message: text });
 }

@@ -1,16 +1,24 @@
 package com.radetski.kamerton;
 
 import android.app.Activity;
+import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInstaller;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
@@ -46,6 +54,17 @@ final class Bridge {
 
     /** «Назад» нажали, а в окне его никто не обработал. */
     static native void onBack();
+
+    /** Итог установки APK через PackageInstaller: 0 — успех, 1 — отменено, 2 — ошибка. */
+    static native void onUpdateResult(int status, String message);
+
+    static void notifyUpdateResult(int status, String message) {
+        try {
+            onUpdateResult(status, message != null ? message : "");
+        } catch (UnsatisfiedLinkError ignored) {
+            // Библиотека может быть ещё не загружена, если процесс пересоздался.
+        }
+    }
 
     /** Плоскости кадра для Film. Буферы живут только во время вызова. */
     static native void onPicture(long place, ByteBuffer y, ByteBuffer u, ByteBuffer v, int yRow, int colorRow, int colorStep,
@@ -109,6 +128,61 @@ final class Bridge {
                         android.view.HapticFeedbackConstants.LONG_PRESS);
             }
         });
+    }
+
+    /**
+     * Запустить системную установку скачанного APK через PackageInstaller.
+     * Возвращает: 0 — сессия передана системе, 1 — нужно разрешение на установку из этого источника.
+     */
+    static int installApk(String path) throws Exception {
+        Context ctx = app;
+        if (ctx == null) {
+            throw new IllegalStateException("нет контекста приложения");
+        }
+        if (!ctx.getPackageManager().canRequestPackageInstalls()) {
+            Intent settings = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + ctx.getPackageName()))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            MAIN.post(() -> {
+                try {
+                    ctx.startActivity(settings);
+                } catch (ActivityNotFoundException ignored) {
+                }
+            });
+            return 1;
+        }
+        File file = new File(path);
+        PackageInstaller installer = ctx.getPackageManager().getPackageInstaller();
+        PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+        params.setSize(file.length());
+        int sessionId = installer.createSession(params);
+        PackageInstaller.Session session = installer.openSession(sessionId);
+        try {
+            try (InputStream in = new FileInputStream(file);
+                 OutputStream out = session.openWrite("kamerton.apk", 0, file.length())) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) >= 0) {
+                    out.write(buf, 0, n);
+                }
+                session.fsync(out);
+            }
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                flags |= PendingIntent.FLAG_MUTABLE;
+            }
+            Intent callback = new Intent(ctx, UpdateReceiver.class);
+            PendingIntent pending = PendingIntent.getBroadcast(ctx, sessionId, callback, flags);
+            session.commit(pending.getIntentSender());
+        } catch (Exception e) {
+            session.abandon();
+            throw e;
+        } finally {
+            session.close();
+        }
+        return 0;
     }
 
     /** Показать окно входа и дождаться cookie. null — окно закрыли. */

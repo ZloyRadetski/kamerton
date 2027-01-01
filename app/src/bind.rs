@@ -758,6 +758,25 @@ impl App {
             toast.set_can_undo(model.toast.can_undo);
         }
 
+        if fresh || old.update != model.update {
+            let u = ui.global::<ui::Update>();
+            u.set_title(model.update.title.as_str().into());
+            u.set_current_version(model.update.current_version.as_str().into());
+            u.set_auto_check(model.update.auto_check);
+            u.set_badge(model.update.badge);
+            u.set_checking(model.update.checking);
+            u.set_downloading(model.update.downloading);
+            u.set_progress(model.update.progress);
+            u.set_ready_restart(model.update.ready_restart);
+            u.set_available_version(model.update.available_version.as_str().into());
+            u.set_release_url(model.update.release_url.as_str().into());
+            u.set_repo_url(model.update.repo_url.as_str().into());
+            u.set_can_install(model.update.can_install);
+            u.set_status_text(model.update.status_text.as_str().into());
+            u.set_is_error(model.update.is_error);
+            u.set_can_skip(model.update.can_skip);
+        }
+
         if fresh || old.next_cover != model.next_cover {
             covers::prefetch(model.next_cover, NEXT_COVER);
         }
@@ -1177,6 +1196,12 @@ fn callbacks(ui: &AppWindow, lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLi
     on!(Settings.on_unblock(id) => Action::Unblock(id.into()));
     on!(Settings.on_set_language(lang) => Action::SetLanguage(lang));
     on!(Settings.on_set_close_action(action) => Action::SetCloseAction(action));
+    on!(Update.on_toggle_auto() => Action::UpdateToggleAuto);
+    on!(Update.on_check() => Action::UpdateCheck);
+    on!(Update.on_install() => Action::UpdateInstall);
+    on!(Update.on_cancel() => Action::UpdateCancel);
+    on!(Update.on_restart() => Action::UpdateRestart);
+    on!(Update.on_skip() => Action::UpdateSkip);
     ui.global::<ui::ClosePrompt>().on_minimize(|remember| {
         if remember {
             post(Action::SetCloseAction(CloseAction::Tray.to_index()));
@@ -1512,6 +1537,20 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_stats_empty_title(g("stats-empty-title"));
     s.set_stats_empty_hint(g("stats-empty-hint"));
     s.set_stats_home(g("stats-home"));
+
+    s.set_settings_updates(g("settings-updates"));
+    s.set_settings_updates_auto_title(g("settings-updates-auto-title"));
+    s.set_settings_updates_auto_info(g("settings-updates-auto-info"));
+    s.set_settings_updates_check(g("settings-updates-check"));
+    s.set_settings_updates_install(g("settings-updates-install"));
+    s.set_settings_updates_open_github(g("settings-updates-open-github"));
+    s.set_settings_updates_notes(g("settings-updates-notes"));
+    s.set_settings_updates_skip(g("settings-updates-skip"));
+    s.set_settings_updates_cancel(g("settings-updates-cancel"));
+    s.set_settings_updates_restart(g("settings-updates-restart"));
+    s.set_settings_updates_about_title(g("settings-updates-about-title"));
+    s.set_settings_updates_about_info(g("settings-updates-about-info"));
+    s.set_settings_updates_open_repo(g("settings-updates-open-repo"));
 }
 
 /// Плитки выбора эффектов. Уже показанные обновляются на месте, чтобы не пересоздаваться под пальцем.
