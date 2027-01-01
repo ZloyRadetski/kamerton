@@ -100,6 +100,35 @@ pub fn tracks_from(service: &str, first: usize) -> Vec<Track> {
     (0..TRACKS.len()).map(|i| track(service, (first + i) % TRACKS.len())).collect()
 }
 
+/// Три месяца прослушиваний для вкладки «Статистика»: трек и сколько дней назад он звучал.
+/// Случайности здесь нет: последовательность та же, что на макете, и снимки не меняются.
+pub fn listening(service: &str) -> impl Iterator<Item = (Track, u32)> + '_ {
+    /// Кого слушают чаще: номера треков, любимые повторяются.
+    const TASTE: [usize; 16] = [0, 0, 0, 2, 2, 2, 1, 1, 4, 4, 3, 8, 5, 6, 7, 0];
+    let mut seed = 7u32;
+    (0..91u32).rev().flat_map(move |ago| {
+        seed = (seed * 73 + 41) % 997;
+        // Изредка тихий день, по «выходным» и в последний месяц слушают больше.
+        let plays = if seed % 97 < 10 { 0 } else { 3 + seed % 13 + if ago % 7 < 2 { 7 } else { 0 } + u32::from(ago < 30) };
+        let pick = seed;
+        (0..plays).map(move |n| (with_album(track(service, TASTE[((pick + n * n + n * 5) % 16) as usize])), ago))
+    })
+}
+
+/// На макетах у каждого исполнителя свой альбом.
+fn with_album(track: Track) -> Track {
+    let album = match track.artists.first().map(|a| a.name.as_str()) {
+        Some("Ночная смена") => "Выше тона",
+        Some("Берег слышит") => "Прилив",
+        Some("Ток") => "Напряжение",
+        Some("Лимонад 95") => "Май",
+        Some("Тише едешь") => "Семь полос",
+        _ => "Дворы",
+    };
+    let album_id = MediaId::new(&track.id.service, Kind::Album, album);
+    Track { album: Some(album.into()), album_id: Some(album_id), ..track }
+}
+
 pub fn lyrics(track: &Track) -> Option<Lyrics> {
     let lines = LYRICS.get(track.id.raw.parse::<usize>().ok()?)?;
     let length = track.duration_ms?;

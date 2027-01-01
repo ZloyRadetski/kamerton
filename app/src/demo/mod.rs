@@ -31,6 +31,8 @@ pub struct Setup {
     pub shelves: bool,
     /// Папка с выдуманными загрузками YouTube Music.
     pub downloads: Option<PathBuf>,
+    /// Три месяца прослушиваний для вкладки «Статистика».
+    pub history: bool,
 }
 
 pub const SPOTIFY: &str = "spotify";

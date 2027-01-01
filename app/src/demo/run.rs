@@ -52,6 +52,9 @@ pub const SCREENS: &[&str] = &[
     "mini-save",
     "settings",
     "stats",
+    "stats-week",
+    "stats-quarter",
+    "stats-empty",
     "start",
     "login-1",
     "login-2",
@@ -102,6 +105,7 @@ fn setup_for(screen: &str) -> Setup {
         long: screen.starts_with("long"),
         shelves: screen == "shelves",
         downloads: screen.starts_with("downloads").then(|| std::env::temp_dir().join(format!("kamerton-demo-{}", std::process::id()))),
+        history: screen.starts_with("stats") && screen != "stats-empty",
     }
 }
 
@@ -150,6 +154,12 @@ fn begin(app: &bind::App, setup: &Setup) {
     if setup.downloads.is_some() {
         for index in [0, 0, 0, 0, 1, 1, 1, 5, 5, 5, 7, 7, 7, 3, 3, 3, 2, 2, 2] {
             controller.listens.add(&content::track(service, index), crate::controller::listens::today());
+        }
+    }
+    if setup.history {
+        let today = crate::controller::listens::today();
+        for (track, ago) in content::listening(service) {
+            controller.listens.add(&track, today - ago);
         }
     }
     let session = controller.session();
@@ -205,7 +215,9 @@ fn steps(screen: &str) -> Vec<Step> {
         "player" => vec![act(Action::OpenPlayer(true))],
         "lyrics" => vec![act(Action::OpenPlayer(true)), act(Action::ToggleLyricsSize)],
         "settings" => vec![go(Screen::Settings)],
-        "stats" => vec![go(Screen::Stats)],
+        "stats" | "stats-empty" => vec![go(Screen::Stats)],
+        "stats-week" => vec![go(Screen::Stats), act(Action::StatsPeriod(0))],
+        "stats-quarter" => vec![go(Screen::Stats), act(Action::StatsPeriod(2))],
         "login-1" => vec![connect(SPOTIFY)],
         "login-2" => vec![connect(SPOTIFY), submit()],
         "login-3" => vec![connect(SPOTIFY), submit(), submit()],
