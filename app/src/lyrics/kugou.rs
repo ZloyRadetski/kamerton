@@ -139,9 +139,13 @@ fn fitting<'a>(candidates: &'a [Candidate], track: &Track) -> Vec<&'a Candidate>
 fn lines(text: &str) -> Vec<LyricLine> {
     let mut lines = synced(text);
     if lines.is_empty() {
-        lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| LyricLine { at_ms: None, text: l.into() }).collect();
+        lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(LyricLine::plain).collect();
     }
     lines.retain(|l| !service_line(&l.text));
+    // Одни отметки проигрышей — это не текст.
+    if lines.iter().all(|l| l.text.is_empty()) {
+        lines.clear();
+    }
     if lines.iter().any(|l| l.text.contains(NO_WORDS)) {
         lines.clear();
     }
@@ -209,7 +213,7 @@ mod tests {
         let b64 = "WzAwOjAwLjA5XUx5cmljcyBiee+8mkZyZWRkaWUNCgpbMDA6MTIuNTBdSXMgdGhpcyB0aGUgcmVhbCBsaWZlPw==";
         let decoded = String::from_utf8(decode_base64(b64).unwrap()).unwrap();
         let got = lines(&decoded);
-        assert_eq!(got, vec![LyricLine { at_ms: Some(12_500), text: "Is this the real life?".into() }]);
+        assert_eq!(got, vec![LyricLine::timed(12_500, "Is this the real life?")]);
     }
 
     #[test]

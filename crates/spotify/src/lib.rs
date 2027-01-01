@@ -9,6 +9,8 @@ mod login;
 mod platform;
 mod player;
 mod protocol;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod soloist;
 mod store;
 

@@ -230,7 +230,7 @@ async fn skips_broken_tracks_but_not_forever() {
     for n in 0..3 {
         s = r.emit(&r.a, EngineEvent::Failed { track: id(n), error: Error::Unavailable("регион".into()) }).await;
     }
-    assert_eq!((s.current.unwrap().track.id, s.playing), (id(2), false));
+    assert_eq!((s.current.unwrap().track.id.clone(), s.playing), (id(2), false));
     assert_eq!(s.notice.unwrap().seq, 3);
 }
 
@@ -239,7 +239,7 @@ async fn network_loss_keeps_track_and_position() {
     let r = Rig::playing(None, 2).await;
     r.emit(&r.a, at(0, 30_000)).await;
     let s = r.emit(&r.a, EngineEvent::Failed { track: id(0), error: Error::Offline }).await;
-    assert_eq!((s.current.unwrap().track.id, s.playing), (id(0), false));
+    assert_eq!((s.current.unwrap().track.id.clone(), s.playing), (id(0), false));
     r.take();
     r.run(Command::Play).await;
     assert!(r.take()[0].starts_with("a load 0 300"));
@@ -311,4 +311,16 @@ async fn transitions_reach_the_running_engine_and_every_next_one() {
     assert_eq!(r.take(), ["a transitions false 3000"]);
     r.run(Command::Switch("b".into())).await;
     assert_eq!(r.take(), ["a release", "b activate", "b transitions false 3000"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn external_volume_updates_state_without_echo() {
+    let r = Rig::playing(None, 2).await;
+    let s = r.emit(&r.a, EngineEvent::VolumeChanged(0.45)).await;
+    assert!((s.volume - 0.45).abs() < 1e-5);
+    let s = r.emit(&r.a, EngineEvent::VolumeChanged(1.8)).await;
+    assert_eq!(s.volume, 1.0);
+    let s = r.emit(&r.a, EngineEvent::VolumeChanged(f32::NAN)).await;
+    assert_eq!(s.volume, 1.0);
+    assert!(r.take().is_empty());
 }

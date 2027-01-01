@@ -205,7 +205,7 @@ pub trait Service: Send + Sync {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum EngineEvent {
     /// Состояние трека. Приходит при каждой смене и примерно раз в секунду при игре.
     Status { track: MediaId, playing: bool, buffering: bool, position_ms: u64, duration_ms: Option<u64> },
@@ -213,6 +213,8 @@ pub enum EngineEvent {
     Ended { track: MediaId },
     /// Трек доиграл, движок сам начал тот, что получил через `set_next`.
     Advanced { from: MediaId, to: MediaId },
+    /// Громкость изменилась снаружи (системный микшер, таскбар), `0.0..=1.0`.
+    VolumeChanged(f32),
     /// Трек не играет.
     Failed { track: MediaId, error: Error },
     /// Сломался сам движок, а не отдельный трек.

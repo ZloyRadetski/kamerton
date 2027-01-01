@@ -32,6 +32,7 @@ slint = { version = "1.19", default-features = false, features = ["std", "compat
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
 slint = { version = "1.19", default-features = false, features = ["backend-android-activity-06"] }

@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
@@ -129,6 +129,39 @@ impl Folder {
         if files.bytes > self.limit {
             self.shrink(files);
         }
+    }
+
+    /// Подготовить временный файл для потоковой записи, не держа данные целиком в памяти.
+    pub fn prepare_temp(&self) -> std::io::Result<PathBuf> {
+        drop(self.files());
+        self.make_dir()?;
+        Ok(self.dir.join(format!("{}.{UNFINISHED}", self.next.fetch_add(1, Ordering::Relaxed))))
+    }
+
+    /// Зафиксировать уже записанный временный файл под именем `name`.
+    pub fn commit(&self, name: &str, temp: &Path, size: u64, wanted: impl FnOnce() -> bool) -> bool {
+        if size > self.limit {
+            let _ = fs::remove_file(temp);
+            let mut files = self.files();
+            if wanted() {
+                self.delete(files.as_mut(), name);
+            }
+            return false;
+        }
+        let mut guard = self.files();
+        let Some(files) = guard.as_mut() else {
+            let _ = fs::remove_file(temp);
+            return false;
+        };
+        if !wanted() || fs::rename(temp, self.dir.join(name)).is_err() {
+            let _ = fs::remove_file(temp);
+            return false;
+        }
+        files.add(name.to_owned(), size, SystemTime::now());
+        if files.bytes > self.limit {
+            self.shrink(files);
+        }
+        true
     }
 
     /// Освобождаем с запасом, чтобы не выбирать лишние файлы на каждой записи.

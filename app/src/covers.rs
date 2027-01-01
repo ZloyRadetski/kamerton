@@ -26,6 +26,8 @@ const DISK_LIMIT: u64 = 160 * 1024 * 1024;
 const DOWNLOAD_LIMIT: usize = 8 * 1024 * 1024;
 /// Не удавшуюся обложку пробуем снова не раньше.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Верхний предел сохранённых цветов обложек в памяти.
+const COLORS_LIMIT: usize = 512;
 
 /// Номера обложек: интерфейс держит число, а не список адресов.
 #[derive(Default)]
@@ -113,6 +115,8 @@ pub struct Colors {
     pub accent: [u8; 3],
     /// Тёмный цвет фона обложки.
     pub tint: [u8; 3],
+    /// Главный цвет обложки, притемнённый под белый текст: верх градиента за шапкой страницы.
+    pub deep: [u8; 3],
 }
 
 pub struct Decoded {
@@ -145,9 +149,8 @@ pub fn decode(bytes: &[u8], size: u32) -> Option<Decoded> {
     }
     let square = full.crop_imm((full.width() - side) / 2, (full.height() - side) / 2, side, side);
     let small = if side > size { square.resize_exact(size, size, image::imageops::FilterType::Triangle) } else { square };
-    let rgb = small.to_rgb8();
-    let colors = colors(&rgb);
     let rgba = small.to_rgba8();
+    let colors = colors(&rgba);
     let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height());
     Some(Decoded { buffer, colors })
 }
@@ -168,14 +171,18 @@ pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
 /// Цвет по умолчанию, когда в обложке нет ничего яркого.
 pub const DEFAULT_ACCENT: [u8; 3] = [0xff, 0x5a, 0x1f];
 const PANEL: [u8; 3] = [0x1f, 0x1f, 0x1f];
+/// Фон окна, как `Theme.bg`.
+const BG: [u8; 3] = [0x11, 0x11, 0x11];
+/// Верх шапки у обложки без яркого цвета.
+const GREY: [u8; 3] = [0x4a, 0x4a, 0x4a];
 
-fn colors(img: &image::RgbImage) -> Colors {
+fn colors(img: &image::RgbaImage) -> Colors {
     // Самый заметный насыщенный оттенок: корзины по тону с весом насыщенности и яркости.
     let mut bins = [[0f32; 4]; 36];
     let step = (img.width() / 64).max(1);
     for y in (0..img.height()).step_by(step as usize) {
         for x in (0..img.width()).step_by(step as usize) {
-            let [r, g, b] = img.get_pixel(x, y).0.map(|c| c as f32);
+            let [r, g, b, _] = img.get_pixel(x, y).0.map(|c| c as f32);
             let max = r.max(g).max(b);
             let delta = max - r.min(g).min(b);
             if max < 90.0 || delta / max < 0.35 {
@@ -214,7 +221,8 @@ fn colors(img: &image::RgbImage) -> Colors {
     for (cx, cy) in [(0, 0), (w - n, 0), (0, h - n), (w - n, h - n)] {
         for y in cy..cy + n {
             for x in cx..cx + n {
-                for (s, v) in sum.iter_mut().zip(img.get_pixel(x, y).0) {
+                let p = img.get_pixel(x, y).0;
+                for (s, v) in sum.iter_mut().zip([p[0], p[1], p[2]]) {
                     *s += v as u32;
                 }
             }
@@ -228,7 +236,14 @@ fn colors(img: &image::RgbImage) -> Colors {
         }
         tint = tint.map(|c| (c as f32 * 0.8) as u8);
     }
-    Colors { accent, tint }
+    let mut deep = if best[3] > 4.0 { accent } else { GREY };
+    for _ in 0..24 {
+        if contrast(deep, [255, 255, 255]) >= 5.5 {
+            break;
+        }
+        deep = deep.map(|c| (c as f32 * 0.92) as u8);
+    }
+    Colors { accent, tint, deep }
 }
 
 pub fn color([r, g, b]: [u8; 3]) -> Color {
@@ -255,7 +270,8 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     tokio::fs::read(path).await.ok()
 }
 
-static READS: Semaphore = Semaphore::const_new(3);
+/// Общий предел одновременных декодирований: ограничивает пиковое ОЗУ.
+static DECODES: Semaphore = Semaphore::const_new(2);
 
 /// Скачанные обложки на диске.
 struct Saved {
@@ -285,7 +301,7 @@ async fn load(client: &reqwest::Client, saved: Option<Arc<Saved>>, slots: Arc<Se
     let saved = saved.and_then(|s| Some((s, Saved::name(url)?)));
     if let Some((s, name)) = saved.clone() {
         // Чтение с диска не ждёт сети, но декодировать всё разом памяти не хватит.
-        let _place = READS.acquire().await;
+        let _place = DECODES.acquire().await;
         let found = tokio::task::spawn_blocking(move || decode(&s.folder.read(&name)?, size)).await.ok().flatten();
         if found.is_some() {
             return found;
@@ -294,6 +310,7 @@ async fn load(client: &reqwest::Client, saved: Option<Arc<Saved>>, slots: Arc<Se
     let cleared = saved.as_ref().map(|(s, _)| s.cleared.load(Ordering::SeqCst));
     let _slot = slots.acquire_owned().await;
     let bytes = fetch(client, url).await?;
+    let _place = DECODES.acquire().await;
     tokio::task::spawn_blocking(move || {
         let decoded = decode(&bytes, size)?;
         if let Some((s, name)) = saved {
@@ -315,13 +332,14 @@ struct Cache {
     failed: HashMap<Key, Instant>,
     generation: i32,
     dropped: i32,
+    visible: bool,
     registry: Arc<Mutex<Registry>>,
     runtime: Handle,
     client: reqwest::Client,
     slots: Arc<Semaphore>,
     saved: Option<Arc<Saved>>,
     ui: slint::Weak<AppWindow>,
-    loaded: std::rc::Rc<dyn Fn()>,
+    loaded: std::rc::Rc<dyn Fn(i32)>,
 }
 
 thread_local! {
@@ -330,22 +348,30 @@ thread_local! {
 
 impl Cache {
     fn request(&mut self, key: Key) {
-        if self.pending.contains(&key) || self.failed.get(&key).is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+        if !self.visible || self.pending.contains(&key) || self.failed.get(&key).is_some_and(|at| at.elapsed() < RETRY_AFTER) {
             return;
         }
-        let Some(url) = self.registry.lock().unwrap_or_else(|e| e.into_inner()).url(key.0, key.1) else {
-            return;
-        };
         self.pending.insert(key);
-        let (client, slots, saved) = (self.client.clone(), self.slots.clone(), self.saved.clone());
+        let (registry, client, slots, saved) = (self.registry.clone(), self.client.clone(), self.slots.clone(), self.saved.clone());
         self.runtime.spawn(async move {
-            let decoded = load(&client, saved, slots, &url, key.1).await;
+            // Проверка локального файла (`Store::cover` -> stat) идёт в фоне, не блокируя поток UI.
+            let url = tokio::task::spawn_blocking(move || registry.lock().unwrap_or_else(|e| e.into_inner()).url(key.0, key.1))
+                .await
+                .ok()
+                .flatten();
+            let decoded = match url {
+                Some(url) => load(&client, saved, slots, &url, key.1).await,
+                None => None,
+            };
             let _ = slint::invoke_from_event_loop(move || finish(key, decoded));
         });
     }
 
     /// Картинка нужного размера или хоть какая-то, пока грузится нужная.
     fn image(&mut self, id: i32, size: u32) -> Image {
+        if !self.visible {
+            return Image::default();
+        }
         if let Some(image) = self.images.get(&(id, size)) {
             return image.clone();
         }
@@ -356,15 +382,40 @@ impl Cache {
 
     /// Нужный размер уже лежит в кэше или загрузка завершилась ошибкой.
     fn is_ready(&self, id: i32, size: u32) -> bool {
+        if !self.visible {
+            return false;
+        }
         self.images.map.contains_key(&(id, size)) || self.failed.contains_key(&(id, size))
     }
 }
 
 /// Освободить декодированные обложки (например, когда окно спрятано в трей).
+/// Пока окно скрыто, новые запросы не запускаются, а `Cover` обнуляет `root.img`.
 pub fn drop_images() {
     CACHE.with_borrow_mut(|cache| {
         if let Some(cache) = cache.as_mut() {
+            cache.visible = false;
             cache.images = Lru::new(CACHE_LIMIT);
+            cache.pending.clear();
+            cache.failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
+            cache.dropped = cache.dropped.wrapping_add(1);
+            cache.generation = cache.generation.wrapping_add(1);
+            if let Some(ui) = cache.ui.upgrade() {
+                ui.global::<Covers>().set_dropped(cache.dropped);
+                ui.global::<Covers>().set_generation(cache.generation);
+            }
+        }
+    });
+    crate::trim_heap();
+}
+
+/// Вернуть загрузку обложек при показе окна из трея или возврате из фона.
+pub fn restore_images() {
+    CACHE.with_borrow_mut(|cache| {
+        if let Some(cache) = cache.as_mut()
+            && !cache.visible
+        {
+            cache.visible = true;
             cache.dropped = cache.dropped.wrapping_add(1);
             cache.generation = cache.generation.wrapping_add(1);
             if let Some(ui) = cache.ui.upgrade() {
@@ -379,15 +430,25 @@ fn finish(key: Key, decoded: Option<Decoded>) {
     let notify = CACHE.with_borrow_mut(|cache| {
         let cache = cache.as_mut()?;
         cache.pending.remove(&key);
+        if !cache.visible {
+            return None;
+        }
         match decoded {
             Some(d) => {
                 let bytes = d.buffer.as_bytes().len();
+                if cache.colors.len() >= COLORS_LIMIT && !cache.colors.contains_key(&key.0) {
+                    let keep: HashSet<i32> = cache.images.keys().map(|k| k.0).collect();
+                    cache.colors.retain(|id, _| keep.contains(id));
+                }
                 cache.colors.insert(key.0, d.colors);
                 // Альфа везде 255, поэтому premultiplied совпадает с обычным RGBA и отдаётся в Skia без копирования.
                 cache.images.insert(key, Image::from_rgba8_premultiplied(d.buffer), bytes);
                 cache.failed.remove(&key);
             }
             None => {
+                if cache.failed.len() >= COLORS_LIMIT {
+                    cache.failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
+                }
                 cache.failed.insert(key, Instant::now());
                 return None;
             }
@@ -400,7 +461,7 @@ fn finish(key: Key, decoded: Option<Decoded>) {
         && let Some(ui) = ui.upgrade()
     {
         ui.global::<Covers>().set_generation(generation);
-        loaded();
+        loaded(key.0);
     }
 }
 
@@ -415,11 +476,12 @@ pub fn forget_saved() {
 }
 
 /// Подключить кэш к окну. `loaded` зовётся после каждой загрузки, `saved` — папка для скачанного.
-pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, saved: Option<PathBuf>, loaded: impl Fn() + 'static) {
-    // Так же поставщика выбирают остальные части программы.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = crate::http().timeout(Duration::from_secs(20)).build().unwrap_or_default();
+pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, saved: Option<PathBuf>, loaded: impl Fn(i32) + 'static) {
+    let client = crate::shared_http().unwrap_or_else(|| {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::http().timeout(Duration::from_secs(20)).build().unwrap_or_default()
+    });
     CACHE.set(Some(Cache {
         images: Lru::new(CACHE_LIMIT),
         colors: HashMap::new(),
@@ -427,6 +489,7 @@ pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, 
         failed: HashMap::new(),
         generation: 0,
         dropped: 0,
+        visible: true,
         registry,
         runtime,
         client,
@@ -453,6 +516,7 @@ pub fn install(ui: &AppWindow, registry: Arc<Mutex<Registry>>, runtime: Handle, 
         }
         CACHE.with_borrow(|c| c.as_ref().is_some_and(|c| c.is_ready(id, bucket(px))))
     });
+    ui.global::<Covers>().on_deep(|id, _generation| colors_of(id).map_or(color(BG), |c| color(c.deep)));
     ui.global::<Covers>().on_tint(|id, _generation| colors_of(id).map_or(color(PANEL), |c| color(c.tint)));
 }
 
@@ -499,11 +563,12 @@ mod tests {
 
     #[test]
     fn accent_is_readable_for_any_art() {
-        for pixel in [[0, 0, 0], [255, 255, 255], [10, 20, 200], [200, 10, 10], [90, 0, 120], [250, 250, 0]] {
-            let c = colors(&image::RgbImage::from_pixel(64, 64, image::Rgb(pixel)));
+        for pixel in [[0, 0, 0, 255], [255, 255, 255, 255], [10, 20, 200, 255], [200, 10, 10, 255], [90, 0, 120, 255], [250, 250, 0, 255]] {
+            let c = colors(&image::RgbaImage::from_pixel(64, 64, image::Rgba(pixel)));
             assert!(contrast(c.accent, [0, 0, 0]) >= 4.5, "{pixel:?} → {:?}", c.accent);
             assert!(contrast(c.accent, PANEL) >= 3.0, "{pixel:?} → {:?}", c.accent);
             assert!(contrast(c.tint, [255, 255, 255]) >= 4.5, "{pixel:?} → {:?}", c.tint);
+            assert!(contrast(c.deep, [255, 255, 255]) >= 5.5, "{pixel:?} → {:?}", c.deep);
         }
     }
 

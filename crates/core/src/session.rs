@@ -15,7 +15,7 @@ use tokio::{
 
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(30);
 const RELEASE_LIMIT: Duration = Duration::from_secs(10);
-const SAVE_EVERY: Duration = Duration::from_secs(10);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 /// После стольких нерабочих треков подряд останавливаемся.
 const MAX_FAILURES: u32 = 3;
 /// Дальше этого места «назад» возвращает к началу трека.
@@ -80,8 +80,8 @@ pub struct PlayerState {
     pub service: Option<String>,
     /// К какому сервису сейчас переходим.
     pub switching: Option<String>,
-    pub current: Option<QueueItem>,
-    pub upcoming: Vec<QueueItem>,
+    pub current: Option<Arc<QueueItem>>,
+    pub upcoming: Arc<[QueueItem]>,
     pub playing: bool,
     pub buffering: bool,
     pub position_ms: u64,
@@ -176,6 +176,8 @@ pub struct Session {
     active: bool,
     /// Текущий трек передан движку.
     loaded: bool,
+    /// Очередь или активный сервис менялись: нужно пересобрать `Arc`-снимки `current`/`upcoming`.
+    queue_dirty: bool,
     failures: u32,
     transitions: Transitions,
 }
@@ -192,7 +194,7 @@ impl Session {
             service: None,
             switching: None,
             current: None,
-            upcoming: vec![],
+            upcoming: Arc::from([]),
             playing: false,
             buffering: false,
             position_ms: 0,
@@ -215,6 +217,7 @@ impl Session {
             events: None,
             active: false,
             loaded: false,
+            queue_dirty: true,
             failures: 0,
             transitions: Transitions::default(),
             saved,
@@ -268,6 +271,7 @@ impl Session {
 
     /// Показать сохранённое состояние активного сервиса, на паузе.
     fn show_slot(&mut self) {
+        self.queue_dirty = true;
         self.state.service = self.saved.active.clone();
         let position = if self.saved.active.is_some() { self.slot().position_ms } else { 0 };
         self.state.playing = false;
@@ -282,11 +286,14 @@ impl Session {
     }
 
     fn publish(&mut self) {
-        let slot = self.saved.active.as_ref().and_then(|id| self.saved.slots.get(id));
-        self.state.current = slot.and_then(|s| s.queue.current().cloned());
-        self.state.upcoming = slot.map(|s| s.queue.upcoming().to_vec()).unwrap_or_default();
-        self.state.shuffle = slot.is_some_and(|s| s.queue.shuffled());
-        self.state.repeat = slot.map_or(Repeat::Off, |s| s.queue.repeat);
+        if self.queue_dirty {
+            let slot = self.saved.active.as_ref().and_then(|id| self.saved.slots.get(id));
+            self.state.current = slot.and_then(|s| s.queue.current().cloned().map(Arc::new));
+            self.state.upcoming = slot.map(|s| Arc::from(s.queue.upcoming())).unwrap_or_else(|| Arc::from([]));
+            self.state.shuffle = slot.is_some_and(|s| s.queue.shuffled());
+            self.state.repeat = slot.map_or(Repeat::Off, |s| s.queue.repeat);
+            self.queue_dirty = false;
+        }
         self.state.volume = self.saved.volume;
         self.out.send_replace(self.state.clone());
     }
@@ -320,6 +327,8 @@ impl Session {
     async fn ensure_engine(&mut self) -> Result<Arc<dyn Engine>> {
         let engine = self.backend()?.engine;
         if !self.active {
+            // Заранее передаём сохранённую громкость, чтобы поток открылся сразу на нужном уровне.
+            let _ = engine.set_volume(self.saved.volume).await;
             self.events = Some(engine.events());
             let started =
                 timeout(ACTIVATE_LIMIT, engine.activate()).await.unwrap_or_else(|_| Err(Error::Other("плеер не запустился".into())));
@@ -453,6 +462,7 @@ impl Session {
                 }
                 self.failures = 0;
                 self.slot().queue.replace(tracks, start, source);
+                self.queue_dirty = true;
                 self.load_current(0, true).await
             }
             Command::PlayRadio { tracks, auto_from } => {
@@ -465,6 +475,7 @@ impl Session {
                 }
                 self.failures = 0;
                 self.slot().queue.replace_with_auto(tracks, 0, None, Some(auto_from));
+                self.queue_dirty = true;
                 self.load_current(0, true).await
             }
             Command::Play => self.play().await,
@@ -474,7 +485,12 @@ impl Session {
             Command::Next => {
                 self.failures = 0;
                 let play = self.state.playing;
-                if self.slot().queue.advance(false).is_some() { self.load_or_show(play).await } else { Ok(()) }
+                if self.slot().queue.advance(false).is_some() {
+                    self.queue_dirty = true;
+                    self.load_or_show(play).await
+                } else {
+                    Ok(())
+                }
             }
             Command::Previous | Command::PreviousTrack => {
                 self.failures = 0;
@@ -483,6 +499,7 @@ impl Session {
                 if restart || self.slot().queue.back().is_none() {
                     return self.seek(0).await;
                 }
+                self.queue_dirty = true;
                 self.load_or_show(play).await
             }
             Command::Seek(ms) => self.seek(ms).await,
@@ -504,10 +521,12 @@ impl Session {
             }
             Command::SetShuffle(on) => {
                 self.slot().queue.set_shuffle(on);
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::SetRepeat(mode) => {
                 self.slot().queue.repeat = mode;
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::Append(track) => self.edit(track, Queue::append).await,
@@ -517,6 +536,7 @@ impl Session {
                     return Ok(());
                 }
                 self.slot().queue.extend(tracks);
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::ExtendAuto(tracks) => {
@@ -524,23 +544,32 @@ impl Session {
                     return Ok(());
                 }
                 self.slot().queue.extend_auto(tracks);
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::PlayNext(track) => self.edit(track, Queue::insert_next).await,
             Command::RemoveFromQueue(uid) => {
                 self.slot().queue.remove(uid);
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::MoveInQueue { uid, to } => {
                 self.slot().queue.move_to(uid, to);
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::JumpTo(uid) => {
                 self.failures = 0;
-                if self.slot().queue.jump(uid) { self.load_current(0, true).await } else { Ok(()) }
+                if self.slot().queue.jump(uid) {
+                    self.queue_dirty = true;
+                    self.load_current(0, true).await
+                } else {
+                    Ok(())
+                }
             }
             Command::ClearUpcoming => {
                 self.slot().queue.clear_upcoming();
+                self.queue_dirty = true;
                 self.push_next().await
             }
             Command::Switch(id) => self.switch(id).await,
@@ -563,6 +592,7 @@ impl Session {
             return Err(Error::Other("трек другого сервиса".into()));
         }
         how(&mut self.slot().queue, track);
+        self.queue_dirty = true;
         if self.state.duration_ms.is_none() {
             self.state.duration_ms = self.current().and_then(|t| t.duration_ms);
         }
@@ -611,6 +641,7 @@ impl Session {
             }
             EngineEvent::Advanced { from, to } if self.is_current(&from) => {
                 let expected = self.slot().queue.advance(true).map(|i| i.track.clone());
+                self.queue_dirty = true;
                 match expected {
                     Some(track) if track.id == to => {
                         self.state.duration_ms = track.duration_ms;
@@ -626,6 +657,7 @@ impl Session {
             }
             EngineEvent::Ended { track } if self.is_current(&track) => {
                 if self.slot().queue.advance(true).is_some() {
+                    self.queue_dirty = true;
                     self.load_current(0, true).await
                 } else {
                     self.finish().await
@@ -636,6 +668,7 @@ impl Session {
                 let skip = matches!(error, Error::Unavailable(_)) && self.failures < MAX_FAILURES;
                 self.notice(error);
                 if skip && self.slot().queue.advance(false).is_some() {
+                    self.queue_dirty = true;
                     return self.load_current(0, true).await;
                 }
                 self.loaded = false;
@@ -643,6 +676,18 @@ impl Session {
                 self.set_position(position);
                 self.state.playing = false;
                 self.state.buffering = false;
+                Ok(())
+            }
+            EngineEvent::VolumeChanged(v) => {
+                if v.is_finite() {
+                    let clamped = v.clamp(0.0, 1.0);
+                    if (self.saved.volume - clamped).abs() > 1e-4 {
+                        self.saved.volume = clamped;
+                        if self.last_save.elapsed() >= SAVE_EVERY {
+                            self.save().await;
+                        }
+                    }
+                }
                 Ok(())
             }
             EngineEvent::EngineFailed(error) => {

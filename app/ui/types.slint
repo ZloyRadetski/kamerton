@@ -90,6 +90,29 @@ export struct BlockedItem {
     artist: bool,
 }
 
+export struct LyricWordItem {
+    text: string,
+    space: bool,
+    at-ms: int,
+    end-ms: int,
+}
+
+export struct LyricWordRow {
+    words: [LyricWordItem],
+}
+
+export struct LyricWrapped {
+    text: string,
+    rows: [LyricWordRow],
+}
+
+export struct LyricLineItem {
+    text: string,
+    at-ms: int,
+    next-at-ms: int,
+    has-words: bool,
+}
+
 export struct LyricsProviderRow {
     id: string,
     name: string,

@@ -95,7 +95,7 @@ impl Controller {
             sidebar: self.sidebar_model(),
             // После страницы и меню: их карточки уже получили номера.
             player: self.player_model(),
-            settings: self.settings_model(),
+            settings: self.settings_model(screen == Screen::Settings),
             devices_playing: match self.current_track() {
                 Some(t) if self.player.playing => self.catalog.fmt("devices-state-playing", &[("title", &t.title)]),
                 Some(t) => self.catalog.fmt("devices-state-paused", &[("title", &t.title)]),
@@ -166,13 +166,6 @@ impl Controller {
             load,
             percent,
         }
-    }
-
-    fn track(&self, track: &Track, index: usize) -> TrackSpec {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let page_id = self.page_id();
-        let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
-        self.track_with(track, index, now, page_id.as_ref(), &mut covers)
     }
 
     fn card(&mut self, c: &Collection) -> CardSpec {
@@ -409,8 +402,8 @@ impl Controller {
 
     fn library_page(&mut self, wide: bool, columns: usize) -> PageModel {
         let tab = self.library_tab;
-        let (items, tracks, more) = match &self.library[tab].load {
-            Load::Ready(LibraryState { items, tracks, next }) => (items.clone(), tracks.clone(), next.is_some()),
+        let more = match &self.library[tab].load {
+            Load::Ready(LibraryState { next, .. }) => next.is_some(),
             Load::Failed(error) => return failed(error),
             _ => return loading(),
         };
@@ -426,12 +419,28 @@ impl Controller {
             rows.push(RowSpec::small_section(&self.catalog.get("library-all"), ""));
         }
 
-        let empty = tracks.is_empty() && items.is_empty() && (tab != 0 || self.liked_card().is_none());
-        if tab == 3 {
-            if tracks.len() > 1 {
-                let sort = self.library_tracks_sort;
+        let empty = if tab == 3 {
+            let (total_tracks, has_album, has_added, order, shown) = {
+                let Load::Ready(state) = &self.library[3].load else { unreachable!() };
+                let tracks = &state.tracks;
                 let has_album = tracks.iter().any(|t| t.album.is_some());
                 let has_added = tracks.iter().any(|t| t.added_at.is_some());
+                let order = if self.library_tracks_sort.key == kamerton_core::arrange::SortKey::Plays {
+                    let my_plays: Vec<u32> = tracks.iter().map(|t| self.listens.count(&t.id)).collect();
+                    self.library_tracks_sort.order_with_plays(tracks, &my_plays)
+                } else {
+                    self.library_tracks_sort.order(tracks)
+                };
+                let shown: Vec<usize> = if folded.is_empty() {
+                    order.clone()
+                } else {
+                    order.iter().copied().filter(|&i| kamerton_core::arrange::matches(&tracks[i], &folded)).collect()
+                };
+                (tracks.len(), has_album, has_added, order, shown)
+            };
+            let _ = order;
+            if total_tracks > 1 {
+                let sort = self.library_tracks_sort;
                 rows.push(RowSpec {
                     title: query,
                     index: sort.key as i32,
@@ -441,14 +450,30 @@ impl Controller {
                     ..RowSpec::new(RowKind::Tools)
                 });
             }
-            let (ordered, shown) = self.library_tracks_arranged();
-            let found: Vec<Track> = shown.iter().map(|&i| ordered[i].clone()).collect();
-            self.track_rows(&mut rows, &found);
-            if found.is_empty() && !tracks.is_empty() {
+            // Строим строки треков напрямую по индексам без промежуточного клонирования всего списка.
+            {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
+                let Load::Ready(state) = &self.library[3].load else { unreachable!() };
+                rows.reserve(shown.len());
+                self.visible.reserve(shown.len());
+                for &idx in &shown {
+                    let track = &state.tracks[idx];
+                    let spec = self.track_with(track, self.visible.len(), now, None, &mut covers);
+                    self.visible.push(track.clone());
+                    rows.push(RowSpec { track: spec, ..RowSpec::new(RowKind::Track) });
+                }
+            }
+            if shown.is_empty() && total_tracks > 0 {
                 rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("list-nothing-hint")));
             }
+            total_tracks == 0
         } else {
-            let mut all = items;
+            let mut all = match &self.library[tab].load {
+                Load::Ready(state) => state.items.clone(),
+                _ => Vec::new(),
+            };
+            let empty = all.is_empty() && (tab != 0 || self.liked_card().is_none());
             // «Любимые треки» всегда первые в списке плейлистов.
             if tab == 0
                 && let Some(liked) = self.liked_card()
@@ -477,7 +502,8 @@ impl Controller {
             if ordered.is_empty() && !all.is_empty() {
                 rows.push(RowSpec::message(&self.catalog.get("search-nothing-title"), &self.catalog.get("library-nothing-hint")));
             }
-        }
+            empty
+        };
         if empty {
             rows.push(RowSpec::message(&self.catalog.get("library-empty-title"), &self.catalog.get("library-empty-hint")));
         } else if more {
@@ -631,7 +657,7 @@ impl Controller {
             match &state.page.load {
                 Load::Ready(_) => {}
                 Load::Failed(error) => return failed(error),
-                _ => return loading(),
+                _ => return PageModel { round_head: state.card.id.kind == Kind::Artist, ..loading() },
             }
             state.ensure_arranged(listens);
         }
@@ -832,16 +858,18 @@ impl Controller {
     }
 
     fn queue_page(&mut self) -> PageModel {
-        let mut rows = Vec::new();
         let upcoming = &self.player.upcoming;
         let can_radio = self.capabilities().radio;
         if self.player.current.is_none() && upcoming.is_empty() {
-            rows.push(RowSpec::message(&self.catalog.get("queue-empty-title"), &self.catalog.get("queue-empty-hint")));
+            let rows = vec![RowSpec::message(&self.catalog.get("queue-empty-title"), &self.catalog.get("queue-empty-hint"))];
             return PageModel { can_radio, ..ready(rows) };
         }
+        let mut rows = Vec::with_capacity(upcoming.len() + 4);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let mut covers = self.covers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(item) = self.player.current.as_ref() {
             rows.push(RowSpec::small_section(&self.catalog.get("queue-now"), ""));
-            let mut spec = self.track(&item.track, 0);
+            let mut spec = self.track_with(&item.track, 0, now, None, &mut covers);
             spec.recommended = item.auto;
             rows.push(RowSpec { track: spec, ..RowSpec::new(RowKind::NowPlaying) });
         }
@@ -855,10 +883,11 @@ impl Controller {
                 auto_header = true;
                 rows.push(RowSpec::small_section(&self.catalog.get("queue-autoplay-section"), ""));
             }
-            let mut spec = self.track(&item.track, i);
+            let mut spec = self.track_with(&item.track, i, now, None, &mut covers);
             spec.recommended = item.auto;
             rows.push(RowSpec { track: spec, flag: i == 0, ..RowSpec::new(RowKind::QueueItem) });
         }
+        drop(covers);
         if upcoming.is_empty() {
             rows.push(RowSpec::message("", &self.catalog.get("queue-next-empty")));
         }
@@ -923,7 +952,7 @@ impl Controller {
             },
             length: self.duration().map(text::clock).unwrap_or_default(),
             volume: p.volume,
-            lyrics: lyrics.map(|l| l.lines.iter().map(|l| l.text.clone()).collect()).unwrap_or_default(),
+            lyrics_lines: lyrics.map(|l| l.lines.clone()).unwrap_or_default(),
             lyrics_source: lyrics.map(|l| l.source.clone()).unwrap_or_default(),
             lyrics_state,
             lyrics_shift: self.lyrics_shift_text(),
@@ -953,7 +982,7 @@ impl Controller {
         items.iter().map(|c| self.card(c)).collect()
     }
 
-    fn settings_model(&self) -> SettingsModel {
+    fn settings_model(&self, on_settings: bool) -> SettingsModel {
         let blocked_items = self
             .active
             .as_deref()
@@ -979,6 +1008,7 @@ impl Controller {
                 let (title_key, info_key) = match p.id {
                     super::LyricsProvider::Service => ("settings-lyrics-service-title", "settings-lyrics-service-info"),
                     super::LyricsProvider::Lrclib => ("settings-lyrics-lrclib-title", "settings-lyrics-lrclib-info"),
+                    super::LyricsProvider::Simpmusic => ("settings-lyrics-simpmusic-title", "settings-lyrics-simpmusic-info"),
                     super::LyricsProvider::Karalyr => ("settings-lyrics-karalyr-title", "settings-lyrics-karalyr-info"),
                     super::LyricsProvider::Kugou => ("settings-lyrics-kugou-title", "settings-lyrics-kugou-info"),
                     super::LyricsProvider::Netease => ("settings-lyrics-netease-title", "settings-lyrics-netease-info"),
@@ -1030,7 +1060,9 @@ impl Controller {
                 Some(Auth::In { account, premium }) => {
                     let line = if self.active.as_deref() == Some(info.id) {
                         self.current_track().map(|t| {
-                            let time = text::clock(self.player.position_now());
+                            // Живую секунду форматируем только на экране настроек, чтобы не пересобирать список на каждом обновлении.
+                            let ms = if on_settings { self.player.position_now() } else { self.player.position_ms };
+                            let time = text::clock(ms);
                             self.catalog.fmt("settings-last-playing", &[("title", &t.title), ("time", &time)])
                         })
                     } else {
@@ -1082,15 +1114,15 @@ impl Controller {
             }
             MenuTarget::Track(track) => {
                 let track = track.clone();
-                let (can_remove, inside) = (menu.within.is_some(), menu.inside.clone());
+                let (can_remove, inside, recents) = (menu.within.is_some(), menu.inside.clone(), menu.recent.clone());
                 let query = fold(&menu.playlist_query);
                 let loading = matches!(menu.playlists.load, Load::Loading);
                 let mut playlists = match &menu.playlists.load {
                     Load::Ready(items) => items.clone(),
                     _ => Vec::new(),
                 };
-                // Недавние плейлисты поднимаем вверх, затем фильтруем по запросу.
-                if let Some(recents) = self.active.as_deref().and_then(|s| self.prefs.recent_playlists.get(s)) {
+                // Недавние плейлисты поднимаем вверх по снимку на момент открытия, чтобы список не прыгал.
+                if !recents.is_empty() {
                     playlists.sort_by_key(|c| {
                         let id = c.id.to_string();
                         recents.iter().position(|r| r == &id).unwrap_or(usize::MAX)

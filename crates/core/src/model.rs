@@ -205,10 +205,36 @@ pub struct SearchResults {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LyricWord {
+    /// Начало слова в миллисекундах от начала трека.
+    pub at_ms: u64,
+    /// Конец слова в миллисекундах.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<u64>,
+    pub text: String,
+    /// Склеивать со следующим словом без пробела (например, для иероглифов).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub join_next: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
     /// `None`, если у текста нет времени.
     pub at_ms: Option<u64>,
     pub text: String,
+    /// Пословные тайминги (если источник отдал расширенный LRC или RichSync).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricWord>,
+}
+
+impl LyricLine {
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { at_ms: None, text: text.into(), words: Vec::new() }
+    }
+
+    pub fn timed(at_ms: u64, text: impl Into<String>) -> Self {
+        Self { at_ms: Some(at_ms), text: text.into(), words: Vec::new() }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

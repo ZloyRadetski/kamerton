@@ -33,11 +33,22 @@ export component AppWindow inherits Window {
     forward-focus: keys;
 
     private property <bool> welcome: Nav.screen == Screen.start || Nav.screen == Screen.login;
-    private property <bool> player-shown;
-    private property <bool> player-opaque;
+    private property <bool> phone-shown;
+    private property <bool> phone-opaque;
     private property <bool> player-pulling;
     private property <length> player-pull;
     private property <bool> player-open-commit;
+    private property <float> desktop-player-t: Player.has-track && !root.welcome && Nav.wide && Nav.player-open ? 1.0 : 0.0;
+    animate desktop-player-t { duration: 340ms; easing: cubic-bezier(0.22, 1, 0.36, 1); }
+    private property <bool> desktop-player-mounted: Player.has-track && !root.welcome && Nav.wide && (Nav.player-open || root.desktop-player-t > 0.005);
+    // Держим `PhonePlayer` смонтированным чуть дольше анимации закрытия (320 мс), потом освобождаем память.
+    private property <float> phone-player-hold: Player.has-track && !root.welcome && !Nav.wide && (Nav.player-open || root.player-pulling || root.player-open-commit) ? 1.0 : 0.0;
+    animate phone-player-hold { duration: 360ms; }
+    private property <bool> phone-player-mounted: Player.has-track && !root.welcome && !Nav.wide && (Nav.player-open || root.player-pulling || root.player-open-commit || root.phone-player-hold > 0.005);
+    private property <bool> player-shown: Nav.wide ? root.desktop-player-mounted : (root.phone-player-mounted && root.phone-shown);
+    private property <bool> player-opaque: Nav.wide
+        ? (root.desktop-player-mounted && Nav.player-open && root.desktop-player-t >= 0.999)
+        : (root.phone-player-mounted && root.phone-opaque);
     private property <bool> nav-player-open: Nav.player-open;
     changed nav-player-open => {
         root.player-open-commit = false;
@@ -176,22 +187,21 @@ export component AppWindow inherits Window {
         if root.welcome: WelcomeView {
             login: Nav.screen == Screen.login;
         }
-        if Player.has-track && !root.welcome && !Nav.wide: PhonePlayer {
+        if root.phone-player-mounted: PhonePlayer {
             width: parent.width;
             height: parent.height;
             open: Nav.player-open;
             opening: root.player-pulling;
             open-pull: root.player-pull;
             open-commit: root.player-open-commit;
-            changed shown => { root.player-shown = self.shown; }
-            changed opaque => { root.player-opaque = self.opaque; }
+            changed shown => { root.phone-shown = self.shown; }
+            changed opaque => { root.phone-opaque = self.opaque; }
         }
-        if Player.has-track && !root.welcome && Nav.wide: DesktopPlayer {
+        if root.desktop-player-mounted: DesktopPlayer {
             width: parent.width;
             height: parent.height;
             open: Nav.player-open;
-            changed shown => { root.player-shown = self.shown; }
-            changed opaque => { root.player-opaque = self.opaque; }
+            t: root.desktop-player-t;
         }
         // Затемнение закрывает весь экран вместе с системными полосами.
         if Menu.open || root.menu-t > 0.001: TrackMenu {

@@ -828,6 +828,12 @@ fn lyrics_provider_rows_do_not_overlap_on_phone() {
             enabled: true,
         },
         LyricsProviderRow {
+            id: "simpmusic".into(),
+            name: "SimpMusic".into(),
+            info: "api-lyrics.simpmusic.org — открытая база Live-текстов".into(),
+            enabled: true,
+        },
+        LyricsProviderRow {
             id: "karalyr".into(),
             name: "Karalyr".into(),
             info: "karalyr.com — открытая база Live-текстов".into(),
@@ -851,7 +857,7 @@ fn lyrics_provider_rows_do_not_overlap_on_phone() {
     wait(32);
 
     let root = ItemRc::new(WindowInner::from_pub(ui.window()).component(), 0);
-    let names = ["Сервис", "LRCLIB", "Karalyr", "KuGou", "NetEase"];
+    let names = ["Сервис", "LRCLIB", "SimpMusic", "Karalyr", "KuGou", "NetEase"];
     let mut prev_bottom = f32::NEG_INFINITY;
     for name in names {
         let item = find(root.clone(), name).unwrap_or_else(|| panic!("не найдена строка {name}"));
@@ -961,8 +967,8 @@ fn lyrics_lines_appear_one_after_another() {
     use i_slint_core::accessibility::AccessibleStringProperty;
     use i_slint_core::item_tree::ItemRc;
     use i_slint_core::window::WindowInner;
-    use kamerton_app::ui::{AppWindow, LyricsState, Nav, Page, PageStatus, Player, Screen};
-    use slint::{ModelRc, SharedString, VecModel};
+    use kamerton_app::ui::{AppWindow, LyricLineItem, LyricsState, Nav, Page, PageStatus, Player, Screen};
+    use slint::{ModelRc, VecModel};
 
     fn top(item: ItemRc, label: &str) -> Option<f32> {
         if item.accessible_string_property(AccessibleStringProperty::Label).is_some_and(|l| l == label) {
@@ -991,7 +997,14 @@ fn lyrics_lines_appear_one_after_another() {
     ui.show().unwrap();
     wait(700);
 
-    let lines: Vec<SharedString> = (0..5).map(|i| format!("Строка {i}").into()).collect();
+    let lines: Vec<LyricLineItem> = (0..5)
+        .map(|i| LyricLineItem {
+            text: format!("Строка {i}").into(),
+            at_ms: i * 5000,
+            next_at_ms: (i + 1) * 5000,
+            has_words: false,
+        })
+        .collect();
     player.set_lyrics(ModelRc::new(VecModel::from(lines)));
     player.set_lyrics_state(LyricsState::Synced);
     player.set_lyrics_stamp(1);
@@ -1039,15 +1052,25 @@ fn span(ui: &kamerton_app::ui::AppWindow, label: &str) -> (f32, f32) {
 /// Длинная строка текста переносится и раздвигает соседей, а не ложится на них.
 #[test]
 fn wrapped_lyrics_lines_do_not_overlap() {
-    use kamerton_app::ui::{LyricsState, Nav, Player};
-    use slint::{ModelRc, SharedString, VecModel};
+    use kamerton_app::ui::{LyricLineItem, LyricsState, Nav, Player};
+    use slint::{ModelRc, VecModel};
     let ui = home();
     ui.global::<Nav>().set_player_open(true);
     ui.global::<Nav>().set_lyrics_expanded(true);
     let player = ui.global::<Player>();
     player.set_has_track(true);
     let lines: Vec<String> = (0..4).map(|i| format!("{i} {}", "очень длинная строка песни ".repeat(4))).collect();
-    player.set_lyrics(ModelRc::new(VecModel::from(lines.iter().map(SharedString::from).collect::<Vec<_>>())));
+    let items: Vec<LyricLineItem> = lines
+        .iter()
+        .enumerate()
+        .map(|(i, text)| LyricLineItem {
+            text: text.into(),
+            at_ms: i as i32 * 5000,
+            next_at_ms: (i as i32 + 1) * 5000,
+            has_words: false,
+        })
+        .collect();
+    player.set_lyrics(ModelRc::new(VecModel::from(items)));
     player.set_lyrics_state(LyricsState::Synced);
     player.set_lyrics_stamp(1);
     for _ in 0..100 {
@@ -1058,6 +1081,101 @@ fn wrapped_lyrics_lines_do_not_overlap() {
         assert!(above.1 - above.0 > 30.0, "строка должна перенестись: {above:?}");
         assert!(below.0 >= above.1, "строки наехали: {above:?} {below:?}");
     }
+}
+
+/// Пословная лирика переносится без наезда строк и не вылезает за ширину экрана.
+#[test]
+fn word_synced_lyrics_wrap_without_overlap() {
+    use kamerton_app::ui::{LyricLineItem, LyricWordItem, LyricWordRow, LyricWrapped, LyricsState, Nav, Player};
+    use kamerton_core::{LyricLine, LyricWord};
+    use slint::{ModelRc, VecModel};
+
+    let ui = home();
+    ui.global::<Nav>().set_player_open(true);
+    ui.global::<Nav>().set_lyrics_expanded(true);
+    let player = ui.global::<Player>();
+    player.set_has_track(true);
+    player.set_playing(true);
+
+    let make_line = |idx: u64| {
+        let base = idx * 4_000;
+        let tag = format!("Строка{idx}");
+        let texts = [tag.as_str(), "я", "ношу", "на", "себе", "чёлку", "эмо", "готы", "два", "ноль"];
+        let words: Vec<LyricWord> = texts
+            .iter()
+            .enumerate()
+            .map(|(w, &t)| LyricWord {
+                at_ms: base + w as u64 * 350,
+                end_ms: Some(base + (w as u64 + 1) * 350),
+                text: t.into(),
+                join_next: false,
+            })
+            .collect();
+        LyricLine { at_ms: Some(base), text: texts.join(" "), words }
+    };
+    let stored = std::rc::Rc::new(vec![make_line(0), make_line(1), make_line(2)]);
+    let wrapped_labels = std::rc::Rc::new(std::cell::RefCell::new(vec![String::new(); 3]));
+    let active_rows_built = std::rc::Rc::new(std::cell::RefCell::new(Vec::<i32>::new()));
+    let stored_cb = stored.clone();
+    let labels_cb = wrapped_labels.clone();
+    let active_cb = active_rows_built.clone();
+    player.on_wrap_lyric_line(move |_stamp, line_idx, width_px, font_size_px, want_rows| {
+        let Some(line) = usize::try_from(line_idx).ok().and_then(|i| stored_cb.get(i)) else {
+            return LyricWrapped::default();
+        };
+        let (text, rows) = kamerton_app::lyrics::wrap_words(line, width_px, font_size_px, want_rows);
+        labels_cb.borrow_mut()[line_idx as usize] = text.clone();
+        if want_rows && !rows.is_empty() {
+            active_cb.borrow_mut().push(line_idx);
+        }
+        let rows: Vec<LyricWordRow> = rows
+            .into_iter()
+            .map(|row| {
+                let words: Vec<LyricWordItem> = row
+                    .into_iter()
+                    .map(|(t, space, a, e)| LyricWordItem { text: t.into(), space, at_ms: a, end_ms: e })
+                    .collect();
+                LyricWordRow { words: ModelRc::new(VecModel::from(words)) }
+            })
+            .collect();
+        LyricWrapped { text: text.into(), rows: ModelRc::new(VecModel::from(rows)) }
+    });
+
+    let items: Vec<LyricLineItem> = stored
+        .iter()
+        .enumerate()
+        .map(|(i, l)| LyricLineItem {
+            text: l.text.as_str().into(),
+            at_ms: l.at_ms.unwrap() as i32,
+            next_at_ms: stored.get(i + 1).and_then(|n| n.at_ms).map_or(i32::MAX, |ms| ms as i32),
+            has_words: true,
+        })
+        .collect();
+    player.set_has_word_lyrics(true);
+    player.set_lyrics(ModelRc::new(VecModel::from(items)));
+    player.set_lyrics_state(LyricsState::Synced);
+    player.set_line(0);
+    player.invoke_sync_lyrics_time(900);
+    player.set_lyrics_stamp(1);
+    for _ in 0..80 {
+        wait(16);
+    }
+
+    let labels = wrapped_labels.borrow().clone();
+    assert!(labels[0].contains('\n'), "длинная строка должна переноситься: {:?}", labels[0]);
+    assert!(active_rows_built.borrow().contains(&0), "активная строка 0 должна рендериться пословно");
+    let s0 = span(&ui, &labels[0]);
+    let s1 = span(&ui, &labels[1]);
+    assert!(s0.1 - s0.0 > 35.0, "активная пословная строка должна быть многострочной: {s0:?}");
+    assert!(s1.0 >= s0.1, "соседние пословные строки наехали: {s0:?} {s1:?}");
+
+    // Переходим на следующую строку — убеждаемся, что она тоже рендерится пословно без наезда.
+    player.set_line(1);
+    player.invoke_sync_lyrics_time(4_900);
+    for _ in 0..40 {
+        wait(16);
+    }
+    assert!(active_rows_built.borrow().contains(&1), "активная строка 1 должна рендериться пословно");
 }
 
 /// Большая карточка главной: при длинных названии и подписи кнопка стоит целиком и с отступом снизу.

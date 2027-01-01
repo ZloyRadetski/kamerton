@@ -36,8 +36,12 @@ enum Msg {
     Play,
     Pause,
     Seek(u64),
-    Volume(u8),
+    Volume(f32),
     Release,
+}
+
+fn volume_pct(volume: f32) -> u8 {
+    (volume.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
 type Ready = watch::Receiver<Option<Result<()>>>;
@@ -54,7 +58,7 @@ pub struct SoloistEngine {
     config: Config,
     events: broadcast::Sender<EngineEvent>,
     actor: Mutex<Option<Actor>>,
-    volume: Mutex<Option<u8>>,
+    volume: Arc<Mutex<Option<f32>>>,
     /// Последние рекомендации автопродолжения от Soloist: `(raw текущего трека, список raw)`.
     autoplay: Arc<Mutex<Option<(String, Vec<String>)>>>,
 }
@@ -98,16 +102,26 @@ impl Engine for SoloistEngine {
                 None => {
                     let (tx, rx) = mpsc::unbounded_channel();
                     let (done, ready) = watch::channel(None);
-                    let player = Player::new(&self.config, self.events.clone(), *self.volume.lock().unwrap());
+                    let initial_pct = self.volume.lock().unwrap().map(volume_pct);
+                    let player = Player::new(&self.config, self.events.clone(), initial_pct);
+                    #[cfg(target_os = "linux")]
+                    let (pulse_tx, pulse_rx) = mpsc::unbounded_channel();
                     let worker = Worker {
                         soloist: self.soloist.clone(),
                         startup: self.config.startup,
                         events: self.events.clone(),
                         autoplay: self.autoplay.clone(),
+                        volume: self.volume.clone(),
                         process: None,
                         socket: None,
                         player,
                         recovered: None,
+                        #[cfg(target_os = "linux")]
+                        pulse: None,
+                        #[cfg(target_os = "linux")]
+                        pulse_tx,
+                        #[cfg(target_os = "linux")]
+                        pulse_rx,
                     };
                     tokio::spawn(worker.run(rx, done));
                     *slot = Some(Actor { tx, ready: ready.clone() });
@@ -152,10 +166,13 @@ impl Engine for SoloistEngine {
         self.send(Msg::Seek(position_ms))
     }
     async fn set_volume(&self, volume: f32) -> Result<()> {
-        let volume = (volume.clamp(0.0, 1.0) * 100.0).round() as u8;
-        *self.volume.lock().unwrap() = Some(volume);
+        if !volume.is_finite() {
+            return Err(Error::InvalidInput("неверная громкость".into()));
+        }
+        let clamped = volume.clamp(0.0, 1.0);
+        *self.volume.lock().unwrap() = Some(clamped);
         // Без запущенного плеера громкость просто запоминается.
-        let _ = self.send(Msg::Volume(volume));
+        let _ = self.send(Msg::Volume(clamped));
         Ok(())
     }
 
@@ -171,7 +188,7 @@ fn apply(player: &mut Player, msg: Msg) {
         Msg::Play => player.resume(),
         Msg::Pause => player.pause(),
         Msg::Seek(ms) => player.seek(ms),
-        Msg::Volume(v) => player.set_volume(v),
+        Msg::Volume(v) => player.set_volume(volume_pct(v)),
         Msg::Release => {}
     }
 }
@@ -241,16 +258,25 @@ struct Worker {
     startup: Duration,
     events: broadcast::Sender<EngineEvent>,
     autoplay: Arc<Mutex<Option<(String, Vec<String>)>>>,
+    volume: Arc<Mutex<Option<f32>>>,
     process: Option<Process>,
     socket: Option<Socket>,
     player: Player,
     /// Когда чинили в прошлый раз.
     recovered: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    pulse: Option<crate::pulse::PidVolumeSync>,
+    #[cfg(target_os = "linux")]
+    pulse_tx: mpsc::UnboundedSender<crate::pulse::PulseEvent>,
+    #[cfg(target_os = "linux")]
+    pulse_rx: mpsc::UnboundedReceiver<crate::pulse::PulseEvent>,
 }
 
 enum Happened {
     Command(Option<Msg>),
     Frame(Option<Message>),
+    #[cfg(target_os = "linux")]
+    Pulse(crate::pulse::PulseEvent),
     Exit,
     Tick,
 }
@@ -278,6 +304,7 @@ impl Worker {
                 }
                 self.socket = Some(socket);
                 self.player.connected();
+                self.attach_pulse();
                 for message in seen {
                     self.player.incoming(message);
                 }
@@ -322,7 +349,45 @@ impl Worker {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn attach_pulse(&mut self) {
+        self.pulse = None;
+        let Some(pid) = self.process.as_ref().and_then(|p| p.child.id()) else {
+            return;
+        };
+        let initial = self.volume.lock().unwrap().unwrap_or(1.0);
+        let tx = self.pulse_tx.clone();
+        self.pulse = crate::pulse::PidVolumeSync::connect(
+            pid,
+            initial,
+            Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn attach_pulse(&mut self) {}
+
+    fn apply_command(&mut self, msg: Msg) {
+        match msg {
+            Msg::Volume(v) => {
+                #[cfg(target_os = "linux")]
+                if self.pulse.as_ref().is_some_and(|p| p.set_volume(v)) {
+                    // Громкостью управляет PulseAudio/PipeWire — сам Soloist держим на 100%, без двойного ослабления.
+                    return;
+                }
+                self.player.set_volume(volume_pct(v));
+            }
+            other => apply(&mut self.player, other),
+        }
+    }
+
     async fn stop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.pulse = None;
+        }
         if let Some(mut socket) = self.socket.take() {
             let goodbye = async {
                 for name in ["pause", "deactivate"] {
@@ -367,16 +432,45 @@ impl Worker {
                 let (Some(socket), Some(process)) = (self.socket.as_mut(), self.process.as_mut()) else {
                     return Some(Error::Other("Soloist потерян".into()));
                 };
-                tokio::select! {
+                #[cfg(target_os = "linux")]
+                let happened = {
+                    let pulse_rx = &mut self.pulse_rx;
+                    tokio::select! {
+                        msg = rx.recv() => Happened::Command(msg),
+                        Some(ev) = pulse_rx.recv() => Happened::Pulse(ev),
+                        frame = socket.next() => Happened::Frame(frame.and_then(|f| f.ok()).filter(|f| !f.is_close())),
+                        _ = process.wait() => Happened::Exit,
+                        _ = tick.tick() => Happened::Tick,
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let happened = tokio::select! {
                     msg = rx.recv() => Happened::Command(msg),
                     frame = socket.next() => Happened::Frame(frame.and_then(|f| f.ok()).filter(|f| !f.is_close())),
                     _ = process.wait() => Happened::Exit,
                     _ = tick.tick() => Happened::Tick,
-                }
+                };
+                happened
             };
             match happened {
                 Happened::Command(None | Some(Msg::Release)) => return None,
-                Happened::Command(Some(msg)) => apply(&mut self.player, msg),
+                Happened::Command(Some(msg)) => self.apply_command(msg),
+                #[cfg(target_os = "linux")]
+                Happened::Pulse(ev) => match ev {
+                    crate::pulse::PulseEvent::Attached => {
+                        // Системный поток Soloist уже выставлен в нужную громкость — снимаем программное ослабление.
+                        self.player.set_volume(100);
+                    }
+                    crate::pulse::PulseEvent::Detached => {
+                        if let Some(v) = *self.volume.lock().unwrap() {
+                            self.player.set_volume(volume_pct(v));
+                        }
+                    }
+                    crate::pulse::PulseEvent::VolumeChanged(v) => {
+                        *self.volume.lock().unwrap() = Some(v);
+                        let _ = self.events.send(EngineEvent::VolumeChanged(v));
+                    }
+                },
                 Happened::Frame(Some(Message::Text(text))) => {
                     if let Some(message) = parse(&text) {
                         self.player.incoming(message);
@@ -431,7 +525,11 @@ impl Worker {
         };
         let (socket, seen) = started?;
         self.socket = Some(socket);
+        if let Some(v) = *self.volume.lock().unwrap() {
+            self.player.set_volume(volume_pct(v));
+        }
         self.player.restarted();
+        self.attach_pulse();
         for message in seen {
             self.player.incoming(message);
         }

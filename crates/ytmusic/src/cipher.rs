@@ -29,11 +29,11 @@ const TIME: Duration = Duration::from_secs(60);
 /// Разбор плеера рекурсивный, обычного стека потока ему мало.
 const THREAD_STACK: usize = 16 << 20;
 const JS_STACK: usize = 12 << 20;
-/// Для уже подготовленного скрипта хватает компактного движка, который сам выгружается в простое.
-const SOLVER_MEMORY: usize = 128 << 20;
+/// Движок для подготовленных скриптов сам выгружается в простое. Стека ему хватает меньшего, а память нужна та же
+/// (`MEMORY`): сколько займёт разбор, зависит от плеера, который отдал YouTube, и тесного лимита он не переживает.
 const SOLVER_THREAD_STACK: usize = 4 << 20;
 const SOLVER_JS_STACK: usize = 2 << 20;
-const SOLVER_IDLE: Duration = Duration::from_secs(3 * 60);
+const SOLVER_IDLE: Duration = Duration::from_secs(45);
 
 /// Сборка плеера. Разным клиентам нужны разные; список — из yt-dlp (Unlicense).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,6 +76,8 @@ enum Code {
     /// Скачан, но ещё не подготовлен: подготовка занимает секунды.
     Raw(Arc<str>),
     Prepared(Arc<str>),
+    /// Подготовлен и лежит на диске: в ОЗУ не держим, читаем только при старте солвера.
+    OnDisk,
 }
 
 #[derive(Default)]
@@ -163,11 +165,11 @@ impl Cipher {
             Some(file) => tokio::fs::read_to_string(file)
                 .await
                 .ok()
-                .and_then(|text| unpack(&text).map(|(sts, code)| (sts, Arc::<str>::from(code)))),
+                .and_then(|text| unpack(&text).map(|(sts, _)| sts)),
             None => None,
         };
         let (sts, code) = match saved {
-            Some((sts, code)) => (sts, Code::Prepared(code)),
+            Some(sts) => (sts, Code::OnDisk),
             None => {
                 let script = download(api, &format!("/s/player/{id}/{}", build.path())).await?;
                 let sts = timestamp(&script).ok_or_else(|| Error::ServiceChanged("в плеере YouTube нет метки подписи".into()))?;
@@ -206,15 +208,27 @@ impl Cipher {
             let mut known = self.known.lock().await;
             match known.players.get(&key) {
                 Some((_, Code::Prepared(code))) => code.clone(),
+                Some((_, Code::OnDisk)) => {
+                    let text = match &file {
+                        Some(path) => tokio::fs::read_to_string(path).await.ok(),
+                        None => None,
+                    };
+                    match text.as_deref().and_then(unpack) {
+                        Some((_, code)) => Arc::<str>::from(code),
+                        None => {
+                            known.players.remove(&key);
+                            return Err(lost());
+                        }
+                    }
+                }
                 Some((_, Code::Raw(script))) => {
                     let script = script.clone();
                     match in_thread(move || prepare_script(&script)).await {
                         Ok(code) => {
-                            if let Some(file) = &file {
-                                let _ = self.save(file, player, &code).await;
-                            }
+                            let stored = if let Some(file) = &file { self.save(file, player, &code).await.is_ok() } else { false };
                             let prepared: Arc<str> = code.into();
-                            known.players.insert(key.clone(), (player.sts, Code::Prepared(prepared.clone())));
+                            let entry = if stored { Code::OnDisk } else { Code::Prepared(prepared.clone()) };
+                            known.players.insert(key.clone(), (player.sts, entry));
                             prepared
                         }
                         Err(error) => {
@@ -329,7 +343,22 @@ fn broken(what: &str) -> Error {
 }
 
 fn prepare_script(script: &str) -> Result<String> {
-    sandbox(&[LIB, GLUE, CORE], |ctx| ctx.globals().get::<_, Function>("prepare")?.call((script,)))
+    let result = sandbox(&[LIB, GLUE, CORE], |ctx| ctx.globals().get::<_, Function>("prepare")?.call((script,)));
+    trim_heap();
+    result
+}
+
+/// Вернуть системе освобождённые страницы кучи glibc на Linux после выгрузки QuickJS.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 fn parse_solved(json: &str, n: Option<&str>, sig: Option<&str>) -> Result<Solved> {
@@ -357,7 +386,7 @@ fn spawn_solver() -> Result<mpsc::Sender<SolveJob>> {
 
 fn make_warm_vm(epoch: Instant, deadline: &Arc<AtomicU64>) -> Option<(Runtime, Context)> {
     let runtime = Runtime::new().ok()?;
-    runtime.set_memory_limit(SOLVER_MEMORY);
+    runtime.set_memory_limit(MEMORY);
     runtime.set_max_stack_size(SOLVER_JS_STACK);
     let check = deadline.clone();
     runtime.set_interrupt_handler(Some(Box::new(move || epoch.elapsed().as_millis() as u64 > check.load(Relaxed))));
@@ -370,6 +399,8 @@ fn solver_loop(rx: mpsc::Receiver<SolveJob>) {
     let epoch = Instant::now();
     let deadline = Arc::new(AtomicU64::new(u64::MAX));
     let mut vm: Option<(Runtime, Context)> = None;
+    // Ключ скрипта, который уже разобран в движке.
+    let mut loaded: Option<String> = None;
     while let Ok(job) = rx.recv_timeout(SOLVER_IDLE) {
         if vm.is_none() {
             vm = make_warm_vm(epoch, &deadline);
@@ -380,6 +411,7 @@ fn solver_loop(rx: mpsc::Receiver<SolveJob>) {
         };
         let limit = epoch.elapsed().as_millis() as u64 + TIME.as_millis() as u64;
         deadline.store(limit, Relaxed);
+        let compiled = loaded.as_deref() != Some(job.key.as_str());
         let raw = context.with(|ctx| {
             ctx.globals()
                 .get::<_, Function>("solve")
@@ -397,8 +429,19 @@ fn solver_loop(rx: mpsc::Receiver<SolveJob>) {
         if failed {
             vm = None;
         }
+        loaded = (!failed).then_some(job.key);
         let _ = job.reply.send(result);
+        // Разбор скрипта оставляет в куче около сотни мегабайт освобождённой памяти, и сама она
+        // системе не вернётся. Отдаём уже после ответа, чтобы не задерживать запуск трека.
+        if compiled {
+            if let Some((runtime, _)) = &vm {
+                runtime.run_gc();
+            }
+            trim_heap();
+        }
     }
+    drop(vm);
+    trim_heap();
 }
 
 /// Решить загадки. Для нового плеера вернуть и подготовленный код, чтобы не готовить его снова.

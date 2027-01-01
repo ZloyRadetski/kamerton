@@ -355,9 +355,9 @@ pub(crate) fn playlists_with(json: &Value) -> Vec<MediaId> {
     find_all(json, "playlistAddToOptionRenderer", &mut options);
     options
         .into_iter()
-        .filter(|o| o["containsSelectedVideos"] == "ALL" || o["selected"] == true)
+        .filter(|o| matches!(o["containsSelectedVideos"].as_str(), Some("ALL" | "SOME")) || o["selected"] == true)
         .filter_map(|o| o["playlistId"].as_str().or_else(|| find(o, "playlistEditEndpoint")?["playlistId"].as_str()))
-        .map(|raw| mid(Kind::Playlist, raw))
+        .map(|raw| mid(Kind::Playlist, raw.strip_prefix("VL").unwrap_or(raw)))
         .collect()
 }
 
@@ -514,7 +514,7 @@ pub(crate) fn timed_lyrics(json: &Value) -> Option<Lyrics> {
         .filter_map(|line| {
             let start = &line["cueRange"]["startTimeMilliseconds"];
             let at_ms = start.as_u64().or_else(|| start.as_str()?.parse().ok());
-            Some(LyricLine { at_ms: Some(at_ms?), text: line["lyricLine"].as_str()?.to_owned() })
+            Some(LyricLine::timed(at_ms?, line["lyricLine"].as_str()?))
         })
         .collect();
     (!lines.is_empty()).then(|| Lyrics { lines, source: source(data["sourceMessage"].as_str().unwrap_or_default()) })
@@ -527,7 +527,7 @@ pub(crate) fn plain_lyrics(json: &Value) -> Option<Lyrics> {
     if body.trim().is_empty() {
         return None;
     }
-    let lines = body.lines().map(|l| LyricLine { at_ms: None, text: l.trim_end().to_owned() }).collect();
+    let lines = body.lines().map(|l| LyricLine::plain(l.trim_end())).collect();
     Some(Lyrics { lines, source: source(&text(&block["footer"])) })
 }
 

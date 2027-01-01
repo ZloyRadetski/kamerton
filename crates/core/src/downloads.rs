@@ -544,6 +544,26 @@ impl Store {
         self.lock().entries.is_empty()
     }
 
+    /// Нужно ли будить фонового загрузчика по таймеру (есть временная пауза, отложенная запись или очередь).
+    pub fn needs_poll(&self) -> bool {
+        let inner = self.lock();
+        if inner.dirty {
+            return true;
+        }
+        if !inner.config.enabled || inner.config.paused || inner.moving {
+            return false;
+        }
+        let has_queued = inner.entries.values().any(|e| e.state == State::Queued);
+        if !has_queued {
+            return false;
+        }
+        inner.hold.1.is_some() || inner.halt.is_some_and(|(_, until)| until.is_some())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.lock().dirty
+    }
+
     pub fn view(&self) -> View {
         let mut inner = self.lock();
         let halt = inner.halted();

@@ -1,7 +1,7 @@
 //! Тексты из Karalyr (`https://www.karalyr.com/api`) — открытый LRCLIB-совместимый API
 //! с синхронизированными текстами (в том числе word-synced LRC).
 
-use super::{DRIFT_SECS, better, clean_title, plain, synced, timed};
+use super::{DRIFT_SECS, better, clean_title, plain, synced, word_timed};
 use kamerton_core::{Error, LyricLine, Lyrics, Result, Track};
 use serde::Deserialize;
 use std::time::Duration;
@@ -48,7 +48,7 @@ async fn lookup(client: &reqwest::Client, track: &Track) -> Result<Option<Lyrics
             return Ok(None);
         }
         if let Some(found) = lyrics(&record) {
-            if timed(&found) {
+            if word_timed(&found) {
                 return Ok(Some(found));
             }
             fallback = Some(found);
@@ -78,7 +78,7 @@ fn pick(list: &[Record], artist: &str, secs: f64) -> Option<Lyrics> {
     if want_artist.is_empty() {
         return None;
     }
-    let mut fit: Vec<_> = list
+    let fit: Vec<_> = list
         .iter()
         .filter(|r| {
             if r.instrumental || (r.duration - secs).abs() > DRIFT_SECS {
@@ -88,23 +88,23 @@ fn pick(list: &[Record], artist: &str, secs: f64) -> Option<Lyrics> {
             !cand.is_empty() && (cand.contains(&want_artist) || want_artist.contains(&cand))
         })
         .collect();
-    fit.sort_by(|a, b| {
-        let rank = |r: &Record| (r.synced_lyrics.is_none(), (r.duration - secs).abs());
-        rank(a).partial_cmp(&rank(b)).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    fit.into_iter().find_map(lyrics)
+    let mut ranked: Vec<_> = fit
+        .into_iter()
+        .filter_map(|r| {
+            let found = lyrics(r)?;
+            let tier = if word_timed(&found) { 0u8 } else if super::timed(&found) { 1 } else { 2 };
+            Some((tier, (r.duration - secs).abs(), found))
+        })
+        .collect();
+    ranked.sort_by(|a, b| (a.0, a.1).partial_cmp(&(b.0, b.1)).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.into_iter().next().map(|(_, _, found)| found)
 }
 
 fn lyrics(record: &Record) -> Option<Lyrics> {
     let mut lines = record.synced_lyrics.as_deref().map(synced).unwrap_or_default();
     if lines.is_empty() {
         let plain_text = record.plain_lyrics.as_deref().unwrap_or_default();
-        lines = plain_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| LyricLine { at_ms: None, text: l.into() })
-            .collect();
+        lines = plain_text.lines().map(str::trim).filter(|l| !l.is_empty()).map(LyricLine::plain).collect();
     }
     (!lines.is_empty()).then(|| Lyrics { lines, source: SOURCE.into() })
 }
@@ -124,9 +124,16 @@ mod tests {
         };
         let found = lyrics(&rec).unwrap();
         assert_eq!(found.source, "Karalyr");
-        assert!(timed(&found));
+        assert!(word_timed(&found));
         assert_eq!(found.lines[0].at_ms, Some(1_200));
         assert_eq!(found.lines[0].text, "Is this the real life?");
+        assert_eq!(found.lines[0].words.len(), 5);
+        assert_eq!(found.lines[0].words[0].text, "Is");
+        assert_eq!(found.lines[0].words[0].at_ms, 1_200);
+        assert_eq!(found.lines[0].words[0].end_ms, Some(1_500));
+        assert_eq!(found.lines[0].words[1].text, "this");
+        assert_eq!(found.lines[0].words[1].at_ms, 1_500);
+        assert_eq!(found.lines[0].words[1].end_ms, Some(1_800));
     }
 
     #[test]
@@ -142,7 +149,7 @@ mod tests {
             },
         ];
         let found = pick(&list, "Band", 200.0).unwrap();
-        assert!(timed(&found));
+        assert!(word_timed(&found));
         assert_eq!(found.lines[0].text, "Synced");
     }
 }

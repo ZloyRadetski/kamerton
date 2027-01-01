@@ -17,7 +17,9 @@ const ENOUGH: Duration = Duration::from_secs(4 * 60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Heard {
-    track: Track,
+    /// Метаданные нужны только для треков с недавними прослушиваниями (окно 92 дней).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track: Option<Track>,
     /// День от 1970 года → сколько раз.
     days: BTreeMap<u32, u32>,
     /// Сколько раз трек прослушали за всё время (не сбрасывается после 92 дней).
@@ -57,7 +59,10 @@ impl Listens {
     }
 
     pub fn add(&mut self, track: &Track, day: u32) {
-        let heard = self.0.entry(track.id.clone()).or_insert_with(|| Heard { track: track.clone(), days: BTreeMap::new(), total: 0 });
+        let heard = self.0.entry(track.id.clone()).or_insert_with(|| Heard { track: Some(track.clone()), days: BTreeMap::new(), total: 0 });
+        if heard.track.is_none() {
+            heard.track = Some(track.clone());
+        }
         heard.total = heard.all_time() + 1;
         *heard.days.entry(day).or_default() += 1;
         self.prune(day);
@@ -76,6 +81,10 @@ impl Listens {
         self.0.retain(|_, heard| {
             heard.total = heard.all_time();
             heard.days.retain(|d, _| *d >= from);
+            if heard.days.is_empty() {
+                // Общий счётчик оставляем, а тяжёлую структуру Track с обложками освобождаем.
+                heard.track = None;
+            }
             !heard.days.is_empty() || heard.total > 0
         });
     }
@@ -89,8 +98,14 @@ impl Listens {
         let mut found: Vec<(u32, u32, &Track)> = self
             .0
             .values()
-            .filter(|h| h.track.id.service == service && !blocked.is_track_blocked(&h.track))
-            .map(|h| (h.days.values().sum(), h.days.keys().next_back().copied().unwrap_or(0), &h.track))
+            .filter_map(|h| {
+                let track = h.track.as_ref()?;
+                (track.id.service == service && !blocked.is_track_blocked(track)).then_some((
+                    h.days.values().sum(),
+                    h.days.keys().next_back().copied().unwrap_or(0),
+                    track,
+                ))
+            })
             .filter(|(plays, ..)| *plays >= MIN_PLAYS)
             .collect();
         found.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)).then_with(|| a.2.title.cmp(&b.2.title)));

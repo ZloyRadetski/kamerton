@@ -2,7 +2,10 @@
 //! Поддерживает подстановки `{ $var }` и выбор по числу `{ $n -> [one] ... *[other] ... }`.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 const RU_FTL: &str = include_str!("../../locales/ru.ftl");
 const EN_FTL: &str = include_str!("../../locales/en.ftl");
@@ -77,18 +80,26 @@ fn environment_locale() -> Locale {
 #[derive(Debug, Clone)]
 pub struct Catalog {
     locale: Locale,
-    primary: HashMap<String, String>,
-    fallback: HashMap<String, String>,
+    primary: Arc<HashMap<String, String>>,
+    fallback: Option<Arc<HashMap<String, String>>>,
+}
+
+fn parsed_en() -> Arc<HashMap<String, String>> {
+    static EN: OnceLock<Arc<HashMap<String, String>>> = OnceLock::new();
+    EN.get_or_init(|| Arc::new(parse_ftl(EN_FTL))).clone()
+}
+
+fn parsed_ru() -> Arc<HashMap<String, String>> {
+    static RU: OnceLock<Arc<HashMap<String, String>>> = OnceLock::new();
+    RU.get_or_init(|| Arc::new(parse_ftl(RU_FTL))).clone()
 }
 
 impl Catalog {
     pub fn new(locale: Locale) -> Self {
-        let fallback = parse_ftl(EN_FTL);
-        let primary = match locale {
-            Locale::En => fallback.clone(),
-            Locale::Ru => parse_ftl(RU_FTL),
-        };
-        Self { locale, primary, fallback }
+        match locale {
+            Locale::En => Self { locale, primary: parsed_en(), fallback: None },
+            Locale::Ru => Self { locale, primary: parsed_ru(), fallback: Some(parsed_en()) },
+        }
     }
 
     pub fn locale(&self) -> Locale {
@@ -100,7 +111,7 @@ impl Catalog {
     }
 
     pub fn fmt(&self, key: &str, args: &[(&str, &str)]) -> String {
-        let Some(template) = self.primary.get(key).or_else(|| self.fallback.get(key)) else {
+        let Some(template) = self.primary.get(key).or_else(|| self.fallback.as_deref().and_then(|f| f.get(key))) else {
             return key.to_owned();
         };
         render(template, args, self.locale)

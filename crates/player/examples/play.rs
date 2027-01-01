@@ -67,6 +67,7 @@ async fn main() -> Result<()> {
                 println!("следующий трек");
                 engine.set_next(tracks.get(index + 1)).await?;
             }
+            EngineEvent::VolumeChanged(v) => println!("громкость: {}%", (v * 100.0).round() as u8),
             EngineEvent::Ended { .. } => break,
             EngineEvent::Failed { error, .. } | EngineEvent::EngineFailed(error) => {
                 engine.release().await?;

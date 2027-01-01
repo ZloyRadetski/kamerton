@@ -3,6 +3,21 @@ import { Theme, Covers } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
 import { Nav, Page, Flight } from "state.slint";
 
+// Таймер долгого нажатия живёт только в момент удержания пальца, а не в каждой кнопке интерфейса.
+component LongPressTimer inherits Rectangle {
+    callback fired();
+    width: 0px;
+    height: 0px;
+    Timer {
+        interval: 380ms;
+        running: true;
+        triggered => {
+            self.running = false;
+            root.fired();
+        }
+    }
+}
+
 // Основа всего нажимаемого: мышь, палец, клавиатура и доступность.
 export component Press inherits Rectangle {
     in property <string> label;
@@ -18,6 +33,7 @@ export component Press inherits Rectangle {
     callback clicked();
     callback context(length, length);
 
+    private property <bool> holding;
     private property <bool> long-pressed;
     private property <length> hold-x;
     private property <length> hold-y;
@@ -28,11 +44,9 @@ export component Press inherits Rectangle {
     accessible-action-default => { root.clicked(); }
 
     // Внутри Flickable нажатие приходит после 100 мс задержки, итого ~480 мс — как системный long-press.
-    hold := Timer {
-        interval: 380ms;
-        running: false;
-        triggered => {
-            self.running = false;
+    if root.holding: LongPressTimer {
+        fired => {
+            root.holding = false;
             if area.pressed && root.enabled && root.has-context {
                 root.long-pressed = true;
                 Nav.haptic();
@@ -54,23 +68,22 @@ export component Press inherits Rectangle {
         }
         pointer-event(event) => {
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
-                hold.running = false;
+                root.holding = false;
                 root.context(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.long-pressed = false;
                 if root.has-context && (Platform.os == OperatingSystemType.android || !Nav.wide) {
                     root.hold-x = self.mouse-x;
                     root.hold-y = self.mouse-y;
-                    hold.running = true;
-                    hold.restart();
+                    root.holding = true;
                 }
             } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
-                hold.running = false;
+                root.holding = false;
             }
         }
         moved => {
-            if hold.running && (abs(self.mouse-x - root.hold-x) > 8px || abs(self.mouse-y - root.hold-y) > 8px) {
-                hold.running = false;
+            if root.holding && (abs(self.mouse-x - root.hold-x) > 8px || abs(self.mouse-y - root.hold-y) > 8px) {
+                root.holding = false;
             }
         }
     }

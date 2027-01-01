@@ -50,6 +50,10 @@ struct View {
     side_lists: Rc<VecModel<ui::PlaylistItem>>,
     timer_period: Option<Duration>,
     fresh: bool,
+    last_progress: f32,
+    last_position: String,
+    last_line: i32,
+    last_lyrics_ms: i32,
 }
 
 pub struct App {
@@ -62,6 +66,8 @@ pub struct App {
     foreground: Cell<bool>,
     /// Идущая картинка и её номер.
     show: RefCell<Option<(u64, video::Show)>>,
+    /// Строки текущего текста с пословными таймингами для переноса слов.
+    lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLine>>>,
 }
 
 /// Ответы с рабочих потоков попадают в контроллер через цикл событий.
@@ -83,6 +89,7 @@ pub fn show_window() {
     let _ = slint::invoke_from_event_loop(|| {
         if let Some(app) = current() {
             *app.window_visible.borrow_mut() = true;
+            covers::restore_images();
             let _ = app.ui.show();
             let _ = slint::invoke_from_event_loop(enforce_min_window_size);
             app.refresh();
@@ -90,12 +97,15 @@ pub fn show_window() {
     });
 }
 
-/// Спрятать окно в трей и освободить память обложек.
+/// Спрятать окно в трей и освободить память обложек и последнего кадра видео.
 pub fn hide_window() {
     let _ = slint::invoke_from_event_loop(|| {
         if let Some(app) = current() {
             *app.window_visible.borrow_mut() = false;
             app.show.take();
+            let video = app.ui.global::<ui::Video>();
+            video.set_on(false);
+            video.set_frame(slint::Image::default());
             let _ = app.ui.hide();
             covers::drop_images();
             app.sync_tray();
@@ -111,11 +121,15 @@ pub fn toggle_window() {
             if visible {
                 *app.window_visible.borrow_mut() = false;
                 app.show.take();
+                let video = app.ui.global::<ui::Video>();
+                video.set_on(false);
+                video.set_frame(slint::Image::default());
                 let _ = app.ui.hide();
                 covers::drop_images();
                 app.sync_tray();
             } else {
                 *app.window_visible.borrow_mut() = true;
+                covers::restore_images();
                 let _ = app.ui.show();
                 let _ = slint::invoke_from_event_loop(enforce_min_window_size);
                 app.refresh();
@@ -160,8 +174,9 @@ fn deliver(msg: Msg) {
                 let controller = app.controller.borrow();
                 (controller.position(), controller.moving())
             };
-            app.apply_position(&position);
-            app.schedule(&mut app.view.borrow_mut(), moving);
+            let mut view = app.view.borrow_mut();
+            app.apply_position(&mut view, &position);
+            app.schedule(&mut view, moving);
         }
     }
 }
@@ -182,6 +197,7 @@ fn paint_film(seq: u64, whole: bool, shown: Shown) {
         Shown::Nothing => global.set_on(false),
         Shown::Failed => {
             global.set_on(false);
+            global.set_frame(slint::Image::default());
             deliver(Msg::FilmFailed(seq));
         }
     }
@@ -192,13 +208,24 @@ fn paint_film(seq: u64, whole: bool, shown: Shown) {
 pub fn set_foreground(on: bool) {
     if let Some(app) = current() {
         app.foreground.set(on);
+        if on {
+            covers::restore_images();
+        } else {
+            app.show.take();
+            let video = app.ui.global::<ui::Video>();
+            video.set_on(false);
+            video.set_frame(slint::Image::default());
+            covers::drop_images();
+        }
         app.sync_film(&app.view.borrow());
     }
 }
 
-/// Обложка доехала: может смениться акцент.
-pub fn cover_loaded() {
-    if let Some(app) = current() {
+/// Обложка доехала: перекрашиваем акцент, только если это обложка играющего трека.
+pub fn cover_loaded(id: i32) {
+    if let Some(app) = current()
+        && app.view.borrow().applied.player.cover == id
+    {
         app.accent();
     }
 }
@@ -212,14 +239,26 @@ pub fn install(ui: AppWindow, controller: Controller) -> Rc<App> {
     let app = Rc::new(App {
         ui,
         controller: RefCell::new(controller),
-        view: RefCell::new(View { applied: Model::default(), rows, side_pins, side_lists, timer_period: None, fresh: true }),
+        view: RefCell::new(View {
+            applied: Model::default(),
+            rows,
+            side_pins,
+            side_lists,
+            timer_period: None,
+            fresh: true,
+            last_progress: -1.0,
+            last_position: String::new(),
+            last_line: i32::MIN,
+            last_lyrics_ms: i32::MIN,
+        }),
         timer: slint::Timer::default(),
         window_visible: RefCell::new(true),
         foreground: Cell::new(true),
         show: RefCell::new(None),
+        lyrics_lines: Rc::new(RefCell::new(Vec::new())),
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
-    callbacks(&app.ui);
+    callbacks(&app.ui, app.lyrics_lines.clone());
     app.refresh();
     app
 }
@@ -260,7 +299,7 @@ impl App {
         };
         let mut view = self.view.borrow_mut();
         self.apply(&mut view, model);
-        self.apply_position(&position);
+        self.apply_position(&mut view, &position);
         self.schedule(&mut view, moving);
         self.sync_film(&view);
         self.sync_tray();
@@ -280,9 +319,10 @@ impl App {
                     let controller = app.controller.borrow();
                     (controller.position(), controller.moving())
                 };
-                app.apply_position(&position);
-                app.schedule(&mut app.view.borrow_mut(), moving);
-                app.sync_film(&app.view.borrow());
+                let mut view = app.view.borrow_mut();
+                app.apply_position(&mut view, &position);
+                app.schedule(&mut view, moving);
+                app.sync_film(&view);
             }),
         }
     }
@@ -299,6 +339,7 @@ impl App {
         let global = self.ui.global::<ui::Video>();
         let Some(film) = film else {
             global.set_on(false);
+            global.set_frame(slint::Image::default());
             return;
         };
         let (seq, track) = (film.seq, film.track.clone());
@@ -328,11 +369,25 @@ impl App {
         .map(|s| (seq, s));
     }
 
-    fn apply_position(&self, position: &PositionModel) {
+    fn apply_position(&self, view: &mut View, position: &PositionModel) {
         let player = self.ui.global::<ui::Player>();
-        player.set_progress(position.progress);
-        player.set_position_text(position.position.as_str().into());
-        player.set_line(position.line);
+        if (view.last_progress - position.progress).abs() >= 1e-5 {
+            view.last_progress = position.progress;
+            player.set_progress(position.progress);
+        }
+        if view.last_position != position.position {
+            view.last_position.clone_from(&position.position);
+            player.set_position_text(position.position.as_str().into());
+        }
+        if view.last_line != position.line {
+            view.last_line = position.line;
+            player.set_line(position.line);
+        }
+        let synced = view.applied.player.lyrics_state == ui::LyricsState::Synced;
+        if synced && (view.last_lyrics_ms != position.lyrics_time_ms || view.applied.player.playing) {
+            view.last_lyrics_ms = position.lyrics_time_ms;
+            player.invoke_sync_lyrics_time(position.lyrics_time_ms);
+        }
     }
 
     /// Боковая панель: одна-две строки появляются и уходят плавно, другой список встаёт сразу.
@@ -406,6 +461,7 @@ impl App {
         set!(Page, set_unfinished, page.unfinished);
         set!(Page, set_queue_len, page.queue_len);
         set!(Page, set_hide_album, page.hide_album);
+        set!(Page, set_round_head, page.round_head);
         if fresh || old.page.failure != model.page.failure {
             let page = ui.global::<ui::Page>();
             let failure = model.page.failure.as_ref();
@@ -487,9 +543,12 @@ impl App {
         set!(Player, set_lyrics_state, player.lyrics_state);
         set!(Player, set_lyrics_source, player.lyrics_source);
         set!(Player, set_lyrics_shift, player.lyrics_shift);
-        if fresh || old.player.lyrics != model.player.lyrics {
+        if fresh || old.player.lyrics_lines != model.player.lyrics_lines {
+            let has_words = model.player.lyrics_lines.iter().any(|l| !l.words.is_empty());
+            *self.lyrics_lines.borrow_mut() = model.player.lyrics_lines.clone();
             let player = ui.global::<ui::Player>();
-            player.set_lyrics(strings(&model.player.lyrics));
+            player.set_has_word_lyrics(has_words);
+            player.set_lyrics(lyric_lines(&model.player.lyrics_lines));
             player.set_lyrics_stamp(player.get_lyrics_stamp().wrapping_add(1));
         }
 
@@ -812,6 +871,27 @@ fn blocked(list: &[BlockedRowModel]) -> ModelRc<ui::BlockedItem> {
     )
 }
 
+fn lyric_lines(list: &[kamerton_core::LyricLine]) -> ModelRc<ui::LyricLineItem> {
+    let items: Vec<ui::LyricLineItem> = list
+        .iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let at_ms = line.at_ms.map_or(0, |ms| ms.min(i32::MAX as u64) as i32);
+            let next_at_ms = list
+                .get(i + 1)
+                .and_then(|next| next.at_ms)
+                .map_or(i32::MAX, |ms| ms.min(i32::MAX as u64) as i32);
+            ui::LyricLineItem {
+                text: line.text.as_str().into(),
+                at_ms,
+                next_at_ms,
+                has_words: !line.words.is_empty(),
+            }
+        })
+        .collect();
+    ModelRc::new(VecModel::from(items))
+}
+
 fn lyrics_providers(list: &[LyricsProviderRowModel]) -> ModelRc<ui::LyricsProviderRow> {
     ModelRc::new(
         list.iter()
@@ -913,7 +993,7 @@ fn post(action: Action) {
     let _ = slint::invoke_from_event_loop(move || deliver(Msg::Ui(action)));
 }
 
-fn callbacks(ui: &AppWindow) {
+fn callbacks(ui: &AppWindow, lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLine>>>) {
     macro_rules! on {
         ($global:ident . $callback:ident ($($arg:ident),*) => $action:expr) => {
             ui.global::<ui::$global>().$callback(move |$($arg),*| post($action));
@@ -948,6 +1028,7 @@ fn callbacks(ui: &AppWindow) {
     on!(Page.on_play_card(key) => Action::PlayCard(key));
     on!(Page.on_play_track(index) => Action::PlayTrack(index));
     on!(Page.on_like_track(index) => Action::LikeTrack(index));
+    on!(Page.on_save_track(index, x, y) => Action::SaveTrack { index, x, y });
     on!(Page.on_menu(index, x, y) => Action::Menu { index, x, y });
     on!(Page.on_card_menu(key, x, y) => Action::CardMenu { key, x, y });
     on!(Page.on_play_all(shuffle) => Action::PlayAll { shuffle });
@@ -977,6 +1058,29 @@ fn callbacks(ui: &AppWindow) {
     on!(Player.on_toggle_mute() => Action::ToggleMute);
     on!(Player.on_line_clicked(line) => Action::LyricLine(line));
     on!(Player.on_shift_lyrics(steps) => Action::ShiftLyrics(steps));
+    ui.global::<ui::Player>().on_wrap_lyric_line(move |_stamp, line_idx, width_px, font_size_px, want_rows| {
+        let lines = lyrics_lines.borrow();
+        let Some(line) = usize::try_from(line_idx).ok().and_then(|i| lines.get(i)) else {
+            return ui::LyricWrapped::default();
+        };
+        let (text, rows) = crate::lyrics::wrap_words(line, width_px, font_size_px, want_rows);
+        let rows: Vec<ui::LyricWordRow> = rows
+            .into_iter()
+            .map(|row| {
+                let words: Vec<ui::LyricWordItem> = row
+                    .into_iter()
+                    .map(|(word_text, space, at_ms, end_ms)| ui::LyricWordItem {
+                        text: word_text.into(),
+                        space,
+                        at_ms,
+                        end_ms,
+                    })
+                    .collect();
+                ui::LyricWordRow { words: ModelRc::new(VecModel::from(words)) }
+            })
+            .collect();
+        ui::LyricWrapped { text: text.into(), rows: ModelRc::new(VecModel::from(rows)) }
+    });
     on!(Settings.on_select(id) => Action::Select(id.into()));
     on!(Settings.on_connect(id) => Action::Connect(id.into()));
     on!(Settings.on_logout(id) => Action::Logout(id.into()));

@@ -67,7 +67,7 @@ struct Inner {
 }
 
 const RELEASES_TTL: Duration = Duration::from_secs(1800);
-const ANSWERS_MAX: usize = 200;
+const ANSWERS_MAX: usize = 32;
 /// Короткое ожидание незачем помнить между запусками.
 const BLOCK_SAVE_SECS: u64 = 30;
 /// Защита от сбитых часов: дольше суток сохранённому сроку не верим.
@@ -319,6 +319,9 @@ impl Api {
             return Ok(value);
         }
         let mut answers = self.inner.answers.lock().unwrap();
+        if answers.len() >= ANSWERS_MAX {
+            answers.retain(|_, (at, _)| at.elapsed() < ttl);
+        }
         if answers.len() >= ANSWERS_MAX
             && let Some(oldest) = answers.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
         {

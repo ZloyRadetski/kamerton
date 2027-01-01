@@ -10,7 +10,7 @@ mod disk;
 pub mod demo;
 mod errors;
 pub mod i18n;
-mod lyrics;
+pub mod lyrics;
 mod motion;
 #[cfg(target_os = "linux")]
 mod mpris;
@@ -32,7 +32,7 @@ use slint::ComponentHandle;
 use std::{
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::task::AbortHandle;
@@ -45,6 +45,36 @@ pub(crate) fn http() -> reqwest::ClientBuilder {
     let builder =
         builder.tls_certs_only(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().filter_map(|der| reqwest::Certificate::from_der(der).ok()));
     builder
+}
+
+/// Общий HTTP-клиент для обложек, текстов и анимированных обложек: не дублирует TLS-хранилище сертификатов.
+pub(crate) fn shared_http() -> Option<reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            http()
+                .user_agent(concat!("music-player/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(4)
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+/// Вернуть системе освобождённые страницы кучи glibc на Linux (после сброса кэшей и пиков).
+pub(crate) fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 /// Сколько ждать движок при выходе.

@@ -1,5 +1,5 @@
 // Всё состояние приходит из контроллера, все действия уходят в него.
-import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, LyricsProviderRow, ChipItem, LyricsState, LoginFieldKind, ArtistLink, LoadState, Turn, ColLayout } from "types.slint";
+import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, LyricsProviderRow, LyricLineItem, LyricWrapped, ChipItem, LyricsState, LoginFieldKind, ArtistLink, LoadState, Turn, ColLayout } from "types.slint";
 
 // Обложка нажатой карточки летит на своё место в шапке открытой страницы.
 export global Flight {
@@ -113,6 +113,8 @@ export global Page {
     in property <bool> can-radio;
     in property <bool> page-blocked;
     in property <bool> can-download;
+    // Открывается страница исполнителя: заготовка рисует круглую обложку.
+    in property <bool> round-head;
     // Открытый список хранится на диске целиком.
     in property <bool> kept;
     in property <bool> unfinished;
@@ -148,6 +150,7 @@ export global Page {
     callback play-card(int);
     callback play-track(int);
     callback like-track(int);
+    callback save-track(int, length, length);
     callback menu(int, length, length);
     callback card-menu(int, length, length);
     callback play-all(bool);
@@ -207,7 +210,7 @@ export global Player {
     in property <string> position-text;
     in property <string> length-text;
     in property <float> volume: 0.7;
-    in property <[string]> lyrics;
+    in property <[LyricLineItem]> lyrics;
     in property <int> line: -1;
     in property <LyricsState> lyrics-state;
     in property <string> lyrics-source;
@@ -215,6 +218,35 @@ export global Player {
     in property <string> lyrics-shift;
     // Растёт, когда приходит другой текст.
     in property <int> lyrics-stamp;
+    // Есть ли пословные тайминги в текущем тексте.
+    in property <bool> has-word-lyrics;
+    // Якорь времени песни для плавной 60/120 fps пословной анимации.
+    out property <float> lyrics-anchor-ms;
+    out property <duration> lyrics-anchor-tick;
+    out property <bool> lyrics-clock-ready;
+    public function sync-lyrics-time(ms: int) {
+        let now = animation-tick();
+        let target = ms * 1.0;
+        if root.lyrics-clock-ready && root.playing && !root.buffering {
+            let est = root.lyrics-anchor-ms + clamp((now - root.lyrics-anchor-tick) / 1ms, 0.0, 350.0);
+            if target < est && est - target <= 80.0 {
+                // При мелком дрейфе назад не откатываем заливку — даём аудио догнать.
+                root.lyrics-anchor-ms = est;
+                root.lyrics-anchor-tick = now + (est - target) * 1ms;
+                return;
+            }
+            if target >= est && target - est <= 40.0 {
+                // Переякоряем тик без рывка вперёд, чтобы не упереться в clamp.
+                root.lyrics-anchor-ms = est;
+                root.lyrics-anchor-tick = now;
+                return;
+            }
+        }
+        root.lyrics-anchor-ms = target;
+        root.lyrics-anchor-tick = now;
+        root.lyrics-clock-ready = true;
+    }
+    pure callback wrap-lyric-line(int, int, float, float, bool) -> LyricWrapped;
     callback toggle();
     callback next();
     callback previous();

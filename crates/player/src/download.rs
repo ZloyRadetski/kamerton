@@ -32,6 +32,11 @@ pub fn download_in_background(store: Arc<Store>, resolver: Arc<dyn StreamResolve
     spawn(store, resolver, Tuning::default(), Duration::from_secs(1));
 }
 
+/// То же, но с уже готовым HTTP-клиентом (например `StreamEngine::media_client`), чтобы не дублировать TLS-хранилище.
+pub fn download_in_background_with_client(store: Arc<Store>, resolver: Arc<dyn StreamResolver>, client: reqwest::Client) {
+    spawn_with_client(store, resolver, client, Tuning::default(), Duration::from_secs(1));
+}
+
 /// `pause` — передышка перед каждым треком, чтобы не частить запросами.
 pub(crate) fn spawn(store: Arc<Store>, resolver: Arc<dyn StreamResolver>, tuning: Tuning, pause: Duration) {
     let client = match http::client(&tuning) {
@@ -41,6 +46,10 @@ pub(crate) fn spawn(store: Arc<Store>, resolver: Arc<dyn StreamResolver>, tuning
             return;
         }
     };
+    spawn_with_client(store, resolver, client, tuning, pause);
+}
+
+fn spawn_with_client(store: Arc<Store>, resolver: Arc<dyn StreamResolver>, client: reqwest::Client, tuning: Tuning, pause: Duration) {
     let app = Handle::current();
     let worker = Arc::new(Worker { store, resolver, client, tuning: Arc::new(tuning), app, pause, offline: AtomicU32::new(0) });
     tokio::spawn(worker.run());
@@ -80,14 +89,22 @@ impl Worker {
                 let worker = self.clone();
                 tasks.spawn(async move { worker.one(job).await });
             }
+            let poll = !tasks.is_empty() || self.store.needs_poll();
             tokio::select! {
                 Some(_) = tasks.join_next() => {}
                 // О ходе загрузки сообщают часто, просыпаться на каждое не нужно.
-                _ = changed.changed() => sleep(Duration::from_millis(200)).await,
-                _ = sleep(Duration::from_secs(3)) => {}
+                res = changed.changed() => {
+                    if res.is_err() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(200)).await;
+                }
+                _ = sleep(Duration::from_secs(3)), if poll => {}
             }
-            let store = self.store.clone();
-            let _ = tokio::task::spawn_blocking(move || store.flush(false)).await;
+            if self.store.is_dirty() {
+                let store = self.store.clone();
+                let _ = tokio::task::spawn_blocking(move || store.flush(false)).await;
+            }
         }
     }
 

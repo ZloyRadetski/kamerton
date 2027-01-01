@@ -13,7 +13,7 @@ pub(crate) mod prefs;
 mod tests;
 
 use crate::i18n::{Catalog, Language};
-use crate::lyrics::timed;
+use crate::lyrics::{timed, word_timed};
 use crate::video::Moving;
 use crate::{
     covers::Registry,
@@ -134,6 +134,8 @@ pub enum Action {
     PlayCard(i32),
     PlayTrack(i32),
     LikeTrack(i32),
+    /// Меню «куда сохранить» для трека из списка (сердечко/плюс в строке).
+    SaveTrack { index: i32, x: f32, y: f32 },
     Menu { index: i32, x: f32, y: f32 },
     CardMenu { key: i32, x: f32, y: f32 },
     PlayAll { shuffle: bool },
@@ -274,7 +276,7 @@ pub enum Msg {
     /// Картинка с этим номером не показалась.
     FilmFailed(u64),
     /// `false` — трек в этом плейлисте уже был.
-    Added(Ticket, Collection, Result<bool>),
+    Added(Ticket, Collection, MediaId, Result<bool>),
     Removed(Ticket, Collection, MediaId, Result<()>),
     /// В каких плейлистах уже есть трек.
     PlaylistsWith(Ticket, MediaId, Result<Vec<MediaId>>),
@@ -318,7 +320,7 @@ pub enum LinkTo {
 
 pub type Sink = Arc<dyn Fn(Msg) + Send + Sync>;
 
-/// Поиск текста во внешнем провайдере (LRCLIB, Karalyr, KuGou, NetEase).
+/// Поиск текста во внешнем провайдере (LRCLIB, SimpMusic, Karalyr, KuGou, NetEase).
 pub type LyricsFinder =
     Arc<dyn Fn(Track, LyricsProvider) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<Lyrics>>> + Send>> + Send + Sync>;
 
@@ -462,47 +464,100 @@ struct Feed {
 const MORE_TRIES: u32 = 8;
 const MORE_WAIT: Duration = Duration::from_secs(2);
 
-/// Идём по включённым провайдерам в выбранном порядке с приоритетом: Live > Обычный > Нет текста.
+/// Текст с отмеченными проигрышами.
+fn paced(mut lyrics: Lyrics) -> Lyrics {
+    crate::lyrics::mark_pauses(&mut lyrics);
+    lyrics
+}
+
+/// Приоритет качества текста: пословный (3) > построчный (2) > обычный (1) > нет текста (0).
+fn lyrics_tier(lyrics: &Lyrics) -> u8 {
+    if word_timed(lyrics) {
+        3
+    } else if timed(lyrics) {
+        2
+    } else if !lyrics.lines.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+async fn query_lyrics_provider(
+    service: Arc<dyn Service>,
+    finder: Option<LyricsFinder>,
+    provider: LyricsProvider,
+    track: Track,
+) -> Result<Option<Lyrics>> {
+    match provider {
+        LyricsProvider::Service => {
+            if service.info().capabilities.lyrics {
+                service.lyrics(&track).await
+            } else {
+                Ok(None)
+            }
+        }
+        other => match finder {
+            Some(find) => find(track, other).await,
+            None => Ok(None),
+        },
+    }
+}
+
+fn spawn_lyrics_queries(
+    service: Arc<dyn Service>,
+    finder: Option<LyricsFinder>,
+    providers: Vec<LyricsProvider>,
+    track: Track,
+) -> tokio::task::JoinSet<(usize, Result<Option<Lyrics>>)> {
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, provider) in providers.into_iter().enumerate() {
+        if provider == LyricsProvider::Service && !service.info().capabilities.lyrics {
+            continue;
+        }
+        if provider != LyricsProvider::Service && finder.is_none() {
+            continue;
+        }
+        let service = service.clone();
+        let finder = finder.clone();
+        let track = track.clone();
+        set.spawn(async move { (idx, query_lyrics_provider(service, finder, provider, track).await) });
+    }
+    set
+}
+
+/// Опрашивает все включённые источники параллельно и возвращает лучший текст:
+/// пословный > построчный > обычный > нет текста (при равенстве — выше в списке источников).
 async fn find_lyrics(
     service: Arc<dyn Service>,
     finder: Option<LyricsFinder>,
     providers: Vec<LyricsProvider>,
     track: Track,
 ) -> Result<Option<Lyrics>> {
-    let mut plain: Option<Lyrics> = None;
+    let mut set = spawn_lyrics_queries(service, finder, providers, track);
+    let mut best: Option<((u8, std::cmp::Reverse<usize>), Lyrics)> = None;
     let mut last_err: Option<Error> = None;
     let mut succeeded = false;
 
-    for provider in providers {
-        let result = match provider {
-            LyricsProvider::Service => {
-                if service.info().capabilities.lyrics {
-                    service.lyrics(&track).await
-                } else {
-                    continue;
+    while let Some(joined) = set.join_next().await {
+        let Ok((idx, result)) = joined else { continue };
+        match result {
+            Ok(Some(lyrics)) => {
+                succeeded = true;
+                let tier = lyrics_tier(&lyrics);
+                if tier > 0 {
+                    let rank = (tier, std::cmp::Reverse(idx));
+                    if best.as_ref().is_none_or(|(cur, _)| rank > *cur) {
+                        best = Some((rank, lyrics));
+                    }
                 }
             }
-            other => {
-                let Some(find) = &finder else { continue };
-                find(track.clone(), other).await
-            }
-        };
-        match result {
-            Ok(Some(lyrics)) if timed(&lyrics) => return Ok(Some(lyrics)),
-            Ok(Some(lyrics)) if !lyrics.lines.is_empty() => {
-                succeeded = true;
-                plain.get_or_insert(lyrics);
-            }
-            Ok(_) => {
-                succeeded = true;
-            }
-            Err(err) => {
-                last_err = Some(err);
-            }
+            Ok(None) => succeeded = true,
+            Err(err) => last_err = Some(err),
         }
     }
 
-    if let Some(lyrics) = plain {
+    if let Some((_, lyrics)) = best {
         return Ok(Some(lyrics));
     }
     if !succeeded
@@ -511,6 +566,89 @@ async fn find_lyrics(
         return Err(err);
     }
     Ok(None)
+}
+
+/// Опрашивает все включённые источники параллельно, сразу отдавая в UI любой найденный текст
+/// и подменяя его при появлении более качественного: пословный > построчный > обычный > нет текста.
+/// При отмене задачи `JoinSet` дропается и немедленно останавливает все незавершённые запросы.
+async fn stream_lyrics(
+    service: Arc<dyn Service>,
+    finder: Option<LyricsFinder>,
+    providers: Vec<LyricsProvider>,
+    track: Track,
+    ticket: Ticket,
+    sink: Sink,
+) {
+    let mut set = spawn_lyrics_queries(service, finder, providers, track);
+    if set.is_empty() {
+        sink(Msg::Lyrics(ticket, Ok(None)));
+        return;
+    }
+
+    let mut best_rank: Option<(u8, std::cmp::Reverse<usize>)> = None;
+    let mut last_err: Option<Error> = None;
+    let mut succeeded = false;
+
+    let mut accept = |idx: usize, result: Result<Option<Lyrics>>, pending: &mut Option<Lyrics>| match result {
+        Ok(Some(lyrics)) => {
+            succeeded = true;
+            let tier = lyrics_tier(&lyrics);
+            if tier > 0 {
+                let rank = (tier, std::cmp::Reverse(idx));
+                if best_rank.is_none_or(|cur| rank > cur) {
+                    best_rank = Some(rank);
+                    *pending = Some(lyrics);
+                }
+            }
+        }
+        Ok(None) => succeeded = true,
+        Err(err) => last_err = Some(err),
+    };
+
+    while let Some(joined) = set.join_next().await {
+        let mut pending: Option<Lyrics> = None;
+        if let Ok((idx, result)) = joined {
+            accept(idx, result, &mut pending);
+        }
+        // Добираем уже готовые ответы из того же тика, чтобы не мигать промежуточным вариантом.
+        while let Some(joined) = set.try_join_next() {
+            if let Ok((idx, result)) = joined {
+                accept(idx, result, &mut pending);
+            }
+        }
+        if let Some(better) = pending {
+            sink(Msg::Lyrics(ticket.clone(), Ok(Some(better))));
+        }
+    }
+
+    if best_rank.is_none() {
+        let final_res = if !succeeded
+            && let Some(err) = last_err
+        {
+            Err(err)
+        } else {
+            Ok(None)
+        };
+        sink(Msg::Lyrics(ticket, final_res));
+    }
+}
+
+/// Обновляет уже показанную копию. Ответ беднее неё (или пустой, или ошибку) не берём:
+/// так бывает, когда лучший источник сейчас недоступен.
+async fn refresh_lyrics(
+    service: Arc<dyn Service>,
+    finder: Option<LyricsFinder>,
+    providers: Vec<LyricsProvider>,
+    track: Track,
+    at_least: u8,
+    ticket: Ticket,
+    sink: Sink,
+) {
+    if let Ok(Some(lyrics)) = find_lyrics(service, finder, providers, track).await
+        && lyrics_tier(&lyrics) >= at_least
+    {
+        sink(Msg::Lyrics(ticket, Ok(Some(lyrics))));
+    }
 }
 
 /// Следующая порция треков. Обрыв сети и просьбу подождать переживаем сами.
@@ -630,6 +768,8 @@ struct MenuState {
     within: Option<Collection>,
     /// Плейлисты, в которых трек уже есть.
     inside: HashSet<MediaId>,
+    /// Порядок недавних плейлистов на момент открытия меню, чтобы список не прыгал при добавлении.
+    recent: Vec<String>,
 }
 
 impl MenuState {
@@ -732,6 +872,8 @@ pub struct Controller {
     likes: HashMap<MediaId, Like>,
     lyrics_of: Option<MediaId>,
     lyrics: Slot<Option<Lyrics>>,
+    /// Идущий опрос провайдеров текста: переключение трека отменяет его сразу.
+    lyrics_task: Option<AbortHandle>,
     film: film::Film,
     menu: Option<MenuState>,
     sort_menu: Option<(f32, f32)>,
@@ -826,6 +968,7 @@ impl Controller {
             likes: HashMap::new(),
             lyrics_of: None,
             lyrics: Slot::default(),
+            lyrics_task: None,
             film: film::Film::default(),
             menu: None,
             sort_menu: None,
@@ -1119,17 +1262,22 @@ impl Controller {
             }
             Msg::LikeSaved(t, id, wanted, result) => self.on_like_saved(t, id, wanted, result),
             Msg::Lyrics(t, result) => {
-                if self.current_ticket(&t) {
-                    self.lyrics.accept(t.seq, result);
+                if self.current_ticket(&t) && self.lyrics.accept(t.seq, result.map(|found| found.map(paced))) {
+                    self.keep_lyrics();
                 }
             }
-            Msg::Added(t, playlist, result) => {
+            Msg::Added(t, playlist, track_id, result) => {
                 if matches!(result, Ok(true)) {
                     self.pages.forget_collection(&playlist.id);
                 }
                 if self.current_ticket(&t) {
                     match result {
                         Ok(added) => {
+                            if let Some(menu) = &mut self.menu
+                                && menu.track().is_some_and(|shown| shown.id == track_id)
+                            {
+                                menu.inside.insert(playlist.id.clone());
+                            }
                             if added {
                                 self.reread_playlist(&playlist);
                             }
@@ -1137,7 +1285,14 @@ impl Controller {
                             let text = self.catalog.fmt(key, &[("title", &playlist.title)]);
                             self.toast(&text);
                         }
-                        Err(error) => self.toast_error(error),
+                        Err(error) => {
+                            if let Some(menu) = &mut self.menu
+                                && menu.track().is_some_and(|shown| shown.id == track_id)
+                            {
+                                menu.inside.remove(&playlist.id);
+                            }
+                            self.toast_error(error);
+                        }
                     }
                 }
             }
@@ -1148,11 +1303,23 @@ impl Controller {
                 if self.current_ticket(&t) {
                     match result {
                         Ok(()) => {
+                            if let Some(menu) = &mut self.menu
+                                && menu.track().is_some_and(|shown| shown.id == track)
+                            {
+                                menu.inside.remove(&playlist.id);
+                            }
                             self.drop_from_playlist(&playlist, &track);
                             let text = self.catalog.fmt("toast-removed-playlist", &[("title", &playlist.title)]);
                             self.toast(&text);
                         }
-                        Err(error) => self.toast_error(error),
+                        Err(error) => {
+                            if let Some(menu) = &mut self.menu
+                                && menu.track().is_some_and(|shown| shown.id == track)
+                            {
+                                menu.inside.insert(playlist.id.clone());
+                            }
+                            self.toast_error(error);
+                        }
                     }
                 }
             }
@@ -1195,7 +1362,7 @@ impl Controller {
                     self.autoplay_req = None;
                     if let Ok(candidates) = result {
                         let mut recent: Vec<MediaId> = self.recent_played.iter().cloned().collect();
-                        for item in &self.player.upcoming {
+                        for item in self.player.upcoming.iter() {
                             recent.push(item.track.id.clone());
                         }
                         let filtered = filter_autoplay(candidates, &self.prefs.blocklist, &recent);
@@ -1254,8 +1421,9 @@ impl Controller {
             && state.closed == self.player.closed
             && state.notice.as_ref().map(|n| n.seq) == self.player.notice.as_ref().map(|n| n.seq)
             && state.current.as_ref().map(|i| i.uid) == self.player.current.as_ref().map(|i| i.uid)
-            && state.upcoming.len() == self.player.upcoming.len()
-            && state.upcoming.iter().zip(&self.player.upcoming).all(|(a, b)| a.uid == b.uid);
+            && (Arc::ptr_eq(&state.upcoming, &self.player.upcoming)
+                || (state.upcoming.len() == self.player.upcoming.len()
+                    && state.upcoming.iter().zip(self.player.upcoming.iter()).all(|(a, b)| a.uid == b.uid)));
         if same_shape && self.top().screen != Screen::Settings {
             self.player = state;
             self.remember_last();
@@ -1383,6 +1551,7 @@ impl Controller {
         self.library_tracks_sort = Sort::default();
         self.sidebar = Slot::default();
         self.likes.clear();
+        self.stop_lyrics();
         self.lyrics_of = None;
         self.lyrics = Slot::default();
         self.menu = None;
@@ -1831,6 +2000,54 @@ impl Controller {
         let Load::Ready(page) = &c.page.load else { return None };
         let ours = page.editable && c.card.id.kind == Kind::Playlist && !is_liked_playlist(&c.card.id);
         (ours && page.tracks.iter().any(|t| t.id == *track)).then(|| c.card.clone())
+    }
+
+    /// Плейлисты, про которые уже известно локально (стек и кэш), что трек в них есть.
+    fn known_playlists_with(&self, track: &MediaId) -> HashSet<MediaId> {
+        let mut inside = HashSet::new();
+        for entry in &self.stack {
+            if let Some(c) = &entry.collection
+                && c.card.id.kind == Kind::Playlist
+                && !is_liked_playlist(&c.card.id)
+                && let Load::Ready(page) = &c.page.load
+                && page.tracks.iter().any(|t| t.id == *track)
+            {
+                inside.insert(c.card.id.clone());
+            }
+        }
+        if let Some(service) = self.active.as_deref()
+            && let Some(Auth::In { account, .. }) = self.auth.get(service)
+        {
+            inside.extend(self.pages.playlists_containing(service, account, track));
+        }
+        inside
+    }
+
+    fn recent_playlists_snapshot(&self) -> Vec<String> {
+        self.active.as_deref().and_then(|s| self.prefs.recent_playlists.get(s)).cloned().unwrap_or_default()
+    }
+
+    fn open_save_menu(&mut self, track: Track, x: f32, y: f32) {
+        let caps = self.capabilities();
+        if !(caps.edit_playlists && caps.library) {
+            return self.toggle_like(track.id);
+        }
+        let within = self.playlist_of(&track.id);
+        let inside = self.known_playlists_with(&track.id);
+        let recent = self.recent_playlists_snapshot();
+        self.menu = Some(MenuState {
+            target: MenuTarget::Track(track),
+            x,
+            y,
+            picking: true,
+            saving: true,
+            playlist_query: String::new(),
+            playlists: Slot::default(),
+            within,
+            inside,
+            recent,
+        });
+        self.act(Action::ChoosePlaylist);
     }
 
     /// В плейлисте прибавилось: обновить его на экране и на диске.
@@ -2571,6 +2788,9 @@ impl Controller {
     /// Текущий трек активного сервиса: спросить сердечко и текст.
     fn track_changed(&mut self) {
         let Some(track) = self.current_track().cloned() else {
+            self.stop_lyrics();
+            self.lyrics_of = None;
+            self.lyrics = Slot::default();
             return;
         };
         if self.recent_played.back() != Some(&track.id) {
@@ -2592,9 +2812,16 @@ impl Controller {
             });
         }
         if self.lyrics_of.as_ref() != Some(&track.id) {
+            self.stop_lyrics();
             self.lyrics_of = Some(track.id.clone());
             self.lyrics = Slot::default();
             self.load_lyrics();
+        }
+    }
+
+    fn stop_lyrics(&mut self) {
+        if let Some(task) = self.lyrics_task.take() {
+            task.abort();
         }
     }
 
@@ -2621,14 +2848,40 @@ impl Controller {
         if !self.can_lyrics() || !self.prefs.words || !self.lyrics.idle() {
             return;
         }
-        if let Some(Some(lyrics)) = self.store().and_then(|s| s.lyrics(&track.id)) {
-            self.lyrics.load = Load::Ready(Some(lyrics));
+        // Копию скачанного трека показываем сразу, но свежий текст всё равно спрашиваем.
+        let saved = self.store().and_then(|s| s.lyrics(&track.id)).flatten().map(paced);
+        self.stop_lyrics();
+        let Some(service) = self.service() else {
+            if saved.is_some() {
+                self.lyrics.load = Load::Ready(saved);
+            }
             return;
+        };
+        let seq = self.next_seq();
+        let ticket = Ticket { service: service.info().id.to_owned(), seq };
+        let (finder, providers, sink) = (self.finder.clone(), self.prefs.enabled_lyrics_providers(), self.sink.clone());
+        self.lyrics.seq = seq;
+        let task = match saved {
+            Some(saved) => {
+                let at_least = lyrics_tier(&saved);
+                self.lyrics.load = Load::Ready(Some(saved));
+                self.runtime.spawn(refresh_lyrics(service, finder, providers, track, at_least, ticket, sink))
+            }
+            None => {
+                self.lyrics.load = Load::Loading;
+                self.runtime.spawn(stream_lyrics(service, finder, providers, track, ticket, sink))
+            }
+        };
+        self.lyrics_task = Some(task.abort_handle());
+    }
+
+    /// Свежий текст скачанного трека остаётся и на случай без сети.
+    fn keep_lyrics(&self) {
+        if let (Some(id), Load::Ready(Some(lyrics)), Some(store)) = (&self.lyrics_of, &self.lyrics.load, self.store())
+            && store.lyrics(id).is_some_and(|saved| saved.as_ref() != Some(lyrics))
+        {
+            store.save_lyrics(id, Some(lyrics));
         }
-        self.lyrics.load = Load::Loading;
-        let (finder, providers) = (self.finder.clone(), self.prefs.enabled_lyrics_providers());
-        self.lyrics.seq =
-            self.request(|s, t| async move { Msg::Lyrics(t, find_lyrics(s, finder, providers, track).await) }).unwrap_or_default();
     }
 
     /// Проверить лайки для списка треков пачкой (или отметить сразу, если это «Любимые треки»).
@@ -2750,7 +3003,7 @@ impl Controller {
             .player
             .upcoming
             .last()
-            .or(self.player.current.as_ref())
+            .or(self.player.current.as_deref())
             .map(|i| i.track.id.clone());
         let Some(seed) = seed else { return };
         if self.active.as_deref() != Some(seed.service.as_str()) || self.autoplay_seed.as_ref() == Some(&seed) {
@@ -2933,12 +3186,20 @@ impl Controller {
                     self.toggle_like(id);
                 }
             }
+            Action::SaveTrack { index, x, y } => {
+                if let Some(track) = usize::try_from(index).ok().and_then(|i| self.visible.get(i)).cloned() {
+                    self.open_save_menu(track, x, y);
+                }
+            }
             Action::Menu { index, x, y } => {
                 if let Some(track) = usize::try_from(index).ok().and_then(|i| self.visible.get(i)).cloned() {
                     let within = self.playlist_of(&track.id);
+                    let inside = self.known_playlists_with(&track.id);
+                    let recent = self.recent_playlists_snapshot();
                     self.menu = Some(MenuState {
-                        inside: within.iter().map(|c| c.id.clone()).collect(),
+                        inside,
                         within,
+                        recent,
                         target: MenuTarget::Track(track),
                         x,
                         y,
@@ -2961,6 +3222,7 @@ impl Controller {
                         playlists: Slot::default(),
                         within: None,
                         inside: HashSet::new(),
+                        recent: Vec::new(),
                     });
                 }
             }
@@ -3097,23 +3359,8 @@ impl Controller {
             }
             Action::Like => self.like(),
             Action::SaveCurrent { x, y } => {
-                let caps = self.capabilities();
-                if !(caps.edit_playlists && caps.library) {
-                    return self.like();
-                }
                 if let Some(track) = self.current_track().cloned() {
-                    self.menu = Some(MenuState {
-                        target: MenuTarget::Track(track),
-                        x,
-                        y,
-                        picking: true,
-                        saving: true,
-                        playlist_query: String::new(),
-                        playlists: Slot::default(),
-                        within: None,
-                        inside: HashSet::new(),
-                    });
-                    self.act(Action::ChoosePlaylist);
+                    self.open_save_menu(track, x, y);
                 }
             }
             Action::Shuffle => self.session.send(Command::SetShuffle(!self.player.shuffle)),
@@ -3170,7 +3417,14 @@ impl Controller {
             Action::ToggleWords => {
                 self.prefs.words = !self.prefs.words;
                 self.save();
-                self.load_lyrics();
+                if self.prefs.words {
+                    self.load_lyrics();
+                } else {
+                    self.stop_lyrics();
+                    if matches!(self.lyrics.load, Load::Loading) {
+                        self.lyrics = Slot::default();
+                    }
+                }
             }
             Action::ToggleClips => {
                 self.prefs.clips = !self.prefs.clips;
@@ -3187,6 +3441,7 @@ impl Controller {
                     && self.prefs.toggle_lyrics_provider(provider)
                 {
                     self.save();
+                    self.stop_lyrics();
                     self.lyrics = Slot::default();
                     self.load_lyrics();
                 }
@@ -3196,6 +3451,7 @@ impl Controller {
                     && self.prefs.move_lyrics_provider(provider, delta)
                 {
                     self.save();
+                    self.stop_lyrics();
                     self.lyrics = Slot::default();
                     self.load_lyrics();
                 }
@@ -3263,7 +3519,11 @@ impl Controller {
                 }
             }
             Action::MenuLike => {
-                if let Some(MenuState { target: MenuTarget::Track(track), .. }) = self.menu.take() {
+                if self.menu.as_ref().is_some_and(|m| m.saving) {
+                    if let Some(id) = self.menu.as_ref().and_then(MenuState::track).map(|t| t.id.clone()) {
+                        self.toggle_like(id);
+                    }
+                } else if let Some(MenuState { target: MenuTarget::Track(track), .. }) = self.menu.take() {
                     self.toggle_like(track.id);
                 }
             }
@@ -3400,26 +3660,37 @@ impl Controller {
                 }
             }
             Action::AddTo(key) => {
-                if let Some(card) = self.cards.get(key).cloned()
-                    && let Some(MenuState { target: MenuTarget::Track(track), inside, .. }) = self.menu.take()
-                {
-                    if inside.contains(&card.id) {
-                        let text = self.catalog.fmt("toast-already-in-playlist", &[("title", &card.title)]);
-                        return self.toast(&text);
-                    }
-                    if let Some(service) = self.active.clone() {
-                        let list = self.prefs.recent_playlists.entry(service).or_default();
-                        let id_str = card.id.to_string();
-                        list.retain(|x| x != &id_str);
-                        list.insert(0, id_str);
-                        list.truncate(10);
-                        self.save();
-                    }
-                    let track = track.id;
-                    self.request(|s, t| async move {
-                        let result = s.add_to_playlist(&card.id, &track).await;
-                        Msg::Added(t, card, result)
+                if let Some(card) = self.cards.get(key).cloned() {
+                    let action = self.menu.as_mut().and_then(|menu| {
+                        let MenuTarget::Track(track) = &menu.target else { return None };
+                        // Меню не закрываем: повторное нажатие убирает трек из плейлиста, новое — добавляет.
+                        let removed = menu.inside.remove(&card.id);
+                        if !removed {
+                            menu.inside.insert(card.id.clone());
+                        }
+                        Some((track.id.clone(), removed))
                     });
+                    if let Some((track, removed)) = action {
+                        if removed {
+                            self.request(|s, t| async move {
+                                let result = s.remove_from_playlist(&card.id, &track).await;
+                                Msg::Removed(t, card, track, result)
+                            });
+                        } else {
+                            if let Some(service) = self.active.clone() {
+                                let list = self.prefs.recent_playlists.entry(service).or_default();
+                                let id_str = card.id.to_string();
+                                list.retain(|x| x != &id_str);
+                                list.insert(0, id_str);
+                                list.truncate(10);
+                                self.save();
+                            }
+                            self.request(|s, t| async move {
+                                let result = s.add_to_playlist(&card.id, &track).await;
+                                Msg::Added(t, card, track, result)
+                            });
+                        }
+                    }
                 }
             }
             Action::MenuRemove => {
@@ -3652,14 +3923,22 @@ impl Controller {
     pub fn position(&self) -> PositionModel {
         let position = if self.player.current.is_some() { self.player.position_now() } else { 0 };
         let progress = self.duration().filter(|&d| d > 0).map_or(0.0, |d| (position as f64 / d as f64) as f32);
+        let shift = i64::from(self.lyrics_shift());
+        let lyrics_time_ms = (position as i64 - shift).clamp(0, i32::MAX as i64) as i32;
         let line = match &self.lyrics.load {
-            Load::Ready(Some(lyrics)) if lyrics.lines.iter().all(|l| l.at_ms.is_some()) => {
-                let shift = i64::from(self.lyrics_shift());
-                lyrics.lines.iter().rposition(|l| l.at_ms.is_some_and(|at| at as i64 + shift <= position as i64)).map_or(-1, |i| i as i32)
+            Load::Ready(Some(lyrics)) if !lyrics.lines.is_empty() && lyrics.lines.iter().all(|l| l.at_ms.is_some()) => {
+                let target = position as i64 - shift;
+                if target < 0 {
+                    -1
+                } else {
+                    let target = target as u64;
+                    let idx = lyrics.lines.partition_point(|l| l.at_ms.unwrap_or(u64::MAX) <= target);
+                    idx.checked_sub(1).map_or(-1, |i| i as i32)
+                }
             }
             _ => -1,
         };
-        PositionModel { progress: progress.min(1.0), position: crate::text::clock(position), line }
+        PositionModel { progress: progress.min(1.0), position: crate::text::clock(position), line, lyrics_time_ms }
     }
 
     /// Нужен ли таймер позиции.

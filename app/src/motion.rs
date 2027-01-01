@@ -211,20 +211,65 @@ fn whole(list: &str) -> Option<&str> {
 }
 
 async fn download(client: &reqwest::Client, folder: &'static Folder, key: u64, side: u32, address: Url) -> Result<Option<Moving>> {
+    use tokio::io::AsyncWriteExt;
+
     let list = get_text(client, address.clone()).await?;
     let Some(best) = variant(&list, side) else { return Ok(None) };
     let fps = RATES.into_iter().min_by_key(|r| r.abs_diff(best.fps)).unwrap_or(30);
     let join = |base: &Url, tail: &str| base.join(tail).ok().and_then(|u| trusted(u.as_str())).ok_or_else(broken);
     let address = join(&address, best.address)?;
     let list = get_text(client, address.clone()).await?;
-    let file = join(&address, whole(&list).ok_or_else(broken)?)?;
-    let bytes = get(client, file, LARGEST).await?;
-    if bytes.get(4..8) != Some(b"ftyp") {
-        return Err(broken());
+    let file_url = join(&address, whole(&list).ok_or_else(broken)?)?;
+
+    // Пишем ролик потоково сразу во временный файл, не держа до 40 МБ в ОЗУ.
+    let answer = client.get(file_url).timeout(Duration::from_secs(90)).send().await.map_err(|_| Error::Offline)?;
+    match answer.status().as_u16() {
+        200 => {}
+        403 | 429 => return Err(Error::RateLimited { retry_after_secs: None }),
+        code => return Err(Error::Other(format!("Apple Music ответил {code}"))),
     }
+    let temp = tokio::task::spawn_blocking(move || folder.prepare_temp())
+        .await
+        .map_err(|_| Error::Other("ролик не сохранился".into()))?
+        .map_err(|_| Error::Other("ролик не сохранился".into()))?;
+
+    let mut answer = answer;
+    let stream_res: Result<u64> = async {
+        let mut out = tokio::fs::File::create(&temp).await.map_err(|_| Error::Other("ролик не сохранился".into()))?;
+        let mut header = Vec::with_capacity(8);
+        let mut total: usize = 0;
+        while let Some(part) = answer.chunk().await.map_err(|_| Error::Offline)? {
+            if total + part.len() > LARGEST {
+                return Err(broken());
+            }
+            if header.len() < 8 {
+                let take = (8 - header.len()).min(part.len());
+                header.extend_from_slice(&part[..take]);
+            }
+            out.write_all(&part).await.map_err(|_| Error::Other("ролик не сохранился".into()))?;
+            total += part.len();
+        }
+        out.flush().await.map_err(|_| Error::Other("ролик не сохранился".into()))?;
+        if header.get(4..8) != Some(b"ftyp") {
+            return Err(broken());
+        }
+        Ok(total as u64)
+    }
+    .await;
+
+    let size = match stream_res {
+        Ok(size) => size,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(err);
+        }
+    };
+
     let name = name(key, side, fps);
     tokio::task::spawn_blocking(move || {
-        folder.write(&name, &bytes, || true);
+        if !folder.commit(&name, &temp, size, || true) {
+            return Ok(None);
+        }
         Ok(folder.find(&name).map(|file| Moving::Cover { file, side, fps }))
     })
     .await

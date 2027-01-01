@@ -18,9 +18,9 @@ const MINUTE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// Неполная страница: часть запросов не удалась, скоро спросим снова.
 const PARTIAL: Duration = MINUTE;
-const MAX_PAGES: usize = 200;
-/// Сколько треков и карточек держим всего: одна страница бывает в тысячи треков.
-const MAX_ITEMS: usize = 20_000;
+const MAX_PAGES: usize = 24;
+/// Сколько треков и карточек держим в ОЗУ: остальное быстро читается с диска.
+const MAX_ITEMS: usize = 2_500;
 
 /// Что за страница.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -172,6 +172,24 @@ impl Pages {
 
     pub fn put(&mut self, key: Key, body: Body, at: SystemTime, partial: bool) {
         self.keep(key, body, at, partial);
+    }
+
+    /// Плейлисты из уже загруженной памяти, в которых лежит этот трек.
+    pub fn playlists_containing(&self, service: &str, account: &str, track: &MediaId) -> Vec<MediaId> {
+        self.map
+            .iter()
+            .filter_map(|(key, stored)| {
+                if key.service != service || key.account != account {
+                    return None;
+                }
+                let What::Collection(id) = &key.what else { return None };
+                if id.kind != Kind::Playlist || is_liked_playlist(id) {
+                    return None;
+                }
+                let Body::Collection(page) = &*stored.body else { return None };
+                page.tracks.iter().any(|t| t.id == *track).then(|| id.clone())
+            })
+            .collect()
     }
 
     /// Та же страница, догруженная дальше: возраст остаётся прежним. Если её успели забыть

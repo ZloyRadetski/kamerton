@@ -5,7 +5,7 @@ mod secrets;
 
 use kamerton_app::Options;
 use kamerton_core::{Backend, downloads::Store};
-use kamerton_player::{StreamEngine, download_in_background};
+use kamerton_player::{StreamEngine, download_in_background, download_in_background_with_client};
 use kamerton_spotify::Spotify;
 use kamerton_ytmusic::YtMusic;
 use std::{
@@ -86,10 +86,13 @@ fn services(dir: &Path) -> Vec<Backend> {
     match YtMusic::new(secrets.clone(), Some(dir.join("ytmusic"))) {
         Ok(service) => {
             let store = Store::open(dir);
-            download_in_background(store.clone(), service.clone());
             let engine = Arc::new(StreamEngine::new(service.clone(), Some(store.clone())));
-            if let Ok(client) = engine.media_client() {
-                service.use_media_client(client);
+            match engine.media_client() {
+                Ok(client) => {
+                    service.use_media_client(client.clone());
+                    download_in_background_with_client(store.clone(), service.clone(), client);
+                }
+                Err(_) => download_in_background(store.clone(), service.clone()),
             }
             list.push(Backend { engine, service, downloads: Some(store) });
         }
@@ -100,7 +103,40 @@ fn services(dir: &Path) -> Vec<Backend> {
     list
 }
 
+/// Когда в машине только NVIDIA, не даём libglvnd загружать рядом Mesa: она ничего не рисует,
+/// а вместе с LLVM занимает около 30 МБ памяти.
+#[cfg(target_os = "linux")]
+fn skip_unused_egl_vendor() {
+    const CHOICE: &str = "__EGL_VENDOR_LIBRARY_FILENAMES";
+    const NVIDIA: &str = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json";
+    let chosen = [CHOICE, "__EGL_VENDOR_LIBRARY_DIRS"].iter().any(|name| std::env::var_os(name).is_some());
+    // Модуль `nvidia` есть только у фирменного драйвера: с nouveau рисует как раз Mesa.
+    if !chosen && Path::new(NVIDIA).exists() && Path::new("/sys/module/nvidia").exists() && only_nvidia_gpu() {
+        // SAFETY: зовётся первым делом в `main`, других потоков ещё нет.
+        unsafe { std::env::set_var(CHOICE, NVIDIA) };
+    }
+}
+
+/// Все видеокарты от NVIDIA. Любую непонятную считаем чужой.
+#[cfg(target_os = "linux")]
+fn only_nvidia_gpu() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else { return false };
+    let mut cards = entries
+        .flatten()
+        // `card0` — видеокарта, `card0-DP-1` — её разъём.
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("card") && !name.contains('-')
+        })
+        .map(|entry| std::fs::read_to_string(entry.path().join("device/vendor")))
+        .peekable();
+    cards.peek().is_some() && cards.all(|vendor| vendor.is_ok_and(|id| id.trim() == "0x10de"))
+}
+
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    skip_unused_egl_vendor();
     let Some(args) = parse() else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);

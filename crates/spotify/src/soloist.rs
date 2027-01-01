@@ -190,7 +190,24 @@ impl Soloist {
         for name in ["ws.addr", "ws.port"] {
             let _ = tokio::fs::remove_file(self.data().join(name)).await;
         }
-        self.spawn(path, &["--cache-size", CACHE_MB, "--ws", "127.0.0.1:0"]).await
+        self.prepare().await?;
+        let mut run = command(path);
+        run.args(["-n", DEVICE_NAME, "--data-dir"])
+            .arg(self.data())
+            .arg("--cache-dir")
+            .arg(self.cache())
+            .args(["--cache-size", CACHE_MB, "--ws", "127.0.0.1:0"]);
+        // Чтобы таскбар и системный микшер видели поток Soloist как поток Kamerton.
+        #[cfg(target_os = "linux")]
+        run.env("PULSE_PROP_OVERRIDE_application.name", "Kamerton")
+            .env("PULSE_PROP_OVERRIDE_application.id", "kamerton")
+            .env("PULSE_PROP_OVERRIDE_application.icon_name", "kamerton")
+            .env("PULSE_PROP_OVERRIDE_media.role", "music")
+            .env(
+                "PIPEWIRE_PROPS",
+                "{ application.name=Kamerton application.id=kamerton application.icon_name=kamerton media.role=music }",
+            );
+        platform::spawn(run).await.map_err(io_error)
     }
 
     pub async fn ws_port(&self) -> Option<u16> {

@@ -41,18 +41,20 @@ impl CloseAction {
 pub enum LyricsProvider {
     Service,
     Lrclib,
+    Simpmusic,
     Karalyr,
     Kugou,
     Netease,
 }
 
 impl LyricsProvider {
-    pub const ALL: [Self; 5] = [Self::Service, Self::Lrclib, Self::Karalyr, Self::Kugou, Self::Netease];
+    pub const ALL: [Self; 6] = [Self::Service, Self::Lrclib, Self::Simpmusic, Self::Karalyr, Self::Kugou, Self::Netease];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Service => "service",
             Self::Lrclib => "lrclib",
+            Self::Simpmusic => "simpmusic",
             Self::Karalyr => "karalyr",
             Self::Kugou => "kugou",
             Self::Netease => "netease",
@@ -63,6 +65,7 @@ impl LyricsProvider {
         match id {
             "service" => Some(Self::Service),
             "lrclib" => Some(Self::Lrclib),
+            "simpmusic" => Some(Self::Simpmusic),
             "karalyr" => Some(Self::Karalyr),
             "kugou" => Some(Self::Kugou),
             "netease" => Some(Self::Netease),
@@ -373,15 +376,16 @@ mod tests {
             vec![
                 LyricsProviderPref { id: LyricsProvider::Service, enabled: true },
                 LyricsProviderPref { id: LyricsProvider::Lrclib, enabled: true },
+                LyricsProviderPref { id: LyricsProvider::Simpmusic, enabled: true },
                 LyricsProviderPref { id: LyricsProvider::Karalyr, enabled: true },
                 LyricsProviderPref { id: LyricsProvider::Kugou, enabled: true },
                 LyricsProviderPref { id: LyricsProvider::Netease, enabled: false },
             ]
         );
 
-        // Неизвестные/удалённые провайдеры (например, simpmusic) игнорируются без потери настроек.
+        // Неизвестные/удалённые провайдеры игнорируются без потери настроек.
         let mut partial: Prefs = serde_json::from_str(
-            r#"{"lyrics_providers":[{"id":"lrclib","enabled":true},{"id":"lrclib","enabled":false},{"id":"simpmusic","enabled":true},{"id":"kugou","enabled":false}]}"#,
+            r#"{"lyrics_providers":[{"id":"lrclib","enabled":true},{"id":"lrclib","enabled":false},{"id":"removed_provider","enabled":true},{"id":"kugou","enabled":false}]}"#,
         )
         .unwrap();
         partial.normalize();
@@ -391,6 +395,7 @@ mod tests {
                 (LyricsProvider::Lrclib, true),
                 (LyricsProvider::Kugou, false),
                 (LyricsProvider::Service, true),
+                (LyricsProvider::Simpmusic, true),
                 (LyricsProvider::Karalyr, true),
                 (LyricsProvider::Netease, true),
             ]
@@ -438,7 +443,13 @@ mod tests {
         assert!(prefs.toggle_lyrics_provider(LyricsProvider::Netease));
         assert_eq!(
             prefs.enabled_lyrics_providers(),
-            vec![LyricsProvider::Lrclib, LyricsProvider::Service, LyricsProvider::Karalyr, LyricsProvider::Kugou]
+            vec![
+                LyricsProvider::Lrclib,
+                LyricsProvider::Service,
+                LyricsProvider::Simpmusic,
+                LyricsProvider::Karalyr,
+                LyricsProvider::Kugou
+            ]
         );
     }
 

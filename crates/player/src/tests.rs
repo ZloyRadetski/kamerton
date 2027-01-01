@@ -3,13 +3,12 @@
 use crate::{
     StreamEngine,
     http::Tuning,
-    output::{Format, Output},
+    output::{Format, Opened, Output, VolumeCallback, VolumeControl},
     render::Lease,
 };
 use async_trait::async_trait;
 use kamerton_core::{Artwork, AudioStream, Engine, EngineEvent, Error, Kind, MediaId, Result, StreamResolver, Track, Transitions, downloads::*};
 use std::{
-    any::Any,
     collections::HashMap,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -36,6 +35,19 @@ struct Device {
     closed: AtomicUsize,
     fail: AtomicBool,
     broken: Mutex<Option<Arc<AtomicBool>>>,
+    /// Имитация серверной громкости (PulseAudio/PipeWire).
+    managed_volume: AtomicBool,
+    opened_volumes: Mutex<Vec<f32>>,
+    pushed_volumes: Mutex<Vec<f32>>,
+    on_volume: Mutex<Option<VolumeCallback>>,
+}
+
+struct FakeVolumeControl(Arc<Device>);
+
+impl VolumeControl for FakeVolumeControl {
+    fn set_volume(&self, volume: f32) {
+        self.0.pushed_volumes.lock().unwrap().push(volume);
+    }
 }
 
 struct FakeOutput(Arc<Device>);
@@ -55,16 +67,19 @@ impl Drop for FakeStream {
 }
 
 impl Output for FakeOutput {
-    fn open(&self, mut lease: Lease, broken: Arc<AtomicBool>) -> Result<(Box<dyn Any>, Format)> {
+    fn open(&self, mut lease: Lease, broken: Arc<AtomicBool>, initial_volume: f32, on_volume: VolumeCallback) -> Result<Opened> {
         let device = self.0.clone();
         if device.fail.load(SeqCst) {
             return Err(Error::Other("нет устройства".into()));
         }
         device.opened.fetch_add(1, SeqCst);
+        device.opened_volumes.lock().unwrap().push(initial_volume);
         *device.broken.lock().unwrap() = Some(broken);
+        *device.on_volume.lock().unwrap() = Some(on_volume);
         lease.renderer().configure(RATE, 2);
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let volume = device.managed_volume.load(SeqCst).then(|| Arc::new(FakeVolumeControl(device.clone())) as Arc<dyn VolumeControl>);
         let thread = thread::spawn(move || {
             let mut buffer = vec![0.0; 480 * SPEED * 2];
             while !flag.load(SeqCst) {
@@ -74,7 +89,7 @@ impl Output for FakeOutput {
             }
             device.closed.fetch_add(1, SeqCst);
         });
-        Ok((Box::new(FakeStream { stop, thread: Some(thread) }), Format { rate: RATE, channels: 2 }))
+        Ok(Opened { stream: Box::new(FakeStream { stop, thread: Some(thread) }), format: Format { rate: RATE, channels: 2 }, volume })
     }
 }
 
@@ -1002,4 +1017,56 @@ async fn pause_seek_and_load_work_during_a_crossfade() {
     rig.device.heard.lock().unwrap().clear();
     rig.reach("c.wav", 1_500).await;
     assert!(rig.device.heard.lock().unwrap().iter().all(|s| (*s - 0.125).abs() < 0.001), "играет только выбранный");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn server_managed_volume_syncs_both_ways_without_double_attenuation() {
+    let server = Server::start();
+    server.add("a.wav", wav(4.0, 0.5));
+    let resolver = Arc::new(Resolver {
+        server: server.clone(),
+        calls: AtomicUsize::new(0),
+        hang: AtomicBool::new(false),
+        error: Mutex::new(None),
+    });
+    let device = Arc::new(Device::default());
+    device.managed_volume.store(true, SeqCst);
+    let engine = StreamEngine::with_output(resolver, Arc::new(FakeOutput(device.clone())), tuning(), None);
+    let mut events = engine.events();
+
+    // Громкость, заданная до активации, сразу передаётся при открытии потока.
+    engine.set_volume(0.4).await.unwrap();
+    engine.activate().await.unwrap();
+    assert_eq!(*device.opened_volumes.lock().unwrap(), [0.4]);
+
+    // Внутренний ползунок отправляет громкость на сервер, а программный gain остаётся 1.0.
+    engine.set_volume(0.25).await.unwrap();
+    assert_eq!(*device.pushed_volumes.lock().unwrap(), [0.25]);
+    engine.load(&track("a.wav"), 0, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let peak = device.heard.lock().unwrap().iter().copied().fold(0.0f32, f32::max);
+    assert!((peak - 0.5).abs() < 0.02, "при серверной громкости двойного ослабления быть не должно, peak={peak}");
+
+    // Внешнее изменение (скролл на таскбаре) приходит событием и сохраняется для переоткрытия потока.
+    let pushed_before = device.pushed_volumes.lock().unwrap().len();
+    let cb = device.on_volume.lock().unwrap().clone().expect("callback");
+    cb(0.65);
+    let got = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(EngineEvent::VolumeChanged(v)) = events.recv().await {
+                break v;
+            }
+        }
+    })
+    .await
+    .expect("событие VolumeChanged");
+    assert!((got - 0.65).abs() < 1e-5);
+    assert_eq!(device.pushed_volumes.lock().unwrap().len(), pushed_before, "внешняя смена не должна эхом уходить обратно");
+
+    // После обрыва устройство переоткрывается уже с новой внешней громкостью.
+    device.broken.lock().unwrap().as_ref().unwrap().store(true, SeqCst);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(device.opened_volumes.lock().unwrap().last().copied(), Some(0.65));
+
+    engine.release().await.unwrap();
 }

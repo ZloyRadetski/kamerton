@@ -10,7 +10,7 @@ use jni::{
     sys::{jint, jlong},
 };
 use kamerton_core::{Backend, Command, Error, PlayerState, Result, SecretStore, SessionHandle, downloads::Store};
-use kamerton_player::{StreamEngine, download_in_background};
+use kamerton_player::{StreamEngine, download_in_background, download_in_background_with_client};
 use kamerton_ytmusic::{LoginWindow, YtMusic};
 use slint::{
     ComponentHandle, Timer, Weak,
@@ -92,10 +92,13 @@ fn services(dir: &Path) -> Vec<Backend> {
     match YtMusic::with_login_window(Arc::new(Secrets), Some(dir.join("ytmusic")), window) {
         Ok(service) => {
             let store = Store::open(dir);
-            download_in_background(store.clone(), service.clone());
             let engine = Arc::new(StreamEngine::new(service.clone(), Some(store.clone())));
-            if let Ok(client) = engine.media_client() {
-                service.use_media_client(client);
+            match engine.media_client() {
+                Ok(client) => {
+                    service.use_media_client(client.clone());
+                    download_in_background_with_client(store.clone(), service.clone(), client);
+                }
+                Err(_) => download_in_background(store.clone(), service.clone()),
             }
             vec![Backend { engine, service, downloads: Some(store) }]
         }

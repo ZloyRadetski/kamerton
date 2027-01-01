@@ -258,10 +258,21 @@ component PageList inherits ListView {
     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
     property <int> request: Page.scroll-request;
     changed request => { self.content-y = -Page.scroll-target; }
-    changed content-y => { Page.scrolled(-self.content-y); }
-    init => { self.content-y = -Page.scroll-target; }
+    in property <length> bleed-side;
+    in property <length> bleed-top;
+    callback moved(length);
+    changed content-y => {
+        Page.scrolled(-self.content-y);
+        root.moved(-self.content-y);
+    }
+    init => {
+        self.content-y = -Page.scroll-target;
+        root.moved(-self.content-y);
+    }
     for item in Page.rows: RowView {
         item: item;
+        bleed-side: root.bleed-side;
+        bleed-top: root.bleed-top;
     }
 }
 
@@ -282,7 +293,7 @@ component Skeleton inherits Rectangle {
             y: 0;
             width: parent.art;
             height: parent.art;
-            border-radius: 20px;
+            border-radius: Page.round-head ? self.width / 2 : 20px;
             background: Theme.panel;
         }
         for part[i] in [0.8, 0.45]: Rectangle {
@@ -586,6 +597,13 @@ export component MainView inherits Rectangle {
     changed landed => {
         if root.landed { Flight.stop(); }
     }
+    // Страница с шапкой занимает всё место до краёв окна, чтобы цвет обложки начинался от самого верха.
+    // Кнопка «назад» тогда лежит поверх списка.
+    private property <bool> bleed: Nav.screen == Screen.collection && Page.status == PageStatus.ready
+        && Page.rows.length > 0 && Page.rows[0].kind == RowKind.header;
+    // Поля вокруг этого вида на компьютере, см. app.slint.
+    private property <length> edge: root.bleed && Nav.wide ? 16px : 0px;
+    private property <length> scrolled;
     VerticalLayout {
         x: root.inner ? 0px : root.shift-x;
         y: root.inner ? 0px : root.shift-y;
@@ -628,34 +646,54 @@ export component MainView inherits Rectangle {
             act => { Page.queue-clear(); }
         }
         if Nav.screen == Screen.devices: BackHeader { title: Strings.nav-devices; }
-        if Nav.screen == Screen.collection: BackHeader { }
+        if Nav.screen == Screen.collection && !root.bleed: BackHeader { }
 
         Rectangle {
             vertical-stretch: 1;
-            clip: true;
+            clip: !root.bleed;
             if root.paged && Page.status == PageStatus.ready: page-hover := TouchArea {
                 private property <float> shown;
                 animate shown { duration: 240ms; easing: ease-out; }
                 init => { self.shown = 1.0; }
-                x: root.inner ? root.shift-x : 0px;
-                y: root.inner ? root.shift-y : 0px;
-                width: parent.width;
-                height: parent.height;
+                x: (root.inner ? root.shift-x : 0px) - root.edge;
+                y: (root.inner ? root.shift-y : 0px) - root.edge;
+                width: parent.width + 2 * root.edge;
+                height: parent.height + root.edge;
                 // Заготовку сменяет готовый список; во время перехода проявляется вся страница.
                 opacity: Nav.turning ? (root.inner ? Nav.turn-fade : 1.0) : self.shown;
                 page-list := PageList {
                     width: parent.width;
                     height: parent.height;
+                    bleed-side: root.edge;
+                    bleed-top: root.bleed ? root.edge + 60px : 0px;
+                    moved(y) => { root.scrolled = y; }
                 }
                 ScrollThumb {
                     x: parent.width - self.width;
-                    y: 0;
+                    y: root.bleed ? root.edge + 60px : 0px;
+                    height: parent.height - self.y;
+                    page: page-list.height;
                     offset: page-list.content-y;
                     content-length: page-list.content-height;
                     draggable: Nav.wide;
                     near: page-hover.has-hover;
                     scroll-to(y) => { page-list.content-y = y; }
                 }
+            }
+            // При прокрутке под кнопкой «назад» проступает фон, чтобы строки не лезли под неё.
+            if root.bleed: Rectangle {
+                x: -root.edge;
+                y: -root.edge;
+                width: parent.width + 2 * root.edge;
+                height: root.edge + 60px;
+                background: Theme.bg;
+                opacity: clamp(root.scrolled / 60px, 0, 1);
+                TouchArea { enabled: root.scrolled > 30px; }
+            }
+            if root.bleed: BackHeader {
+                x: 0;
+                y: 0;
+                width: parent.width;
             }
             if root.paged && Page.status == PageStatus.loading: Skeleton { }
             if root.paged && (Page.status == PageStatus.offline || Page.status == PageStatus.error

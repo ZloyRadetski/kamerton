@@ -109,9 +109,13 @@ fn fitting<'a>(songs: &'a [Song], track: &Track) -> Vec<&'a Song> {
 fn lines(text: &str) -> Vec<LyricLine> {
     let mut lines = synced(text);
     if lines.is_empty() {
-        lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| LyricLine { at_ms: None, text: l.into() }).collect();
+        lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(LyricLine::plain).collect();
     }
     lines.retain(|l| !service_line(&l.text));
+    // Одни отметки проигрышей — это не текст.
+    if lines.iter().all(|l| l.text.is_empty()) {
+        lines.clear();
+    }
     if lines.iter().any(|l| l.text.contains(NO_WORDS)) {
         lines.clear();
     }
@@ -164,7 +168,7 @@ mod tests {
     #[test]
     fn credits_and_wordless_songs_are_dropped() {
         let text = "{\"t\":0,\"c\":[{\"tx\":\"作词: \"}]}\n[00:00.000] 作词 : Кино\n[00:15.307]\n[00:46.807]Тёплое место";
-        assert_eq!(lines(text), [LyricLine { at_ms: Some(46_807), text: "Тёплое место".into() }]);
+        assert_eq!(lines(text), [LyricLine::timed(15_307, ""), LyricLine::timed(46_807, "Тёплое место")]);
         assert!(lines("[00:00.000] 作曲 : X\n[00:05.00]纯音乐，请欣赏").is_empty());
         assert_eq!(lines("Раз\n\nДва").len(), 2);
     }

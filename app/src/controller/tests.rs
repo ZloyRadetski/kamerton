@@ -590,7 +590,8 @@ fn save_button_offers_likes_and_playlists() {
     assert!(menu.saving && menu.picking && menu.can_like && !menu.liked);
     rig.ui(Action::MenuLike);
     let model = rig.settle(PAUSE);
-    assert!(model.player.liked && !model.menu.open);
+    // В режиме сохранения меню не закрывается, чтобы можно было добавить трек ещё и в плейлисты.
+    assert!(model.player.liked && model.menu.open && model.menu.liked);
 }
 
 #[test]
@@ -674,7 +675,7 @@ fn titles(model: &Model) -> Vec<&str> {
 
 fn queue(rig: &Rig) -> Vec<String> {
     let p = &rig.controller.player;
-    p.current.iter().chain(p.upcoming.iter()).map(|i| i.track.title.clone()).collect()
+    p.current.as_deref().into_iter().chain(p.upcoming.iter()).map(|i| i.track.title.clone()).collect()
 }
 
 /// Главная, на ней плейлист, он открыт.
@@ -944,7 +945,7 @@ fn lyrics_come_from_shared_base_when_service_has_none() {
     let a = Fake::new("a", "A", true);
     let finder: LyricsFinder = Arc::new(|track, _| {
         Box::pin(async move {
-            let lines = vec![LyricLine { at_ms: Some(0), text: format!("слова {}", track.title) }];
+            let lines = vec![LyricLine::timed(0, format!("слова {}", track.title))];
             Ok(Some(Lyrics { lines, source: "база".into() }))
         })
     });
@@ -952,7 +953,8 @@ fn lyrics_come_from_shared_base_when_service_has_none() {
     rig.until("вход", |m| hero(m).is_some());
     rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
     let model = rig.until("текст", |m| m.player.lyrics_state == LyricsState::Synced);
-    assert_eq!((model.player.lyrics, model.player.lyrics_source), (vec!["слова песня".to_owned()], "база".into()));
+    let texts: Vec<_> = model.player.lyrics_lines.iter().map(|l| l.text.clone()).collect();
+    assert_eq!((texts, model.player.lyrics_source), (vec!["слова песня".to_owned()], "база".into()));
 }
 
 #[test]
@@ -961,7 +963,7 @@ fn lyrics_shift_moves_lines_and_is_kept_per_source() {
     let finder: LyricsFinder = Arc::new(|_, provider| {
         Box::pin(async move {
             let source = provider.as_str().to_owned();
-            let line = |at_ms, text: &str| LyricLine { at_ms: Some(at_ms), text: text.into() };
+            let line = |at_ms, text: &str| LyricLine::timed(at_ms, text);
             let found = matches!(provider, LyricsProvider::Kugou | LyricsProvider::Netease);
             Ok(found.then(|| Lyrics { lines: vec![line(0, "раз"), line(600_000, "два")], source }))
         })
@@ -1000,14 +1002,15 @@ fn lyrics_priority_live_over_plain_and_configurable_order() {
         Box::pin(async move {
             match provider {
                 LyricsProvider::Lrclib => {
-                    Ok(Some(Lyrics { lines: vec![LyricLine { at_ms: None, text: "plain lrc".into() }], source: "LRCLIB".into() }))
+                    Ok(Some(Lyrics { lines: vec![LyricLine::plain("plain lrc")], source: "LRCLIB".into() }))
                 }
+                LyricsProvider::Simpmusic => Ok(None),
                 LyricsProvider::Karalyr => Ok(None),
                 LyricsProvider::Kugou => {
-                    Ok(Some(Lyrics { lines: vec![LyricLine { at_ms: Some(1500), text: "live kugou".into() }], source: "KuGou".into() }))
+                    Ok(Some(Lyrics { lines: vec![LyricLine::timed(1500, "live kugou")], source: "KuGou".into() }))
                 }
                 LyricsProvider::Netease => {
-                    Ok(Some(Lyrics { lines: vec![LyricLine { at_ms: Some(2000), text: "live netease".into() }], source: "NetEase".into() }))
+                    Ok(Some(Lyrics { lines: vec![LyricLine::timed(2000, "live netease")], source: "NetEase".into() }))
                 }
                 LyricsProvider::Service => Ok(None),
             }
@@ -1035,7 +1038,130 @@ fn lyrics_priority_live_over_plain_and_configurable_order() {
     // Выключаем и LRCLIB → текста нет.
     rig.ui(Action::ToggleLyricsProvider("lrclib".into()));
     let model = rig.until("нет текста", |m| m.player.lyrics_state == LyricsState::Missing);
-    assert!(model.player.lyrics.is_empty());
+    assert!(model.player.lyrics_lines.is_empty());
+}
+
+#[test]
+fn lyrics_queries_all_providers_and_upgrades_plain_to_synced_to_word() {
+    use kamerton_core::LyricWord;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let a = Fake::new("a", "A", true);
+    let allow_synced = Arc::new(Notify::new());
+    let allow_word = Arc::new(Notify::new());
+    let called = Arc::new(AtomicUsize::new(0));
+
+    let (s1, w1, c1) = (allow_synced.clone(), allow_word.clone(), called.clone());
+    let finder: LyricsFinder = Arc::new(move |_track, provider| {
+        let (s, w, c) = (s1.clone(), w1.clone(), c1.clone());
+        Box::pin(async move {
+            c.fetch_add(1, Ordering::SeqCst);
+            match provider {
+                LyricsProvider::Lrclib => {
+                    Ok(Some(Lyrics { lines: vec![LyricLine::plain("обычный текст")], source: "LRCLIB".into() }))
+                }
+                LyricsProvider::Kugou => {
+                    s.notified().await;
+                    Ok(Some(Lyrics { lines: vec![LyricLine::timed(1_000, "построчный")], source: "KuGou".into() }))
+                }
+                LyricsProvider::Simpmusic => {
+                    w.notified().await;
+                    Ok(Some(Lyrics {
+                        lines: vec![LyricLine {
+                            at_ms: Some(1_000),
+                            text: "пословный текст".into(),
+                            words: vec![
+                                LyricWord { at_ms: 1_000, end_ms: Some(1_400), text: "пословный".into(), join_next: false },
+                                LyricWord { at_ms: 1_400, end_ms: Some(1_900), text: "текст".into(), join_next: false },
+                            ],
+                        }],
+                        source: "SimpMusic".into(),
+                    }))
+                }
+                _ => Ok(None),
+            }
+        })
+    });
+
+    let mut rig = Rig::with_finder(&[&a], Some(finder));
+    rig.until("вход", |m| hero(m).is_some());
+    rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
+
+    // 1. Сначала сразу отдаётся обычный текст из LRCLIB.
+    let model = rig.until("обычный текст", |m| m.player.lyrics_state == LyricsState::Plain);
+    assert_eq!(model.player.lyrics_source, "LRCLIB");
+
+    // 2. В процессе поиска приходит построчный текст — подменяет обычный.
+    allow_synced.notify_one();
+    let model = rig.until("построчный текст", |m| m.player.lyrics_state == LyricsState::Synced && m.player.lyrics_source == "KuGou");
+    assert!(model.player.lyrics_lines[0].words.is_empty());
+
+    // 3. Приходит пословный текст — подменяет построчный.
+    allow_word.notify_one();
+    let model = rig.until("пословный текст", |m| m.player.lyrics_source == "SimpMusic");
+    assert_eq!(model.player.lyrics_state, LyricsState::Synced);
+    assert_eq!(model.player.lyrics_lines[0].words.len(), 2);
+    // Опрошены все 5 внешних провайдеров (Service пропускается, т.к. у Fake нет capabilities.lyrics).
+    assert_eq!(called.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn lyrics_search_aborts_pending_providers_when_track_changes() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelGuard(Arc<AtomicBool>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let a = Fake::new("a", "A", true);
+    let started = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(AtomicBool::new(false));
+
+    let (st, cn) = (started.clone(), cancelled.clone());
+    let finder: LyricsFinder = Arc::new(move |track, provider| {
+        let (st, cn) = (st.clone(), cn.clone());
+        Box::pin(async move {
+            if track.title == "первый" && provider == LyricsProvider::Simpmusic {
+                let _guard = CancelGuard(cn);
+                st.store(true, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+            if track.title == "второй" && provider == LyricsProvider::Lrclib {
+                return Ok(Some(Lyrics { lines: vec![LyricLine::timed(0, "второй текст")], source: "LRCLIB".into() }));
+            }
+            Ok(None)
+        })
+    });
+
+    let mut rig = Rig::with_finder(&[&a], Some(finder));
+    rig.until("вход", |m| hero(m).is_some());
+    rig.controller.play("Тест".into(), vec![a.track("первый"), a.track("второй")], 0, None, None);
+    rig.until("первый трек играет", |m| m.player.title == "первый");
+
+    // Ждём, пока зависший провайдер для первого трека реально стартует.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !started.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "провайдер не запустился");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!cancelled.load(Ordering::SeqCst));
+
+    // Пользователь перелистывает трек — незавершённый опрос первого трека должен остановиться.
+    rig.ui(Action::Next);
+    let model = rig.until("текст второго", |m| {
+        m.player.title == "второй" && m.player.lyrics_lines.len() == 1 && m.player.lyrics_lines[0].text == "второй текст"
+    });
+    assert_eq!(model.player.lyrics_source, "LRCLIB");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !cancelled.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "запрос первого трека не был отменён при перелистывании");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 #[test]
@@ -1565,6 +1691,44 @@ fn downloads_open_without_network() {
     rig.until("играет", |m| m.player.has_track && m.player.playing);
 }
 
+#[test]
+fn saved_lyrics_give_way_to_fresh_ones_but_not_to_poorer() {
+    let dir = Dir::new("fresh-lyrics");
+    let (a, _, store) = with_store(&dir);
+    store.configure(|c| c.enabled = true);
+    let id = a.track("1").id;
+    let text = |source: &str, at_ms: Option<u64>| {
+        let line = match at_ms {
+            Some(at) => LyricLine::timed(at, source.to_owned()),
+            None => LyricLine::plain(source),
+        };
+        Lyrics { lines: vec![line], source: source.to_owned() }
+    };
+    let online = Arc::new(Mutex::new(text("новый", Some(0))));
+    let answer = online.clone();
+    let finder: LyricsFinder = Arc::new(move |_, _| {
+        let found = answer.lock().unwrap().clone();
+        Box::pin(async move { Ok(Some(found)) })
+    });
+    let mut rig = Rig::with_finder(&[&a], Some(finder));
+    rig.until("вход", |m| hero(m).is_some());
+    store.add([a.track("1")], kamerton_core::downloads::Owner::Manual);
+    finish(&store);
+    store.save_lyrics(&id, Some(&text("старый", Some(0))));
+
+    rig.controller.play("Тест".into(), vec![a.track("1")], 0, None, None);
+    rig.until("свежий текст", |m| m.player.lyrics_source == "новый");
+    assert_eq!(store.lyrics(&id), Some(Some(text("новый", Some(0)))));
+
+    *online.lock().unwrap() = text("без времени", None);
+    rig.controller.play("Тест".into(), vec![a.track("2")], 0, None, None);
+    rig.until("другой трек", |m| m.player.lyrics_source == "без времени");
+    rig.controller.play("Тест".into(), vec![a.track("1")], 0, None, None);
+    rig.settle(PAUSE);
+    assert_eq!(rig.controller.model().player.lyrics_source, "новый");
+    assert_eq!(store.lyrics(&id), Some(Some(text("новый", Some(0)))));
+}
+
 /// Открыть карточку с главной.
 fn open_hero(rig: &mut Rig) {
     rig.ui(Action::Go(Screen::Home));
@@ -1645,7 +1809,7 @@ fn changed_playlist_is_forgotten() {
     // Пока плейлист закрыт, перечитывать его незачем: возьмём заново, когда откроют.
     rig.ui(Action::Back);
     let ticket = Ticket { service: "a".into(), seq: 0 };
-    rig.controller.handle(Msg::Added(ticket, playlist, Ok(true)));
+    rig.controller.handle(Msg::Added(ticket, playlist, a.track("1").id, Ok(true)));
     open_hero(&mut rig);
     rig.until("заново", |m| titles(m) == ["1", "2"]);
     assert_eq!(count(&a.calls.open), 2);
@@ -1666,23 +1830,43 @@ fn picker_marks_playlists_that_have_the_track() {
 
     let list = pick(&mut rig, 1);
     assert_eq!(list.iter().filter(|c| c.added).map(|c| c.title.as_str()).collect::<Vec<_>>(), ["Мой"]);
-    // Про этот плейлист всё известно заранее: сервис не трогаем.
+    // Нажатие на уже отмеченный плейлист убирает трек из него, снимает галочку и не закрывает меню.
     rig.ui(Action::AddTo(key(&list, "Мой")));
-    let toast = rig.settle(PAUSE).toast;
-    assert!(toast.text.contains("Уже в «Мой»") && toast.error.is_none(), "{toast:?}");
-    assert!(a.added.lock().unwrap().is_empty());
+    let model = rig.until("убран", |m| m.toast.text.contains("Убрано из «Мой»"));
+    assert!(model.menu.open);
+    assert!(!model.menu.playlists.iter().find(|c| c.title == "Мой").unwrap().added);
+    assert_eq!(*a.removed.lock().unwrap(), [("my".to_owned(), "2".to_owned())]);
 
-    // Здесь трек есть, но узнаём об этом только из ответа: это тоже не ошибка.
-    let list = pick(&mut rig, 1);
+    // Здесь трек есть, но узнаём об этом только из ответа: меню всё ещё открыто, галочка появляется.
     rig.ui(Action::AddTo(key(&list, "Другой")));
-    let toast = rig.until("ответ", |m| m.toast.text.contains("Другой")).toast;
-    assert!(toast.text.contains("Уже в") && toast.error.is_none(), "{toast:?}");
+    let model = rig.until("ответ", |m| m.toast.text.contains("Другой"));
+    assert!(model.toast.text.contains("Уже в") && model.toast.error.is_none(), "{:?}", model.toast);
+    assert!(model.menu.open);
+    assert!(model.menu.playlists.iter().find(|c| c.title == "Другой").unwrap().added);
     assert_eq!(*a.added.lock().unwrap(), [("other".to_owned(), "2".to_owned())]);
 
-    let list = pick(&mut rig, 0);
-    assert!(list.iter().all(|c| !c.added));
+    // При ошибке удаления галочка возвращается на место.
+    a.like_fails.store(true, Ordering::SeqCst);
+    rig.ui(Action::AddTo(key(&list, "Другой")));
+    let model = rig.until("ошибка удаления", |m| m.toast.error.is_some());
+    assert!(model.menu.open);
+    assert!(model.menu.playlists.iter().find(|c| c.title == "Другой").unwrap().added);
+    a.like_fails.store(false, Ordering::SeqCst);
+
+    // Кнопка сохранения на строке трека открывает то же меню и позволяет добавить в несколько плейлистов подряд.
+    rig.ui(Action::MenuClose);
+    rig.ui(Action::SaveTrack { index: 0, x: 0.0, y: 0.0 });
+    let model = rig.until("плейлисты строки", |m| m.menu.open && m.menu.saving && m.menu.playlists.len() == 2);
+    let list = rig.settle(PAUSE).menu.playlists;
+    assert!(model.menu.can_like && list.iter().all(|c| !c.added));
     rig.ui(Action::AddTo(key(&list, "Мой")));
-    rig.until("добавлен", |m| m.toast.text.contains("Добавлено в «Мой»"));
+    let after_first = rig.until("добавлен", |m| m.toast.text.contains("Добавлено в «Мой»"));
+    assert!(after_first.menu.open, "меню не закрывается после добавления в первый плейлист");
+    assert!(after_first.menu.playlists.iter().find(|c| c.title == "Мой").unwrap().added);
+    rig.ui(Action::AddTo(key(&list, "Другой")));
+    let after_second = rig.until("добавлен во второй", |m| m.toast.text.contains("Другой"));
+    assert!(after_second.menu.open);
+    assert!(after_second.menu.playlists.iter().all(|c| c.added));
 }
 
 #[test]

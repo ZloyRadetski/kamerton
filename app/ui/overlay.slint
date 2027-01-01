@@ -12,6 +12,7 @@ component Item inherits Press {
     in property <string> icon;
     in property <bool> filled;
     in property <color> icon-color: #ffffff;
+    in property <color> title-color: Theme.text;
     label: root.title;
     height: 48px;
     border-radius: 12px;
@@ -26,7 +27,7 @@ component Item inherits Press {
         x: 46px;
         width: parent.width - self.x - 8px;
         text: root.title;
-        color: Theme.text;
+        color: root.title-color;
         font-size: 15px;
         font-weight: 600;
         vertical-alignment: center;
@@ -218,6 +219,7 @@ component MenuItems inherits VerticalLayout {
                 title: playlist.title;
                 icon: playlist.added ? Icons.check : Icons.plus;
                 icon-color: playlist.added ? Theme.accent : #ffffff;
+                title-color: playlist.added ? Theme.accent : Theme.text;
                 label: playlist.added ? playlist.title + ", " + Strings.menu-already-added : playlist.title;
                 clicked => { Menu.add-to(playlist.key); }
             }

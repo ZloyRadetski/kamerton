@@ -9,10 +9,12 @@ mod engine;
 mod http;
 mod mp4;
 mod output;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod render;
 mod resample;
 #[cfg(test)]
 mod tests;
 
-pub use download::download_in_background;
+pub use download::{download_in_background, download_in_background_with_client};
 pub use engine::StreamEngine;

@@ -4,7 +4,7 @@
 use crate::{
     decode::Pipe,
     http::{self, Origin, Tuning},
-    output::{CpalOutput, Format, Output},
+    output::{Format, Output, VolumeCallback, VolumeControl, default_output},
     render::{CANCELLED, Change, Cmd, Controls, Deck, Lease, PENDING, Renderer, STARTED},
 };
 use async_trait::async_trait;
@@ -49,6 +49,8 @@ struct Shared {
     events: broadcast::Sender<EngineEvent>,
     /// `f32` в битах, как задал пользователь.
     volume: AtomicU32,
+    /// Если вывод сам управляет громкостью (PulseAudio/PipeWire), держим здесь ручку для `set_volume`.
+    volume_control: Mutex<Option<Arc<dyn VolumeControl>>>,
     transitions: Mutex<Transitions>,
     core: Mutex<Option<Core>>,
     /// Скачанные треки: играем их с диска.
@@ -64,6 +66,29 @@ impl Shared {
         }
         let client = http::client(&self.tuning)?;
         Ok(self.client.get_or_init(|| client).clone())
+    }
+
+    fn current_volume(&self) -> f32 {
+        f32::from_bits(self.volume.load(Relaxed)).clamp(0.0, 1.0)
+    }
+
+    fn software_gain(&self) -> f32 {
+        if lock(&self.volume_control).is_some() { 1.0 } else { volume_gain(self.current_volume()) }
+    }
+
+    fn volume_callback(self: &Arc<Self>) -> VolumeCallback {
+        let shared = Arc::downgrade(self);
+        Arc::new(move |volume| {
+            if !volume.is_finite() {
+                return;
+            }
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            let clamped = volume.clamp(0.0, 1.0);
+            shared.volume.store(clamped.to_bits(), Relaxed);
+            let _ = shared.events.send(EngineEvent::VolumeChanged(clamped));
+        })
     }
 }
 
@@ -163,8 +188,8 @@ impl Core {
         self.waker.unpark();
     }
 
-    fn set_volume(&self, volume: f32) {
-        self.controls.gain.store(volume_gain(volume).to_bits(), Release);
+    fn set_gain(&self, gain: f32) {
+        self.controls.gain.store(gain.to_bits(), Release);
     }
 
     fn set_transitions(&mut self, wanted: Transitions) {
@@ -527,15 +552,17 @@ struct Device {
 }
 
 impl Device {
-    fn open(&mut self, output: &dyn Output) -> Result<Format> {
+    fn open(&mut self, shared: &Arc<Shared>) -> Result<Format> {
         let lease = Lease::take(&self.home).ok_or_else(|| Error::Other("вывод звука занят".into()))?;
         self.broken.store(false, Release);
-        let (stream, format) = output.open(lease, self.broken.clone())?;
-        self.stream = Some(stream);
-        Ok(format)
+        let opened = shared.output.open(lease, self.broken.clone(), shared.current_volume(), shared.volume_callback())?;
+        *lock(&shared.volume_control) = opened.volume;
+        self.stream = Some(opened.stream);
+        Ok(opened.format)
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, shared: &Shared) {
+        *lock(&shared.volume_control) = None;
         self.stream = None;
     }
 }
@@ -555,25 +582,27 @@ impl Dispatcher {
         while !self.stop.load(Acquire) {
             let broken = self.device.broken.load(Acquire);
             if broken {
-                self.device.close();
+                self.device.close(&self.shared);
             }
             let playing = lock(&self.shared.core).as_ref().is_some_and(|c| c.playing);
             if playing {
                 idle_since = Instant::now();
             }
             if self.device.stream.is_some() && idle_since.elapsed() >= self.shared.tuning.idle_close {
-                self.device.close();
+                self.device.close(&self.shared);
             }
             // Открываем без замка: устройство может отвечать долго.
             if self.device.stream.is_none() && (playing || broken) && Instant::now() >= retry_at {
                 self.ensure_renderer();
-                match self.device.open(self.shared.output.as_ref()) {
+                match self.device.open(&self.shared) {
                     Ok(format) => {
                         failures = 0;
-                        if let Some(core) = lock(&self.shared.core).as_mut()
-                            && std::mem::replace(&mut core.format, format) != format
-                        {
-                            core.restart();
+                        let gain = self.shared.software_gain();
+                        if let Some(core) = lock(&self.shared.core).as_mut() {
+                            core.set_gain(gain);
+                            if std::mem::replace(&mut core.format, format) != format {
+                                core.restart();
+                            }
                         }
                     }
                     Err(e) => {
@@ -603,7 +632,7 @@ impl Dispatcher {
             }
             thread::park_timeout(if playing || self.device.broken.load(Acquire) { TICK } else { IDLE_TICK });
         }
-        self.device.close();
+        self.device.close(&self.shared);
         let core = lock(&self.shared.core).take();
         if let Some(mut core) = core {
             let threads = core.close();
@@ -644,7 +673,7 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
         let (renderer, commands, trash) = Renderer::new(controls.clone());
         let home = Arc::new(Mutex::new(Some(renderer)));
         let mut device = Device { home, broken: Arc::default(), stream: None };
-        let format = device.open(shared.output.as_ref())?;
+        let format = device.open(&shared)?;
         let mut core = Core {
             shared: shared.clone(),
             io: runtime.handle().clone(),
@@ -668,7 +697,7 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
             sent: None,
             dirty: false,
         };
-        core.set_volume(f32::from_bits(shared.volume.load(Relaxed)));
+        core.set_gain(shared.software_gain());
         core.set_transitions(*lock(&shared.transitions));
         Ok((device, runtime, core))
     };
@@ -687,7 +716,7 @@ fn dispatch(shared: Arc<Shared>, app: Handle, stop: Arc<AtomicBool>, ready: ones
 impl StreamEngine {
     /// Движок с выводом на устройство по умолчанию.
     pub fn new(resolver: Arc<dyn StreamResolver>, downloads: Option<Arc<Store>>) -> Self {
-        Self::with_output(resolver, Arc::new(CpalOutput), Tuning::default(), downloads)
+        Self::with_output(resolver, default_output(), Tuning::default(), downloads)
     }
 
     pub(crate) fn with_output(resolver: Arc<dyn StreamResolver>, output: Arc<dyn Output>, tuning: Tuning, downloads: Option<Arc<Store>>) -> Self {
@@ -697,6 +726,7 @@ impl StreamEngine {
             tuning: Arc::new(tuning),
             events: broadcast::channel(64).0,
             volume: AtomicU32::new(1.0f32.to_bits()),
+            volume_control: Mutex::new(None),
             transitions: Mutex::default(),
             core: Mutex::new(None),
             downloads,
@@ -821,9 +851,16 @@ impl Engine for StreamEngine {
         if !volume.is_finite() {
             return Err(Error::InvalidInput("неверная громкость".into()));
         }
-        self.shared.volume.store(volume.clamp(0.0, 1.0).to_bits(), Relaxed);
-        if let Some(core) = lock(&self.shared.core).as_ref() {
-            core.set_volume(volume);
+        let clamped = volume.clamp(0.0, 1.0);
+        self.shared.volume.store(clamped.to_bits(), Relaxed);
+        let control = lock(&self.shared.volume_control).clone();
+        if let Some(ctrl) = control {
+            ctrl.set_volume(clamped);
+            if let Some(core) = lock(&self.shared.core).as_ref() {
+                core.set_gain(1.0);
+            }
+        } else if let Some(core) = lock(&self.shared.core).as_ref() {
+            core.set_gain(volume_gain(clamped));
         }
         Ok(())
     }

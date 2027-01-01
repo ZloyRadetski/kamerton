@@ -102,6 +102,8 @@ pub struct PageModel {
     pub queue_len: i32,
     /// На странице альбома колонка альбома лишняя.
     pub hide_album: bool,
+    /// Грузится страница исполнителя, и обложка на ней будет круглой.
+    pub round_head: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -126,7 +128,7 @@ pub struct PlayerModel {
     pub repeat: i32,
     pub length: String,
     pub volume: f32,
-    pub lyrics: Vec<String>,
+    pub lyrics_lines: Vec<kamerton_core::LyricLine>,
     pub lyrics_state: LyricsState,
     pub lyrics_source: String,
     pub lyrics_shift: String,
@@ -170,6 +172,8 @@ pub struct PositionModel {
     pub progress: f32,
     pub position: String,
     pub line: i32,
+    /// Время трека в миллисекундах с учётом сдвига текста.
+    pub lyrics_time_ms: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

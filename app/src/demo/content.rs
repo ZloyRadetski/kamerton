@@ -107,7 +107,7 @@ pub fn lyrics(track: &Track) -> Option<Lyrics> {
         lines: lines
             .iter()
             .enumerate()
-            .map(|(i, text)| LyricLine { at_ms: Some((i as u64 * length).div_ceil(lines.len() as u64)), text: (*text).into() })
+            .map(|(i, text)| LyricLine::timed((i as u64 * length).div_ceil(lines.len() as u64), *text))
             .collect(),
         source: "демо".into(),
     })

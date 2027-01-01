@@ -20,10 +20,66 @@ pub(crate) struct Format {
     pub channels: u16,
 }
 
+/// Уведомление об изменении громкости потока снаружи (`0.0..=1.0`).
+pub(crate) type VolumeCallback = Arc<dyn Fn(f32) + Send + Sync>;
+
+/// Потокобезопасная ручка для отправки внутренней громкости на сервер звука.
+pub(crate) trait VolumeControl: Send + Sync {
+    fn set_volume(&self, volume: f32);
+}
+
+pub(crate) struct Opened {
+    /// Живой поток. Пока он не сброшен, `Lease` принадлежит выводу.
+    pub stream: Box<dyn Any>,
+    pub format: Format,
+    /// Если задан — громкостью управляет сам сервер звука (PulseAudio/PipeWire),
+    /// а программный `Renderer` держит усиление `1.0`.
+    pub volume: Option<Arc<dyn VolumeControl>>,
+}
+
 pub(crate) trait Output: Send + Sync + 'static {
     /// Открыть устройство по умолчанию. `broken` поднимается, когда поток надо открыть заново.
     /// Поток живёт, пока жив возвращённый объект, и должен отпустить `lease` при закрытии.
-    fn open(&self, lease: Lease, broken: Arc<AtomicBool>) -> Result<(Box<dyn Any>, Format)>;
+    fn open(
+        &self,
+        lease: Lease,
+        broken: Arc<AtomicBool>,
+        initial_volume: f32,
+        on_volume: VolumeCallback,
+    ) -> Result<Opened>;
+}
+
+pub(crate) fn default_output() -> Arc<dyn Output> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(LinuxOutput)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(CpalOutput)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxOutput;
+
+#[cfg(target_os = "linux")]
+impl Output for LinuxOutput {
+    fn open(
+        &self,
+        lease: Lease,
+        broken: Arc<AtomicBool>,
+        initial_volume: f32,
+        on_volume: VolumeCallback,
+    ) -> Result<Opened> {
+        match crate::pulse::try_open(lease, broken.clone(), initial_volume, on_volume.clone()) {
+            Ok(opened) => Ok(opened),
+            Err((lease, error)) => {
+                tracing::debug!(%error, "PulseAudio недоступен, откатываемся на cpal");
+                CpalOutput.open(lease, broken, initial_volume, on_volume)
+            }
+        }
+    }
 }
 
 pub(crate) struct CpalOutput;
@@ -33,7 +89,13 @@ fn device_error(e: cpal::Error) -> Error {
 }
 
 impl Output for CpalOutput {
-    fn open(&self, mut lease: Lease, broken: Arc<AtomicBool>) -> Result<(Box<dyn Any>, Format)> {
+    fn open(
+        &self,
+        mut lease: Lease,
+        broken: Arc<AtomicBool>,
+        _initial_volume: f32,
+        _on_volume: VolumeCallback,
+    ) -> Result<Opened> {
         let device = cpal::default_host().default_output_device().ok_or_else(|| Error::Other("нет устройства вывода звука".into()))?;
         let supported = device.default_output_config().map_err(device_error)?;
         let config = supported.config();
@@ -51,7 +113,7 @@ impl Output for CpalOutput {
             _ => Err(Error::Other("неизвестный формат устройства".into())),
         }?;
         stream.play().map_err(device_error)?;
-        Ok((Box::new(stream), format))
+        Ok(Opened { stream: Box::new(stream), format, volume: None })
     }
 }
 
