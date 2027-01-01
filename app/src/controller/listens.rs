@@ -1,5 +1,7 @@
 //! Что и сколько раз слушали. Хранится только на этом компьютере.
 
+mod report;
+
 use chrono::{DateTime, Local, TimeZone};
 use kamerton_core::{Blocklist, MediaId, Track};
 use serde::{Deserialize, Serialize};
