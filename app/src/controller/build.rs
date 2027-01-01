@@ -7,6 +7,7 @@ use super::{
     model::*,
 };
 use crate::{
+    i18n::Locale,
     text,
     ui::{ErrorFix, ErrorKind, LoadState, LyricsState, PageStatus, RowKind, Screen},
 };
@@ -1021,7 +1022,19 @@ impl Controller {
                 }
             })
             .collect();
+        let language = match self.catalog.locale() {
+            Locale::Ru => "ru",
+            Locale::En => "en",
+        };
+        let effect_list = self
+            .matcher
+            .effects()
+            .iter()
+            .map(|e| EffectRowModel { id: e.id.clone(), name: e.name(language).into(), enabled: !self.prefs.effects_off.contains(&e.id) })
+            .collect();
         let mut model = SettingsModel {
+            effects: self.prefs.effects,
+            effect_list,
             tint: self.prefs.tint,
             autoplay: self.prefs.autoplay,
             words: self.prefs.words,

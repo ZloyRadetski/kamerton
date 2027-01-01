@@ -1,7 +1,8 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
-import { Press, RoundButton, PillButton, Slider, Switch, Heading, Label } from "widgets.slint";
+import { Press, RoundButton, PillButton, Chip, Slider, Switch, Heading, Label } from "widgets.slint";
+import { Fx } from "effects.slint";
 import { Strings } from "strings.slint";
 import { Nav, Settings, Devices, Player, Downloads } from "state.slint";
 
@@ -125,6 +126,25 @@ component LyricsProviderItem inherits HorizontalLayout {
             label: Strings.action-move-down;
             clicked => { root.move(1); }
         }
+    }
+}
+
+// Эффекты по отдельности: плитками, сколько встанет в ряд.
+component EffectChips inherits Rectangle {
+    private property <int> columns: max(2, floor((self.width - 20px) / 132px));
+    private property <int> rows: ceil(Fx.list.length / self.columns);
+    private property <length> cell: (self.width - 20px - (self.columns - 1) * 8px) / self.columns;
+    height: self.rows * 52px + 8px;
+    for effect[i] in Fx.list: Chip {
+        x: 10px + mod(i, root.columns) * (root.cell + 8px);
+        y: 4px + floor(i / root.columns) * 52px;
+        width: root.cell;
+        text: effect.name;
+        label: effect.name;
+        active: effect.enabled;
+        accessible-checkable: true;
+        accessible-checked: effect.enabled;
+        clicked => { Fx.toggle-one(effect.id); }
     }
 }
 
@@ -396,6 +416,13 @@ export component SettingsView inherits ScrollView {
                         on: Settings.words;
                         clicked => { Settings.toggle-words(); }
                     }
+                    if Fx.supported && Settings.has-lyrics && Settings.words: Option {
+                        title: Strings.settings-effects-title;
+                        info: Strings.settings-effects-info;
+                        on: Fx.enabled;
+                        clicked => { Fx.toggle(); }
+                    }
+                    if Fx.supported && Fx.enabled && Settings.has-lyrics && Settings.words: EffectChips { }
                     if Settings.has-lyrics && Settings.words && Settings.lyrics-providers.length > 0: VerticalLayout {
                         padding-top: 4px;
                         padding-bottom: 4px;

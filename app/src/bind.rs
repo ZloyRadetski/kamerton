@@ -68,6 +68,7 @@ pub struct App {
     show: RefCell<Option<(u64, video::Show)>>,
     /// Строки текущего текста с пословными таймингами для переноса слов.
     lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLine>>>,
+    effects: Rc<RefCell<crate::effects::Engine>>,
 }
 
 /// Ответы с рабочих потоков попадают в контроллер через цикл событий.
@@ -236,7 +237,9 @@ pub fn install(ui: AppWindow, controller: Controller) -> Rc<App> {
     let (side_pins, side_lists) = (Rc::new(VecModel::default()), Rc::new(VecModel::default()));
     ui.global::<ui::Sidebar>().set_pins(ModelRc::from(side_pins.clone()));
     ui.global::<ui::Sidebar>().set_playlists(ModelRc::from(side_lists.clone()));
+    let effects = Rc::new(RefCell::new(crate::effects::Engine::new(controller.matcher.clone())));
     let app = Rc::new(App {
+        effects: effects.clone(),
         ui,
         controller: RefCell::new(controller),
         view: RefCell::new(View {
@@ -259,6 +262,7 @@ pub fn install(ui: AppWindow, controller: Controller) -> Rc<App> {
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));
     callbacks(&app.ui, app.lyrics_lines.clone());
+    crate::effects::install(&app.ui, effects, app.lyrics_lines.clone());
     app.refresh();
     app
 }
@@ -550,6 +554,23 @@ impl App {
             player.set_has_word_lyrics(has_words);
             player.set_lyrics(lyric_lines(&model.player.lyrics_lines));
             player.set_lyrics_stamp(player.get_lyrics_stamp().wrapping_add(1));
+        }
+        let settings_effects = (model.settings.effects, &model.settings.effect_list);
+        let effects_changed = fresh || (old.settings.effects, &old.settings.effect_list) != settings_effects;
+        if effects_changed || old.player.lyrics_lines != model.player.lyrics_lines {
+            let off: Vec<String> = model.settings.effect_list.iter().filter(|e| !e.enabled).map(|e| e.id.clone()).collect();
+            crate::effects::reload(ui, &self.effects, &model.player.lyrics_lines, model.settings.effects, &off);
+        }
+        if effects_changed {
+            let fx = ui.global::<ui::Fx>();
+            fx.set_enabled(model.settings.effects);
+            let rows: Vec<ui::FxRow> = model
+                .settings
+                .effect_list
+                .iter()
+                .map(|e| ui::FxRow { id: e.id.as_str().into(), name: e.name.as_str().into(), enabled: e.enabled })
+                .collect();
+            fx.set_list(ModelRc::new(VecModel::from(rows)));
         }
 
         if fresh || old.sidebar_pins != model.sidebar_pins {
@@ -1063,13 +1084,16 @@ fn callbacks(ui: &AppWindow, lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLi
         let Some(line) = usize::try_from(line_idx).ok().and_then(|i| lines.get(i)) else {
             return ui::LyricWrapped::default();
         };
-        let (text, rows) = crate::lyrics::wrap_words(line, width_px, font_size_px, want_rows);
+        let (text, rows) = crate::lyrics::wrap_words(&crate::effects::worded(line), width_px, font_size_px, want_rows);
+        let mut units = 0i32..;
         let rows: Vec<ui::LyricWordRow> = rows
             .into_iter()
             .map(|row| {
                 let words: Vec<ui::LyricWordItem> = row
                     .into_iter()
-                    .map(|(word_text, space, at_ms, end_ms)| ui::LyricWordItem {
+                    .zip(units.by_ref())
+                    .map(|((word_text, space, at_ms, end_ms), unit)| ui::LyricWordItem {
+                        unit,
                         text: word_text.into(),
                         space,
                         at_ms,
@@ -1085,6 +1109,8 @@ fn callbacks(ui: &AppWindow, lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLi
     on!(Settings.on_connect(id) => Action::Connect(id.into()));
     on!(Settings.on_logout(id) => Action::Logout(id.into()));
     on!(Settings.on_toggle_tint() => Action::ToggleTint);
+    on!(Fx.on_toggle() => Action::ToggleEffects);
+    on!(Fx.on_toggle_one(id) => Action::ToggleEffect(id.into()));
     on!(Settings.on_toggle_smooth() => Action::ToggleSmooth);
     on!(Settings.on_set_crossfade(seconds) => Action::SetCrossfade(seconds));
     on!(Settings.on_toggle_autoplay() => Action::ToggleAutoplay);
@@ -1279,6 +1305,8 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_settings_fades_info(g("settings-fades-info"));
     s.set_settings_tint_title(g("settings-tint-title"));
     s.set_settings_tint_info(g("settings-tint-info"));
+    s.set_settings_effects_title(g("settings-effects-title"));
+    s.set_settings_effects_info(g("settings-effects-info"));
     s.set_settings_words_title(g("settings-words-title"));
     s.set_settings_words_info(g("settings-words-info"));
     s.set_settings_clips_title(g("settings-clips-title"));

@@ -542,7 +542,10 @@ fn clean(setup: &Setup) {
 
 /// Нарисовать экран программным рендерером и сохранить в PNG. Окно не открывается.
 pub fn screenshot(screen: &str, width: u32, height: u32, file: &Path) -> Result<(), PlatformError> {
-    let (app, canvas) = play(screen, width, height, steps(screen))?;
+    let mut script = steps(screen);
+    // Программный рендер эффекты выключает, а на снимке они нужны (без поворотов).
+    script.insert(0, Box::new(|app| app.ui.global::<ui::Fx>().set_supported(true)));
+    let (app, canvas) = play(screen, width, height, script)?;
     let bytes: Vec<u8> = canvas.pixels.iter().flat_map(|p| [p.r, p.g, p.b]).collect();
     let saved =
         image::save_buffer(file, &bytes, width, height, image::ExtendedColorType::Rgb8).map_err(|e| PlatformError::Other(e.to_string()));

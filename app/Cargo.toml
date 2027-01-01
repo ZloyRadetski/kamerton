@@ -19,6 +19,8 @@ gpu = ["slint/renderer-femtovg"]
 demo = []
 
 [dependencies]
+# Рисунки частиц для эффектов в тексте песни.
+resvg = { version = "0.49", default-features = false }
 kamerton-core.workspace = true
 kamerton-player.workspace = true
 kamerton-spotify.workspace = true

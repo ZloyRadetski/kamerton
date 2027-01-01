@@ -389,3 +389,5 @@ toast-download-folder = Папка загрузок изменена
 toast-download-folder-failed = Не удалось сменить папку загрузок
 size-mb = { $n } МБ
 size-gb = { $n } ГБ
+settings-effects-title = Эффекты в словах
+settings-effects-info = От некоторых слов разлетаются сердечки, идёт дождь и не только

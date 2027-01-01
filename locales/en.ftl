@@ -386,3 +386,5 @@ toast-download-folder = Downloads folder changed
 toast-download-folder-failed = Could not change the downloads folder
 size-mb = { $n } MB
 size-gb = { $n } GB
+settings-effects-title = Word effects
+settings-effects-info = Some words send out hearts, bring rain and more

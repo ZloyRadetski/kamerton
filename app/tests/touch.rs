@@ -1133,7 +1133,7 @@ fn word_synced_lyrics_wrap_without_overlap() {
             .map(|row| {
                 let words: Vec<LyricWordItem> = row
                     .into_iter()
-                    .map(|(t, space, a, e)| LyricWordItem { text: t.into(), space, at_ms: a, end_ms: e })
+                    .map(|(t, space, a, e)| LyricWordItem { unit: 0, text: t.into(), space, at_ms: a, end_ms: e })
                     .collect();
                 LyricWordRow { words: ModelRc::new(VecModel::from(words)) }
             })
