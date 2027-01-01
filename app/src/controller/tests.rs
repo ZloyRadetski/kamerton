@@ -1025,8 +1025,8 @@ fn lyrics_priority_live_over_plain_and_configurable_order() {
     rig.controller.play("Тест".into(), vec![a.track("песня")], 0, None, None);
 
     // LRCLIB выше KuGou, но у него только обычный текст → побеждает Live из KuGou.
-    let model = rig.until("live из kugou", |m| m.player.lyrics_state == LyricsState::Synced);
-    assert_eq!(model.player.lyrics_source, "KuGou");
+    let model = rig.until("live из kugou", |m| m.player.lyrics_source == "KuGou");
+    assert_eq!(model.player.lyrics_state, LyricsState::Synced);
 
     // Поднимаем NetEase выше KuGou → побеждает Live из NetEase.
     rig.ui(Action::MoveLyricsProvider { id: "netease".into(), delta: -1 });

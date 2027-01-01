@@ -314,10 +314,9 @@ extern "system" fn Java_com_radetski_kamerton_Bridge_onUpdateResult(
     status: jint,
     message: JString<'_>,
 ) {
-    let text = env
-        .with_env(|env| message.try_to_string(env))
-        .into_outcome()
-        .ok()
-        .unwrap_or_default();
+    let text = match env.with_env(|env| message.try_to_string(env)).into_outcome() {
+        jni::Outcome::Ok(s) => s,
+        _ => String::new(),
+    };
     crate::bind::dispatch(crate::controller::Action::AndroidUpdateResult { status, message: text });
 }

@@ -12,6 +12,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  LANG: ru_RU.UTF-8
 
 jobs:
   linux:
