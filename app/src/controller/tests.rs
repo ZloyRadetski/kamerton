@@ -2102,7 +2102,12 @@ fn navigation_tells_where_the_page_comes_from() {
     assert_eq!(turned(&mut rig, Action::LibraryTab(1)), Some(Turn::InnerLeft));
     assert_eq!(turned(&mut rig, Action::Go(Screen::Search)), Some(Turn::Left));
     assert_eq!(turned(&mut rig, Action::Query("песня".into())), None, "набор текста ничего не двигает");
+    assert_eq!(turned(&mut rig, Action::Go(Screen::Stats)), Some(Turn::Right));
     assert_eq!(turned(&mut rig, Action::Go(Screen::Settings)), Some(Turn::Right));
+    assert_eq!(turned(&mut rig, Action::Go(Screen::Stats)), Some(Turn::Left), "статистика стоит перед настройками");
+    assert_eq!(rig.controller.model().section, Screen::Stats, "подсвечена своя вкладка");
+    assert_eq!(turned(&mut rig, Action::Back), Some(Turn::Left));
+    assert_eq!(rig.controller.model().screen, Screen::Home, "назад с вкладки ведёт на главную");
 }
 
 /// Плеер знает, куда едет трек: вперёд, назад, а перемотка и пауза ничего не двигают.

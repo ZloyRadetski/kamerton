@@ -1182,6 +1182,7 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.set_nav_home(g("nav-home"));
     s.set_nav_search(g("nav-search"));
     s.set_nav_library(g("nav-library"));
+    s.set_nav_stats(g("nav-stats"));
     s.set_nav_settings(g("nav-settings"));
     s.set_nav_queue(g("nav-queue"));
     s.set_nav_devices(g("nav-devices"));

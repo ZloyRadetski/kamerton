@@ -152,16 +152,16 @@ component SideHeading inherits Rectangle {
 
 export component NavRail inherits Rectangle {
     // Подсветка раздела переезжает от пункта к пункту; к настройкам внизу она не едет, а проявляется там.
-    private property <bool> on-top: Nav.section == Screen.home || Nav.section == Screen.search || Nav.section == Screen.library;
+    private property <int> active: Nav.tab-index(Nav.section);
+    private property <bool> on-top: root.active >= 0 && Nav.section != Screen.settings;
     private property <int> slot;
-    private property <Screen> section: Nav.section;
     function place() {
         if root.on-top {
-            root.slot = root.section == Screen.home ? 0 : root.section == Screen.search ? 1 : 2;
+            root.slot = root.active;
         }
     }
     init => { root.place(); }
-    changed section => { root.place(); }
+    changed active => { root.place(); }
     Rectangle {
         x: 14px;
         y: home-item.y + root.slot * (home-item.height + 2px);
@@ -206,6 +206,7 @@ export component NavRail inherits Rectangle {
         home-item := NavItem { title: Strings.nav-home; icon: Icons.home; target: Screen.home; }
         NavItem { title: Strings.nav-search; icon: Icons.search; target: Screen.search; }
         if Nav.has-library: NavItem { title: Strings.nav-library; icon: Icons.library; target: Screen.library; }
+        NavItem { title: Strings.nav-stats; icon: Icons.stats; target: Screen.stats; }
         Rectangle {
             vertical-stretch: 1;
             min-height: 0;
@@ -256,7 +257,7 @@ component Tab inherits RoundButton {
     clicked => { Nav.go(root.target); }
 }
 
-// Низ телефона: мини-плеер и четыре кнопки.
+// Низ телефона: мини-плеер и кнопки разделов.
 export component BottomBar inherits Rectangle {
     in property <bool> hide-cover;
     callback pull-open(length);
@@ -278,23 +279,19 @@ export component BottomBar inherits Rectangle {
             drop-open(pull, speed) => { root.drop-open(pull, speed); }
             cancel-open => { root.cancel-open(); }
         }
-        Rectangle {
-            private property <int> count: Nav.has-library ? 4 : 3;
-            private property <length> step: (self.width - 28px - 48px) / (self.count - 1);
+        buttons := Rectangle {
+            private property <length> step: (self.width - 28px - 48px) / (Nav.tab-count - 1);
             // На странице плейлиста ни один раздел не горит: круг гаснет там, где стоял.
-            private property <int> active: Nav.section == Screen.home ? 0
-                : Nav.section == Screen.search ? 1
-                : Nav.section == Screen.library ? 2
-                : Nav.section == Screen.settings ? self.count - 1
-                : -1;
+            private property <int> active: Nav.tab-index(Nav.section);
             private property <int> place;
+            pure function tab-x(screen: Screen) -> length { return 14px + Nav.tab-index(screen) * self.step; }
             function follow() {
                 if self.active >= 0 { self.place = self.active; }
             }
             init => { self.follow(); }
             changed active => { self.follow(); }
             height: 48px;
-            for i in self.count: Rectangle {
+            for i in Nav.tab-count: Rectangle {
                 x: 14px + i * parent.step;
                 y: 0;
                 width: 48px;
@@ -315,10 +312,11 @@ export component BottomBar inherits Rectangle {
                 border-radius: 24px;
                 background: Theme.light;
             }
-            Tab { x: 14px; y: 0; icon: Icons.home; target: Screen.home; label: Strings.nav-home; }
-            Tab { x: 14px + parent.step; y: 0; icon: Icons.search; target: Screen.search; label: Strings.nav-search; }
-            if Nav.has-library: Tab { x: 14px + 2 * parent.step; y: 0; icon: Icons.library; target: Screen.library; label: Strings.nav-library; }
-            Tab { x: 14px + (parent.count - 1) * parent.step; y: 0; icon: Icons.settings; target: Screen.settings; label: Strings.nav-settings; }
+            Tab { x: buttons.tab-x(self.target); y: 0; icon: Icons.home; target: Screen.home; label: Strings.nav-home; }
+            Tab { x: buttons.tab-x(self.target); y: 0; icon: Icons.search; target: Screen.search; label: Strings.nav-search; }
+            if Nav.has-library: Tab { x: buttons.tab-x(self.target); y: 0; icon: Icons.library; target: Screen.library; label: Strings.nav-library; }
+            Tab { x: buttons.tab-x(self.target); y: 0; icon: Icons.stats; target: Screen.stats; label: Strings.nav-stats; }
+            Tab { x: buttons.tab-x(self.target); y: 0; icon: Icons.settings; target: Screen.settings; label: Strings.nav-settings; }
         }
     }
 }

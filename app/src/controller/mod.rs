@@ -48,6 +48,8 @@ const RECENT_LIMIT: usize = 8;
 /// Полка, которую сервис отдаёт отдельно, см. `Service::late`.
 const LATE_SHELF: &str = "@shelf-collaborators";
 const WIDE_FROM: f32 = 720.0;
+/// Разделы навигации по порядку: так они стоят сбоку и внизу. Тот же порядок в `Nav.tab-index`.
+const TABS: [Screen; 5] = [Screen::Home, Screen::Search, Screen::Library, Screen::Stats, Screen::Settings];
 pub(crate) const SIDE_FROM: f32 = 1080.0;
 /// Тише этого громкость не запоминаем: ползунок, уводимый в ноль, проходит через неё.
 const QUIETEST: f32 = 0.05;
@@ -2440,13 +2442,13 @@ impl Controller {
                     self.push(screen, None);
                 }
             }
-            Screen::Home | Screen::Search | Screen::Library | Screen::Settings => {
+            _ if TABS.contains(&screen) => {
                 if screen == Screen::Library && self.service().is_some() && !self.capabilities().library {
                     return;
                 }
                 self.player_open = false;
                 let was = self.top().screen;
-                let order = |s| [Screen::Home, Screen::Search, Screen::Library, Screen::Settings].iter().position(|x| *x == s);
+                let order = |s| TABS.iter().position(|x| *x == s);
                 match order(screen).cmp(&order(self.stack[0].screen)) {
                     Ordering::Less => self.turn(Turn::Left),
                     Ordering::Greater => self.turn(Turn::Right),

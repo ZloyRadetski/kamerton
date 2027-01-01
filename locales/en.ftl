@@ -4,6 +4,7 @@
 nav-home = Home
 nav-search = Search
 nav-library = Library
+nav-stats = Stats
 nav-settings = Settings
 nav-queue = Queue
 nav-devices = Devices

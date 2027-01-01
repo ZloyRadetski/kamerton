@@ -1,7 +1,7 @@
 //! Сборка модели интерфейса из состояния контроллера.
 
 use super::{
-    Auth, Controller, LibraryState, Load, MenuTarget, SIDE_FROM, WIDE_FROM,
+    Auth, Controller, LibraryState, Load, MenuTarget, SIDE_FROM, TABS, WIDE_FROM,
     downloads::{TAB, TOP_SHELF, load_of},
     is_liked_playlist,
     model::*,
@@ -46,7 +46,7 @@ impl Controller {
             .iter()
             .rev()
             .map(|e| e.screen)
-            .find(|s| matches!(s, Screen::Home | Screen::Search | Screen::Library | Screen::Settings))
+            .find(|s| TABS.contains(s))
             .unwrap_or(Screen::Home);
         // На страницах коллекций, полок, очереди и устройств ни один верхний раздел не подсвечен.
         let section = if matches!(screen, Screen::Collection | Screen::Queue | Screen::Devices) { screen } else { section };

@@ -4,6 +4,7 @@
 nav-home = Главная
 nav-search = Поиск
 nav-library = Библиотека
+nav-stats = Статистика
 nav-settings = Настройки
 nav-queue = Очередь
 nav-devices = Устройства

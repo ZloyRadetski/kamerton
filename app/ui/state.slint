@@ -44,6 +44,16 @@ export global Nav {
     in property <bool> player-open;
     in property <bool> lyrics-expanded;
     in property <bool> has-library: true;
+    // Место вкладки в навигации: порядок тот же, что `TABS` в контроллере; -1 — не вкладка.
+    out property <int> tab-count: root.has-library ? 5 : 4;
+    public pure function tab-index(screen: Screen) -> int {
+        return screen == Screen.home ? 0
+            : screen == Screen.search ? 1
+            : screen == Screen.library && root.has-library ? 2
+            : screen == Screen.stats ? root.tab-count - 2
+            : screen == Screen.settings ? root.tab-count - 1
+            : -1;
+    }
     in property <bool> can-go-back;
     in property <string> service-name;
     in property <string> context;
