@@ -4,6 +4,7 @@
 pub mod arrange;
 pub mod blocklist;
 pub mod downloads;
+pub mod effects;
 pub mod error;
 pub mod gate;
 pub mod model;

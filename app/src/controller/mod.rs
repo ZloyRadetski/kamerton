@@ -22,6 +22,7 @@ use crate::{
     ui::{ErrorFix, Screen, Turn},
 };
 use kamerton_core::{
+    effects::Matcher,
     arrange::{CollectionSort, CollectionSortKey, Sort, SortKey, fold, matches},
     blocklist::{filter_autoplay, filter_shelves},
     gate::background,
@@ -182,6 +183,8 @@ pub enum Action {
     Connect(String),
     Logout(String),
     ToggleTint,
+    ToggleEffects,
+    ToggleEffect(String),
     ToggleSmooth,
     SetCrossfade(i32),
     ToggleWords,
@@ -849,6 +852,8 @@ pub struct Controller {
     finder: Option<LyricsFinder>,
     pub prefs: Prefs,
     pub catalog: Catalog,
+    /// Какие слова какими эффектами отмечать.
+    pub matcher: Arc<Matcher>,
     has_tray: bool,
     close_prompt: bool,
     player: PlayerState,
@@ -942,6 +947,11 @@ impl Controller {
         prefs.rename_liked(&catalog.get("library-liked-title"), &catalog.get("library-liked-subtitle"));
         let pages = data.as_deref().map(|d| Pages::saved_in(d.join("cache/pages"))).unwrap_or_default();
         let listens = data.as_deref().map(listens::Listens::load).unwrap_or_default();
+        // Свои эффекты кладут файлами в папку effects рядом с настройками.
+        let (matcher, errors) = Matcher::load(data.as_deref().map(|d| d.join("effects")).as_deref());
+        for error in errors {
+            tracing::warn!("эффект не загружен: {error}");
+        }
         Self {
             session,
             runtime,
@@ -952,6 +962,7 @@ impl Controller {
             finder,
             prefs,
             catalog,
+            matcher: Arc::new(matcher),
             has_tray: false,
             close_prompt: false,
             player,
@@ -3441,6 +3452,18 @@ impl Controller {
                     self.save();
                     self.send_transitions();
                 }
+            }
+            Action::ToggleEffects => {
+                self.prefs.effects = !self.prefs.effects;
+                self.save();
+            }
+            Action::ToggleEffect(id) => {
+                let before = self.prefs.effects_off.len();
+                self.prefs.effects_off.retain(|off| *off != id);
+                if self.prefs.effects_off.len() == before {
+                    self.prefs.effects_off.push(id);
+                }
+                self.save();
             }
             Action::ToggleTint => {
                 self.prefs.tint = !self.prefs.tint;

@@ -1,0 +1,211 @@
+// Эффекты от слов в тексте песни. Частицы считает Rust (app/src/effects), здесь их только рисуют.
+
+// Частица в точках от левого верхнего угла слова.
+export struct FxSprite {
+    image: image,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    angle: float,
+    alpha: float,
+    flip: bool,
+}
+
+// Волна под словом: пути заданы в тех же координатах.
+export struct FxWave {
+    fill: string,
+    crest: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    color: color,
+    clear: color,
+    crest-color: color,
+    crest-width: float,
+}
+
+// Идущий эффект: какое слово какой строки и каким цветом его подсветить.
+export struct FxCue {
+    id: int,
+    line: int,
+    first: int,
+    count: int,
+    color: color,
+}
+
+// Где слово после переноса: ряд, всё левее него в ряду и само слово.
+export struct FxSpot {
+    row: int,
+    rows: int,
+    prefix: string,
+    word: string,
+}
+
+export struct FxRow {
+    id: string,
+    name: string,
+    enabled: bool,
+}
+
+// Два места — столько эффектов видно одновременно.
+export global Fx {
+    // Есть ли чем рисовать: программный рендер не умеет поворачивать картинки.
+    in property <bool> supported;
+    in property <bool> enabled;
+    in property <[FxRow]> list;
+    // В каких строках есть эффекты: их перенос задаём сами, чтобы знать, где слово.
+    in property <[bool]> marked;
+    // Эффект идёт или вот-вот начнётся: часы песни нужны каждый кадр.
+    in property <bool> clock;
+
+    in property <FxCue> a: { line: -1 };
+    in property <float> a-tint;
+    in property <[FxSprite]> a-back;
+    in property <[FxSprite]> a-front;
+    in property <[FxWave]> a-waves-back;
+    in property <[FxWave]> a-waves-front;
+    in property <FxCue> b: { line: -1 };
+    in property <float> b-tint;
+    in property <[FxSprite]> b-back;
+    in property <[FxSprite]> b-front;
+    in property <[FxWave]> b-waves-back;
+    in property <[FxWave]> b-waves-front;
+
+    // Кадр на столько-то миллисекунде песни.
+    callback tick(float);
+    // Ширина слова и кегль для места 0 или 1.
+    callback size(int, float, float);
+    pure callback spot(int, int, int, int, float, float) -> FxSpot;
+    callback toggle();
+    callback toggle-one(string);
+}
+
+// Частицы и волны одного слоя; начало координат — левый верхний угол слова.
+export component FxLayer inherits Rectangle {
+    in property <[FxSprite]> sprites;
+    in property <[FxWave]> waves;
+    width: 0px;
+    height: 0px;
+
+    for wave in root.waves: Rectangle {
+        x: wave.x * 1px;
+        y: wave.y * 1px;
+        width: wave.w * 1px;
+        height: wave.h * 1px;
+        visible: wave.w > 0;
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-x: wave.x;
+            viewbox-y: wave.y;
+            viewbox-width: max(1.0, wave.w);
+            viewbox-height: max(1.0, wave.h);
+            commands: wave.fill;
+            fill: @linear-gradient(180deg, wave.color 6%, wave.clear 78%);
+        }
+        Path {
+            width: 100%;
+            height: 100%;
+            viewbox-x: wave.x;
+            viewbox-y: wave.y;
+            viewbox-width: max(1.0, wave.w);
+            viewbox-height: max(1.0, wave.h);
+            commands: wave.crest;
+            stroke: wave.crest-color;
+            stroke-width: wave.crest-width * 1px;
+        }
+    }
+    for s in root.sprites: Image {
+        x: s.x * 1px;
+        y: s.y * 1px;
+        width: s.w * 1px;
+        height: s.h * 1px;
+        visible: s.alpha > 0;
+        source: s.image;
+        image-fit: fill;
+        opacity: s.alpha;
+        transform-rotation: s.angle * 1deg;
+        transform-scale-y: s.flip ? -1.0 : 1.0;
+        accessible-role: none;
+    }
+}
+
+// Текст тем же шрифтом, что и строки песни, только чтобы узнать его ширину.
+component FxRuler inherits Text {
+    in property <length> size;
+    visible: false;
+    font-size: root.size;
+    font-weight: 700;
+    letter-spacing: self.font-size * -0.01;
+    accessible-role: none;
+}
+
+// Находит слово эффекта внутри строки: ряд и отступ слева.
+export component FxProbe inherits Rectangle {
+    in property <FxCue> cue;
+    in property <int> stamp;
+    in property <length> text-width;
+    in property <length> font-size;
+    width: 0px;
+    height: 0px;
+    out property <FxSpot> spot: Fx.spot(root.stamp, root.cue.line, root.cue.first, root.cue.count, root.text-width / 1px, root.font-size / 1px);
+    left := FxRuler { text: root.spot.prefix + root.spot.word; size: root.font-size; }
+    word := FxRuler { text: root.spot.word; size: root.font-size; }
+    out property <length> word-x: max(0px, left.preferred-width - word.preferred-width);
+    out property <length> word-w: word.preferred-width;
+}
+
+// Место эффекта в списке строк: где левый верхний угол слова с учётом того, что строка
+// могла уменьшиться, и какой оно ширины.
+export component FxAnchor inherits FxProbe {
+    in property <int> slot;
+    // Виден ли этот список: размеры сообщает только он.
+    in property <bool> live;
+    in property <length> line-y;
+    in property <length> words-y;
+    in property <length> words-height;
+    in property <length> body-y;
+    in property <length> body-height;
+    in property <float> grow;
+    callback moved(length, length);
+    private property <int> cue-id: root.cue.id;
+    // Высота рамки слова та же, что в расчёте частиц, — 1,35 кегля; середина — середина ряда.
+    private property <length> middle: root.body-y + (root.spot.row + 0.5) * root.body-height / max(1, root.spot.rows);
+    private property <length> box-x: root.word-x * root.grow;
+    private property <length> box-y: root.line-y + root.words-y + root.words-height / 2
+        + (root.middle - root.words-height / 2) * root.grow - root.font-size * 0.675;
+    function report() {
+        if root.live && root.word-w > 0px {
+            Fx.size(root.slot, root.word-w / 1px, root.font-size / 1px);
+        }
+        root.moved(root.box-x, root.box-y);
+    }
+    init => { root.report(); }
+    changed cue-id => { root.report(); }
+    changed word-w => { root.report(); }
+    changed live => { root.report(); }
+    changed box-x => { root.moved(root.box-x, root.box-y); }
+    changed box-y => { root.moved(root.box-x, root.box-y); }
+}
+
+// Подсветка слова построчного текста цветом эффекта: копия слова поверх строки.
+export component FxTint inherits FxProbe {
+    in property <color> tint;
+    in property <float> amount;
+    in property <length> body-height;
+    Text {
+        x: root.word-x;
+        y: root.spot.row * root.body-height / max(1, root.spot.rows);
+        width: root.word-w + 2px;
+        height: root.body-height / max(1, root.spot.rows);
+        vertical-alignment: top;
+        text: root.spot.word;
+        color: root.tint.with-alpha(root.amount);
+        font-size: root.font-size;
+        font-weight: 700;
+        letter-spacing: self.font-size * -0.01;
+        accessible-role: none;
+    }
+}

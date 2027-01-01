@@ -290,6 +290,15 @@ pub struct SettingsModel {
     pub block_featured: bool,
     pub blocked_items: Vec<BlockedRowModel>,
     pub confirm_logout: String,
+    pub effects: bool,
+    pub effect_list: Vec<EffectRowModel>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EffectRowModel {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

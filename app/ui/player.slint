@@ -2,6 +2,7 @@ import { Theme } from "theme.slint";
 import { Icon, Icons } from "icons.slint";
 import { Press, RoundButton, PillButton, Cover, Slider, Label, LinkText, ArtistLinks, ScrollThumb } from "widgets.slint";
 import { LyricsState, LyricWrapped, Screen } from "types.slint";
+import { Fx, FxAnchor, FxLayer, FxTint } from "effects.slint";
 import { Strings } from "strings.slint";
 import { Nav, Player, Swap, Video } from "state.slint";
 
@@ -106,6 +107,8 @@ component LyricWordView inherits Rectangle {
     in property <float> now-ms;
     // Цвет ещё не спетого.
     in property <color> unsung;
+    // Цвет спетого: слово с эффектом подкрашивается.
+    in property <color> lit: Theme.text;
 
     // В Slint `int / int` — целочисленное деление, поэтому всё считаем строго во float.
     private property <float> span: max(80.0, (root.end-ms - root.start-ms) * 1.0);
@@ -151,8 +154,8 @@ component LyricWordView inherits Rectangle {
                 vertical-alignment: center;
                 text: root.text;
                 color: @linear-gradient(90deg,
-                    Theme.text.with-alpha(ring.a * root.glow) clamp(root.tail, 0.0, 1.0) * 100%,
-                    Theme.text.with-alpha(ring.a * root.glow * clamp((root.head - 1.0) / root.edge, 0.0, 1.0)) clamp(root.head, 0.0, 1.0) * 100%);
+                    root.lit.with-alpha(ring.a * root.glow) clamp(root.tail, 0.0, 1.0) * 100%,
+                    root.lit.with-alpha(ring.a * root.glow * clamp((root.head - 1.0) / root.edge, 0.0, 1.0)) clamp(root.head, 0.0, 1.0) * 100%);
                 font-size: root.font-size;
                 font-weight: 700;
                 letter-spacing: self.font-size * -0.01;
@@ -167,8 +170,8 @@ component LyricWordView inherits Rectangle {
             vertical-alignment: center;
             text: root.text;
             color: @linear-gradient(90deg,
-                Theme.text.mix(root.unsung, clamp(root.head / root.edge, 0.0, 1.0)) clamp(root.tail, 0.0, 1.0) * 100%,
-                Theme.text.mix(root.unsung, clamp((root.head - 1.0) / root.edge, 0.0, 1.0)) clamp(root.head, 0.0, 1.0) * 100%);
+                root.lit.mix(root.unsung, clamp(root.head / root.edge, 0.0, 1.0)) clamp(root.tail, 0.0, 1.0) * 100%,
+                root.lit.mix(root.unsung, clamp((root.head - 1.0) / root.edge, 0.0, 1.0)) clamp(root.head, 0.0, 1.0) * 100%);
             font-size: root.font-size;
             font-weight: 700;
             letter-spacing: self.font-size * -0.01;
@@ -209,7 +212,7 @@ component Lyrics inherits Rectangle {
     private property <color> unsung: Theme.faded.with-alpha(0.48);
     // В проигрыше точки бегут и у построчного текста.
     private property <bool> in-pause: Player.line >= 0 && Player.line < Player.lyrics.length && Player.lyrics[Player.line].text == "";
-    private property <bool> live-words: root.synced && root.seen && root.active-clock && (Player.has-word-lyrics || root.in-pause) && Player.playing && !Player.buffering && Player.lyrics-clock-ready;
+    private property <bool> live-words: root.synced && root.seen && root.active-clock && (Player.has-word-lyrics || root.in-pause || Fx.clock) && Player.playing && !Player.buffering && Player.lyrics-clock-ready;
     private property <float> now-ms: root.live-words
         ? Player.lyrics-anchor-ms + clamp((animation-tick() - Player.lyrics-anchor-tick) / 1ms, 0.0, 350.0)
         : Player.lyrics-anchor-ms;
@@ -229,7 +232,28 @@ component Lyrics inherits Rectangle {
         && -view.content-y < view.content-height - view.height - 2px;
     private property <length> fade-top: clamp(view.height * 0.18, 16px, 28px);
     private property <length> fade-bottom: clamp(view.height * 0.24, 20px, 36px);
-    clip: true;
+    // Поля коробки по бокам: список обрезается по ним, а не по краю текста, чтобы эффектам было куда выйти.
+    private property <length> bleed: 16px;
+
+    // Эффекты от слов идут по тем же часам, что и заливка, и на неё не влияют.
+    private property <float> fx-now: root.synced && root.seen && root.active-clock && Fx.supported ? root.now-ms : -1.0;
+    changed fx-now => {
+        if self.fx-now >= 0.0 { Fx.tick(self.fx-now); }
+    }
+    // Левый верхний угол слова каждого эффекта в списке строк.
+    private property <length> a-x;
+    private property <length> a-y;
+    private property <length> b-x;
+    private property <length> b-y;
+    pure function lit(line: int, unit: int) -> color {
+        if Fx.a.line == line && unit >= Fx.a.first && unit < Fx.a.first + Fx.a.count {
+            return Fx.a.color.mix(Theme.text, Fx.a-tint);
+        }
+        if Fx.b.line == line && unit >= Fx.b.first && unit < Fx.b.first + Fx.b.count {
+            return Fx.b.color.mix(Theme.text, Fx.b-tint);
+        }
+        return Theme.text;
+    }
 
     // Строки появляются одна за другой, сверху вниз, начиная с первой видимой.
     private property <bool> revealing;
@@ -274,16 +298,19 @@ component Lyrics inherits Rectangle {
     lyrics-hover := TouchArea {
         view := Flickable {
             interactive: root.interactive;
-            x: 0;
+            x: -root.bleed;
             y: 0;
-            width: parent.width;
+            width: parent.width + 2 * root.bleed;
             height: parent.height;
             content-width: self.width;
             content-height: max(self.height, column.preferred-height);
             animate content-y { duration: lyrics-thumb.pressed || root.placing ? 0ms : 520ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+            if Fx.a.line >= 0: FxLayer { x: root.bleed + root.a-x; y: root.a-y; sprites: Fx.a-back; waves: Fx.a-waves-back; }
+            if Fx.b.line >= 0: FxLayer { x: root.bleed + root.b-x; y: root.b-y; sprites: Fx.b-back; waves: Fx.b-waves-back; }
             column := VerticalLayout {
                 alignment: start;
-                width: view.width;
+                x: root.bleed;
+                width: view.width - 2 * root.bleed;
                 for item[i] in Player.lyrics: Rectangle {
                     private property <bool> current: root.synced && i == root.active-line;
                     private property <bool> past: root.synced && root.active-line >= 0 && i < root.active-line;
@@ -292,10 +319,14 @@ component Lyrics inherits Rectangle {
                     private property <float> open: self.pause && self.current ? 1.0 : 0.0;
                     animate open { duration: 380ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
                     private property <bool> word-mode: root.synced && item.has-words && self.width > 0px;
-                    private property <LyricWrapped> wrapped: self.word-mode
+                    // У строки с эффектом перенос свой, чтобы знать, где оказалось слово.
+                    private property <bool> marked: root.synced && self.width > 0px && i < Fx.marked.length && Fx.marked[i];
+                    private property <LyricWrapped> wrapped: self.word-mode || self.marked
                         ? Player.wrap-lyric-line(Player.lyrics-stamp, i, self.width / 1px, root.font-size / 1px, self.current)
                         : { text: item.text, rows: [] };
                     private property <bool> active-words: self.current && self.word-mode && self.wrapped.rows.length > 0;
+                    private property <bool> fx-a: self.marked && Fx.a.line == i;
+                    private property <bool> fx-b: self.marked && Fx.b.line == i;
                     private property <length> at: self.current ? self.y : -1px;
                     private property <length> span: self.current ? self.height : -1px;
                     changed at => {
@@ -333,14 +364,14 @@ component Lyrics inherits Rectangle {
                         alignment: center;
                         padding-top: root.font-size <= 16px ? 3px : 4px;
                         padding-bottom: root.font-size <= 16px ? 3px : 4px;
-                        Rectangle {
+                        body := Rectangle {
                             width: parent.width;
                             height: base-text.preferred-height;
                             base-text := Text {
                                 x: 0px;
                                 y: 0px;
                                 width: parent.width;
-                                text: word-mode ? wrapped.text : item.text;
+                                text: wrapped.text;
                                 color: current ? Theme.text
                                     : past ? Theme.faded.with-alpha(0.34)
                                     : root.synced ? root.unsung : Theme.soft;
@@ -373,9 +404,72 @@ component Lyrics inherits Rectangle {
                                         line-end-ms: item.next-at-ms;
                                         now-ms: root.now-ms;
                                         unsung: root.unsung;
+                                        lit: root.lit(i, w.unit);
                                     }
                                 }
                             }
+                            if fx-a && current && !active-words: FxTint {
+                                x: 0px;
+                                y: 0px;
+                                cue: Fx.a;
+                                stamp: Player.lyrics-stamp;
+                                text-width: parent.width;
+                                font-size: root.font-size;
+                                body-height: parent.height;
+                                tint: Fx.a.color;
+                                amount: Fx.a-tint;
+                            }
+                            if fx-b && current && !active-words: FxTint {
+                                x: 0px;
+                                y: 0px;
+                                cue: Fx.b;
+                                stamp: Player.lyrics-stamp;
+                                text-width: parent.width;
+                                font-size: root.font-size;
+                                body-height: parent.height;
+                                tint: Fx.b.color;
+                                amount: Fx.b-tint;
+                            }
+                        }
+                    }
+                    if self.fx-a: FxAnchor {
+                        x: 0px;
+                        y: 0px;
+                        slot: 0;
+                        live: root.seen && root.active-clock;
+                        cue: Fx.a;
+                        stamp: Player.lyrics-stamp;
+                        text-width: parent.width;
+                        font-size: root.font-size;
+                        line-y: parent.y;
+                        words-y: words.y;
+                        words-height: words.height;
+                        body-y: body.y;
+                        body-height: body.height;
+                        grow: grow;
+                        moved(x, y) => {
+                            root.a-x = x;
+                            root.a-y = y;
+                        }
+                    }
+                    if self.fx-b: FxAnchor {
+                        x: 0px;
+                        y: 0px;
+                        slot: 1;
+                        live: root.seen && root.active-clock;
+                        cue: Fx.b;
+                        stamp: Player.lyrics-stamp;
+                        text-width: parent.width;
+                        font-size: root.font-size;
+                        line-y: parent.y;
+                        words-y: words.y;
+                        words-height: words.height;
+                        body-y: body.y;
+                        body-height: body.height;
+                        grow: grow;
+                        moved(x, y) => {
+                            root.b-x = x;
+                            root.b-y = y;
                         }
                     }
                     if pause && open > 0.0: LyricPause {
@@ -401,20 +495,22 @@ component Lyrics inherits Rectangle {
                     font-size: 12px;
                 }
             }
+            if Fx.a.line >= 0: FxLayer { x: root.bleed + root.a-x; y: root.a-y; sprites: Fx.a-front; waves: Fx.a-waves-front; }
+            if Fx.b.line >= 0: FxLayer { x: root.bleed + root.b-x; y: root.b-y; sprites: Fx.b-front; waves: Fx.b-waves-front; }
         }
         Rectangle {
-            x: 0;
             y: 0;
-            width: parent.width;
+            x: -root.bleed;
+            width: parent.width + 2 * root.bleed;
             height: root.fade-top;
             background: @linear-gradient(180deg, Theme.panel 0%, Theme.panel.with-alpha(0.0) 100%);
             opacity: root.can-up ? 1.0 : 0.0;
             animate opacity { duration: 150ms; }
         }
         Rectangle {
-            x: 0;
             y: parent.height - self.height;
-            width: parent.width;
+            x: -root.bleed;
+            width: parent.width + 2 * root.bleed;
             height: root.fade-bottom;
             background: @linear-gradient(180deg, Theme.panel.with-alpha(0.0) 0%, Theme.panel 100%);
             opacity: root.can-down ? 1.0 : 0.0;

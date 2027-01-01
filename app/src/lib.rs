@@ -6,6 +6,7 @@ mod bind;
 pub mod controller;
 mod covers;
 mod disk;
+mod effects;
 #[cfg(feature = "demo")]
 pub mod demo;
 mod errors;

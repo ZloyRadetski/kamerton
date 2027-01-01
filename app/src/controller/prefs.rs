@@ -229,6 +229,10 @@ pub struct Prefs {
     pub kept: HashMap<String, Vec<Collection>>,
     /// Сервис → название трека и позиция, для строки в настройках.
     pub last: HashMap<String, (String, u64)>,
+    /// Эффекты от слов в тексте песни.
+    pub effects: bool,
+    /// Эффекты, выключенные по отдельности.
+    pub effects_off: Vec<String>,
 }
 
 impl Default for Prefs {
@@ -255,6 +259,8 @@ impl Default for Prefs {
             recents: HashMap::new(),
             kept: HashMap::new(),
             last: HashMap::new(),
+            effects: true,
+            effects_off: Vec::new(),
         }
     }
 }

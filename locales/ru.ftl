@@ -456,3 +456,5 @@ count-plays = { $n ->
 stats-queue-week = Топ за неделю
 stats-queue-month = Топ за месяц
 stats-queue-quarter = Топ за 3 месяца
+settings-effects-title = Эффекты в словах
+settings-effects-info = От некоторых слов разлетаются сердечки, идёт дождь и не только

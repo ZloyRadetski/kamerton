@@ -447,3 +447,5 @@ count-plays = { $n ->
 stats-queue-week = Top of the week
 stats-queue-month = Top of the month
 stats-queue-quarter = Top of 3 months
+settings-effects-title = Word effects
+settings-effects-info = Some words send out hearts, bring rain and more

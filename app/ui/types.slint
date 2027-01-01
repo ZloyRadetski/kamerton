@@ -92,6 +92,8 @@ export struct BlockedItem {
 }
 
 export struct LyricWordItem {
+    // Номер слова в строке.
+    unit: int,
     text: string,
     space: bool,
     at-ms: int,
