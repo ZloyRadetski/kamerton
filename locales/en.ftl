@@ -387,3 +387,63 @@ toast-download-folder = Downloads folder changed
 toast-download-folder-failed = Could not change the downloads folder
 size-mb = { $n } MB
 size-gb = { $n } GB
+
+# Statistics
+stats-week = Week
+stats-month = Month
+stats-quarter = 3 months
+stats-hours = h
+stats-minutes = min
+stats-play = Play top
+stats-tracks = Top tracks
+stats-artists = Top artists
+stats-albums = Top albums
+stats-note = Counted only on this device and only for the selected service. A track counts once half of it or 4 minutes have played. Time is approximate. Daily history is kept for 3 months.
+stats-empty-title = Nothing to count yet
+stats-empty-hint = Play something and listen at least halfway. Your minutes, top tracks and artists will show up here.
+stats-home = Go home
+stats-nothing = You didn't listen to anything in this period
+stats-listened = You listened · { $range }
+stats-more-week = { $percent }% more than the week before
+stats-less-week = { $percent }% less than the week before
+stats-same-week = Same as the week before
+stats-more-month = { $percent }% more than the month before
+stats-less-month = { $percent }% less than the month before
+stats-same-month = Same as the month before
+stats-all-history = This is all the history that is kept
+stats-fact-plays = { $n ->
+    [one] play
+   *[other] plays
+}
+stats-fact-tracks = { $n ->
+    [one] different track
+   *[other] different tracks
+}
+stats-fact-artists = { $n ->
+    [one] artist
+   *[other] artists
+}
+stats-fact-days = { $n ->
+    [one] day with music
+   *[other] days with music
+}
+stats-of = of { $n }
+stats-chart-days = Plays by day
+stats-chart-weeks = Plays by week
+stats-loudest-day = Loudest day: { $when }
+stats-loudest-week = Loudest week: { $when }
+stats-streak = { $n ->
+    [one] Best streak: { $n } day in a row
+   *[other] Best streak: { $n } days in a row
+}
+stats-times = { $n ->
+    [one] time
+   *[other] times
+}
+count-plays = { $n ->
+    [one] { $n } play
+   *[other] { $n } plays
+}
+stats-queue-week = Top of the week
+stats-queue-month = Top of the month
+stats-queue-quarter = Top of 3 months

@@ -594,6 +594,13 @@ impl App {
         set!(Settings, set_confirm_logout, settings.confirm_logout);
         set!(ClosePrompt, set_open, close_prompt);
 
+        // Вне вкладки цифры не обновляем и не стираем.
+        if let Some(next) = &model.stats
+            && (fresh || old.stats.as_ref() != Some(next))
+        {
+            apply_stats(ui, next);
+        }
+
         set!(Downloads, set_available, downloads.available);
         set!(Downloads, set_tab, downloads.tab);
         set!(Downloads, set_enabled, downloads.enabled);
@@ -971,6 +978,50 @@ fn track_data(t: &TrackSpec) -> ui::TrackData {
     }
 }
 
+fn apply_stats(ui: &AppWindow, model: &StatsModel) {
+    let stats = ui.global::<ui::Stats>();
+    stats.set_period(model.period);
+    stats.set_hours(model.hours);
+    stats.set_minutes(model.minutes);
+    stats.set_range(model.range.as_str().into());
+    stats.set_compare(model.compare.as_str().into());
+    stats.set_can_play(model.can_play);
+    stats.set_chart_title(model.chart_title.as_str().into());
+    stats.set_streak(model.streak.as_str().into());
+    stats.set_scale_top(model.scale_top.as_str().into());
+    stats.set_scale_half(model.scale_half.as_str().into());
+    stats.set_loudest(model.loudest);
+    stats.set_loudest_title(model.loudest_title.as_str().into());
+    let facts = model.facts.iter().map(|f| ui::StatsFact {
+        value: f.value.as_str().into(),
+        suffix: f.suffix.as_str().into(),
+        label: f.label.as_str().into(),
+    });
+    stats.set_facts(ModelRc::new(facts.collect::<VecModel<_>>()));
+    let bars = model.bars.iter().map(|b| ui::StatsBar {
+        share: b.share,
+        tick: b.tick.as_str().into(),
+        name: b.name.as_str().into(),
+        value: b.value.as_str().into(),
+    });
+    stats.set_bars(ModelRc::new(bars.collect::<VecModel<_>>()));
+    stats.set_tracks(ranks(&model.tracks));
+    stats.set_artists(ranks(&model.artists));
+}
+
+fn ranks(list: &[RankSpec]) -> ModelRc<ui::StatsRank> {
+    let ranks = list.iter().map(|r| ui::StatsRank {
+        index: r.index,
+        title: r.title.as_str().into(),
+        info: r.info.as_str().into(),
+        count: r.count.as_str().into(),
+        unit: r.unit.as_str().into(),
+        cover: r.cover,
+        share: r.share,
+    });
+    ModelRc::new(ranks.collect::<VecModel<_>>())
+}
+
 fn row(spec: &RowSpec) -> ui::Row {
     ui::Row {
         kind: spec.kind,
@@ -1044,6 +1095,7 @@ fn callbacks(ui: &AppWindow, lyrics_lines: Rc<RefCell<Vec<kamerton_core::LyricLi
     on!(Search.on_accepted() => Action::QueryAccepted);
     on!(Search.on_set_filter(filter) => Action::SearchFilter(filter));
     on!(Library.on_set_tab(tab) => Action::LibraryTab(tab));
+    on!(Stats.on_set_period(index) => Action::StatsPeriod(index));
     on!(Player.on_toggle() => Action::Toggle);
     on!(Player.on_next() => Action::Next);
     on!(Player.on_previous() => Action::Previous);
@@ -1411,6 +1463,19 @@ fn apply_strings(ui: &AppWindow, locale: Locale) {
     s.on_fmt_rate_wait(move |_, secs| rate_wait(&c, secs.as_str()).into());
 
     s.set_generation(s.get_generation() + 1);
+
+    s.set_stats_week(g("stats-week"));
+    s.set_stats_month(g("stats-month"));
+    s.set_stats_quarter(g("stats-quarter"));
+    s.set_stats_hours(g("stats-hours"));
+    s.set_stats_minutes(g("stats-minutes"));
+    s.set_stats_play(g("stats-play"));
+    s.set_stats_tracks(g("stats-tracks"));
+    s.set_stats_artists(g("stats-artists"));
+    s.set_stats_note(g("stats-note"));
+    s.set_stats_empty_title(g("stats-empty-title"));
+    s.set_stats_empty_hint(g("stats-empty-hint"));
+    s.set_stats_home(g("stats-home"));
 }
 
 #[cfg(test)]

@@ -390,3 +390,69 @@ toast-download-folder = Папка загрузок изменена
 toast-download-folder-failed = Не удалось сменить папку загрузок
 size-mb = { $n } МБ
 size-gb = { $n } ГБ
+
+# Статистика
+stats-week = Неделя
+stats-month = Месяц
+stats-quarter = 3 месяца
+stats-hours = ч
+stats-minutes = мин
+stats-play = Слушать топ
+stats-tracks = Любимые треки
+stats-artists = Любимые исполнители
+stats-albums = Любимые альбомы
+stats-note = Считается только на этом устройстве и только для выбранного сервиса. Трек засчитан, если прозвучала половина или 4 минуты. Время примерное. История по дням хранится 3 месяца.
+stats-empty-title = Пока нечего считать
+stats-empty-hint = Включите что-нибудь и дослушайте хотя бы до середины. Здесь появятся ваши минуты, любимые треки и исполнители.
+stats-home = На главную
+stats-nothing = За это время ничего не слушали
+stats-listened = Вы слушали музыку · { $range }
+stats-more-week = На { $percent }% больше, чем неделей раньше
+stats-less-week = На { $percent }% меньше, чем неделей раньше
+stats-same-week = Столько же, сколько неделей раньше
+stats-more-month = На { $percent }% больше, чем месяцем раньше
+stats-less-month = На { $percent }% меньше, чем месяцем раньше
+stats-same-month = Столько же, сколько месяцем раньше
+stats-all-history = Это вся история, что хранится
+stats-fact-plays = { $n ->
+    [one] прослушивание
+    [few] прослушивания
+   *[other] прослушиваний
+}
+stats-fact-tracks = { $n ->
+    [one] разный трек
+    [few] разных трека
+   *[other] разных треков
+}
+stats-fact-artists = { $n ->
+    [one] исполнитель
+    [few] исполнителя
+   *[other] исполнителей
+}
+stats-fact-days = { $n ->
+    [one] день с музыкой
+    [few] дня с музыкой
+   *[other] дней с музыкой
+}
+stats-of = из { $n }
+stats-chart-days = Прослушивания по дням
+stats-chart-weeks = Прослушивания по неделям
+stats-loudest-day = Самый громкий день: { $when }
+stats-loudest-week = Самая громкая неделя: { $when }
+stats-streak = { $n ->
+    [one] Лучшая серия: { $n } день подряд
+    [few] Лучшая серия: { $n } дня подряд
+   *[other] Лучшая серия: { $n } дней подряд
+}
+stats-times = { $n ->
+    [few] раза
+   *[other] раз
+}
+count-plays = { $n ->
+    [one] { $n } прослушивание
+    [few] { $n } прослушивания
+   *[other] { $n } прослушиваний
+}
+stats-queue-week = Топ за неделю
+stats-queue-month = Топ за месяц
+stats-queue-quarter = Топ за 3 месяца

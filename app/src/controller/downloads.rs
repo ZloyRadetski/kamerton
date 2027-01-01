@@ -213,8 +213,8 @@ impl Controller {
         }
     }
 
-    /// Засчитать звучавшее до этого момента.
-    pub(super) fn count_listening(&mut self, state: &PlayerState) {
+    /// Засчитать звучавшее до этого момента. `true` — прослушивание добавилось.
+    pub(super) fn count_listening(&mut self, state: &PlayerState) -> bool {
         let now = Instant::now();
         let mut due = false;
         // Сначала прежнее состояние: трек мог доиграть, не прислав ни одного события.
@@ -232,6 +232,7 @@ impl Controller {
         if due {
             self.save_listens();
         }
+        due
     }
 
     pub(super) fn save_listens(&self) {

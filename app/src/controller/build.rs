@@ -59,7 +59,12 @@ impl Controller {
         let caps = self.capabilities();
         let service_name =
             self.active.as_deref().and_then(|id| self.session.service(id)).map(|s| s.info().name.to_owned()).unwrap_or_default();
-        let page = self.page(screen, wide, columns as usize);
+        let (page, stats) = if screen == Screen::Stats {
+            let (page, stats) = self.stats_page();
+            (page, Some(stats))
+        } else {
+            (self.page(screen, wide, columns as usize), None)
+        };
         let sort_menu = self.sort_menu_model(&page);
         let track_columns = self.track_columns_model();
         let has_results = screen == Screen::Search
@@ -108,6 +113,7 @@ impl Controller {
             close_prompt: self.close_prompt,
             toast: self.toast_model(),
             downloads: self.downloads_model(),
+            stats,
             locale: Some(self.catalog.locale()),
             next_cover: self.player.upcoming.first().map_or(0, |i| self.cover(&i.track.artwork)),
         }
@@ -139,7 +145,7 @@ impl Controller {
         }
     }
 
-    fn cover(&self, art: &Artwork) -> i32 {
+    pub(super) fn cover(&self, art: &Artwork) -> i32 {
         self.covers.lock().unwrap_or_else(|e| e.into_inner()).id(art)
     }
 
@@ -1247,7 +1253,7 @@ fn info_of(cat: &crate::i18n::Catalog, c: &Collection) -> String {
     if c.subtitle.is_empty() { c.track_count.map(|n| text::tracks(cat, n as u64)).unwrap_or_default() } else { c.subtitle.clone() }
 }
 
-fn ready(rows: Vec<RowSpec>) -> PageModel {
+pub(super) fn ready(rows: Vec<RowSpec>) -> PageModel {
     PageModel { status: PageStatus::Ready, rows, ..PageModel::default() }
 }
 

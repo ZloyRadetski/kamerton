@@ -1,7 +1,11 @@
 //! Контроллер с настоящей сессией и выдуманными сервисами.
 //! Задержки заданы воротами: тест сам решает, когда придёт ответ.
 
-use super::{downloads::TAB, model::Model, *};
+use super::{
+    downloads::TAB,
+    model::{Model, StatsModel},
+    *,
+};
 use crate::ui::LoadState;
 use crate::ui::{ErrorKind, LyricsState, PageStatus, RowKind};
 use async_trait::async_trait;
@@ -2324,4 +2328,183 @@ fn fade_settings_are_offered_only_where_we_play_the_sound() {
     let model = rig.controller.model();
     assert!(!model.settings.smooth);
     assert_eq!(model.settings.crossfade, 12, "длиннее предела не бывает");
+}
+
+/// Записать в историю: `(название, сколько дней назад, сколько раз)`.
+fn heard(rig: &mut Rig, service: &Fake, plays: &[(&str, u32, u32)]) {
+    let today = listens::today();
+    for &(title, ago, times) in plays {
+        (0..times).for_each(|_| rig.controller.listens.add(&service.track(title), today - ago));
+    }
+}
+
+fn kinds(model: &Model) -> Vec<RowKind> {
+    model.page.rows.iter().map(|r| r.kind).collect()
+}
+
+fn stats(rig: &mut Rig) -> StatsModel {
+    rig.controller.model().stats.expect("открыта вкладка статистики")
+}
+
+fn top_titles(stats: &StatsModel) -> Vec<&str> {
+    stats.tracks.iter().map(|t| t.title.as_str()).collect()
+}
+
+#[test]
+fn statistics_follow_the_chosen_period() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    rig.ui(Action::Go(Screen::Stats));
+    assert_eq!(kinds(&rig.controller.model()), [RowKind::StatsEmpty]);
+
+    heard(&mut rig, &a, &[("новое", 0, 2), ("давнее", 20, 3)]);
+    let month = stats(&mut rig);
+    // Пять треков по 200 секунд — почти 17 минут.
+    assert_eq!((month.period, month.hours, month.minutes), (1, 0, 17));
+    assert_eq!(month.facts.iter().map(|f| f.value.as_str()).collect::<Vec<_>>(), ["5", "2", "0", "2"]);
+    assert_eq!(top_titles(&month), ["давнее", "новое"]);
+    assert_eq!((month.bars.len(), month.loudest, month.bars[9].share, month.scale_top.as_str()), (30, 9, 0.3, "10"));
+
+    rig.ui(Action::StatsPeriod(0));
+    let model = rig.controller.model();
+    assert_eq!(model.turn.1, Turn::InnerLeft);
+    let week = model.stats.unwrap();
+    assert_eq!((week.period, week.bars.len(), top_titles(&week)), (0, 7, vec!["новое"]));
+
+    rig.ui(Action::StatsPeriod(2));
+    assert_eq!(rig.controller.model().turn.1, Turn::InnerRight);
+    let quarter = stats(&mut rig);
+    assert_eq!((quarter.bars.len(), quarter.compare), (13, rig.controller.catalog.get("stats-all-history")));
+
+    rig.ui(Action::Go(Screen::Home));
+    assert!(rig.controller.model().stats.is_none());
+    rig.ui(Action::Go(Screen::Stats));
+    assert_eq!(stats(&mut rig).period, 2, "выбранный период запоминается");
+}
+
+#[test]
+fn statistics_tell_when_the_period_is_silent() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    heard(&mut rig, &a, &[("давнее", 20, 3)]);
+    rig.ui(Action::Go(Screen::Stats));
+    rig.ui(Action::StatsPeriod(0));
+    let model = rig.controller.model();
+    assert_eq!(kinds(&model), [RowKind::StatsHead, RowKind::Message]);
+    let week = model.stats.unwrap();
+    assert!(!week.can_play && week.compare.is_empty() && week.loudest == -1);
+}
+
+#[test]
+fn top_plays_from_the_chosen_track_and_as_a_whole() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    heard(&mut rig, &a, &[("1", 0, 7), ("2", 0, 6), ("3", 0, 5), ("4", 0, 4), ("5", 0, 3), ("6", 0, 2), ("7", 0, 1)]);
+    rig.ui(Action::Go(Screen::Stats));
+    assert_eq!(top_titles(&stats(&mut rig)), ["1", "2", "3", "4", "5"]);
+
+    rig.ui(Action::Menu { index: 1, x: 0.0, y: 0.0 });
+    assert_eq!(rig.controller.model().menu.title, "2");
+    rig.ui(Action::MenuClose);
+
+    let title = rig.controller.catalog.get("stats-queue-month");
+    rig.ui(Action::PlayTrack(2));
+    let model = rig.until("играет третий", |m| m.player.title == "3" && m.context == title);
+    assert!(queue(&rig).starts_with(&["3", "4", "5", "6", "7"].map(String::from)), "{:?}", queue(&rig));
+    assert_eq!(model.screen, Screen::Stats);
+
+    rig.ui(Action::PlayAll { shuffle: false });
+    rig.until("играет весь топ", |m| m.player.title == "1" && m.context == title);
+    assert!(queue(&rig).starts_with(&["1", "2", "3", "4", "5", "6", "7"].map(String::from)), "{:?}", queue(&rig));
+}
+
+#[test]
+fn statistics_belong_to_the_service_and_go_with_the_account() {
+    let (a, b) = (Fake::new("a", "A", true), Fake::new("b", "B", true));
+    let mut rig = Rig::new(&[&a, &b]);
+    rig.until("вход", |m| m.service_name == "A" && hero(m).is_some());
+    heard(&mut rig, &a, &[("а", 0, 1)]);
+    heard(&mut rig, &b, &[("бэ", 0, 1)]);
+    rig.ui(Action::Go(Screen::Stats));
+    assert_eq!(top_titles(&stats(&mut rig)), ["а"]);
+
+    rig.ui(Action::Select("b".into()));
+    rig.until("сервис B", |m| m.service_name == "B");
+    rig.ui(Action::Go(Screen::Stats));
+    assert_eq!(top_titles(&stats(&mut rig)), ["бэ"]);
+
+    rig.ui(Action::Logout("b".into()));
+    rig.ui(Action::Logout("b".into()));
+    rig.until("снова A", |m| m.service_name == "A");
+    let blocked = Default::default();
+    assert!(rig.controller.listens.report("b", listens::Period::Month, listens::today(), &blocked).is_none());
+    rig.ui(Action::Go(Screen::Stats));
+    assert_eq!(top_titles(&stats(&mut rig)), ["а"]);
+}
+
+/// История лежит на устройстве, поэтому без сети вкладка открывается и играет.
+#[test]
+fn statistics_open_without_network() {
+    let dir = Dir::new("stats-offline");
+    let (a, _, _) = with_store(&dir);
+    let saved = dir.0.join("session.json");
+    {
+        let mut rig = Rig::with_data(&[&a], None, Some(saved.clone()), None);
+        rig.until("вход", |m| hero(m).is_some());
+        rig.settle(PAUSE);
+    }
+    a.offline.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_data(&[&a], None, Some(saved), None);
+    rig.until("нет сети", |m| m.page.status == PageStatus::Offline);
+    heard(&mut rig, &a, &[("1", 0, 1)]);
+    rig.ui(Action::Go(Screen::Stats));
+    let model = rig.controller.model();
+    assert_eq!(model.page.status, PageStatus::Ready);
+    assert_eq!(top_titles(&model.stats.unwrap()), ["1"]);
+}
+
+#[test]
+fn statistics_lead_to_artists_and_albums() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    let mut track = a.track("1");
+    track.artists = vec![kamerton_core::ArtistRef { name: "Анна".into(), id: Some(MediaId::new("a", Kind::Artist, "anna")) }];
+    (track.album, track.album_id) = (Some("Полдень".into()), Some(MediaId::new("a", Kind::Album, "noon")));
+    (0..2).for_each(|_| rig.controller.listens.add(&track, listens::today()));
+    rig.ui(Action::Go(Screen::Stats));
+
+    let model = rig.controller.model();
+    let artist = model.stats.as_ref().unwrap().artists[0].clone();
+    assert_eq!((artist.title.as_str(), artist.count.as_str(), artist.share), ("Анна", "2", 1.0));
+    let albums = &model.page.rows.iter().find(|r| r.kind == RowKind::CardCarousel).unwrap().cards;
+    assert_eq!((albums[0].title.as_str(), albums[0].info.clone()), ("Полдень", rig.controller.catalog.count("count-plays", 2)));
+
+    rig.ui(Action::OpenCard(albums[0].key));
+    assert_eq!(rig.controller.model().screen, Screen::Collection);
+    rig.ui(Action::Back);
+    rig.ui(Action::OpenCard(artist.index));
+    assert_eq!(rig.controller.model().screen, Screen::Collection);
+}
+
+#[test]
+fn counted_listen_refreshes_the_open_statistics() {
+    let a = Fake::new("a", "A", true);
+    let mut rig = Rig::new(&[&a]);
+    rig.until("вход", |m| hero(m).is_some());
+    heard(&mut rig, &a, &[("1", 0, 1)]);
+    rig.ui(Action::Go(Screen::Stats));
+    rig.ui(Action::PlayTrack(0));
+    rig.until("играет", |m| m.player.has_track && m.player.playing);
+
+    // Движок теста только буферизует, поэтому «звучит» задаём сами. Трек короткий, чтобы не ждать
+    // половину настоящего. Повторное состояние меняет один лишь счётчик прослушиваний.
+    let state = PlayerState { buffering: false, duration_ms: Some(40), ..rig.controller.player.clone() };
+    rig.controller.handle(Msg::State(Box::new(state.clone())));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(rig.controller.handle(Msg::State(Box::new(state))), "модель надо пересобрать");
+    assert_eq!(stats(&mut rig).facts[0].value, "2");
 }

@@ -44,14 +44,40 @@ pub fn added_date(cat: &Catalog, ts: i64, now: i64) -> String {
         return cat.count("date-days-ago", diff as u64);
     }
     let (y, m, d) = civil_from_days(day);
-    const MONTHS_RU: [&str; 12] = ["янв.", "фев.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сен.", "окт.", "ноя.", "дек."];
-    const MONTHS_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    let months = match cat.locale() {
-        Locale::Ru => &MONTHS_RU,
-        Locale::En => &MONTHS_EN,
+    format!("{d} {} {y}", month(cat, m))
+}
+
+/// День без года по номеру от 1970-01-01: «12 мар.» / «12 Mar».
+pub fn day_month(cat: &Catalog, day: u32) -> String {
+    let (_, m, d) = civil_from_days(day.into());
+    format!("{d} {}", month(cat, m))
+}
+
+/// «6 мар. – 12 мар.».
+pub fn day_range(cat: &Catalog, from: u32, to: u32) -> String {
+    format!("{} – {}", day_month(cat, from), day_month(cat, to))
+}
+
+/// День недели по номеру дня от 1970-01-01: «пт» / «Fri».
+pub fn weekday(cat: &Catalog, day: u32) -> &'static str {
+    const RU: [&str; 7] = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"];
+    const EN: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    let names = match cat.locale() {
+        Locale::Ru => RU,
+        Locale::En => EN,
     };
-    let month = months.get((m - 1) as usize).copied().unwrap_or("");
-    format!("{d} {month} {y}")
+    // 1970-01-01 был четвергом.
+    names[(day as usize + 3) % 7]
+}
+
+fn month(cat: &Catalog, month: i64) -> &'static str {
+    const RU: [&str; 12] = ["янв.", "фев.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сен.", "окт.", "ноя.", "дек."];
+    const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let names = match cat.locale() {
+        Locale::Ru => RU,
+        Locale::En => EN,
+    };
+    names.get((month - 1) as usize).copied().unwrap_or("")
 }
 
 /// Формула Howard Hinnant: (год, месяц 1..=12, день 1..=31) из дней с 1970-01-01.
@@ -105,6 +131,16 @@ mod tests {
     fn clock_formats() {
         assert_eq!(clock(194_000), "3:14");
         assert_eq!(clock(3_725_000), "1:02:05");
+    }
+
+    #[test]
+    fn day_formats() {
+        let (ru, en) = (Catalog::new(Locale::Ru), Catalog::new(Locale::En));
+        // 20819 — пятница, 1 января 2027 года.
+        assert_eq!((weekday(&ru, 20_819), weekday(&en, 20_819)), ("пт", "Fri"));
+        assert_eq!(weekday(&ru, 0), "чт");
+        assert_eq!(day_month(&ru, 20_819), "1 янв.");
+        assert_eq!(day_range(&en, 20_813, 20_819), "26 Dec – 1 Jan");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 // Всё состояние приходит из контроллера, все действия уходят в него.
-import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, LyricsProviderRow, LyricLineItem, LyricWrapped, ChipItem, LyricsState, LoginFieldKind, ArtistLink, LoadState, Turn, ColLayout } from "types.slint";
+import { Screen, PageStatus, ErrorKind, ErrorFix, Row, PlaylistItem, ServiceRow, BlockedItem, LyricsProviderRow, LyricLineItem, LyricWrapped, ChipItem, LyricsState, LoginFieldKind, ArtistLink, LoadState, Turn, ColLayout, StatsRank, StatsBar, StatsFact } from "types.slint";
 
 // Обложка нажатой карточки летит на своё место в шапке открытой страницы.
 export global Flight {
@@ -696,6 +696,26 @@ export global Downloads {
     callback reset-folder();
     callback answer(bool);
     callback discard();
+}
+
+export global Stats {
+    in property <int> period;
+    in property <int> hours;
+    in property <int> minutes;
+    in property <string> range;
+    in property <string> compare;
+    in property <bool> can-play;
+    in property <[StatsFact]> facts;
+    in property <string> chart-title;
+    in property <string> streak;
+    in property <string> scale-top;
+    in property <string> scale-half;
+    in property <int> loudest: -1;
+    in property <string> loudest-title;
+    in property <[StatsBar]> bars;
+    in property <[StatsRank]> tracks;
+    in property <[StatsRank]> artists;
+    callback set-period(int);
 }
 
 export global ClosePrompt {

@@ -9,6 +9,7 @@ mod login;
 pub mod model;
 mod pages;
 pub(crate) mod prefs;
+mod stats;
 #[cfg(test)]
 mod tests;
 
@@ -24,7 +25,7 @@ use kamerton_core::{
     arrange::{CollectionSort, CollectionSortKey, Sort, SortKey, fold, matches},
     blocklist::{filter_autoplay, filter_shelves},
     gate::background,
-    AuthState, Capabilities, Collection, CollectionPage, Command, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection,
+    Artwork, AuthState, Capabilities, Collection, CollectionPage, Command, Error, HomeChip, HomeFeed, Kind, LibraryPage, LibrarySection,
     LoginProgress, LoginStep, Lyrics, MediaId, Page, PlayerState, Repeat, Result, SearchResults, Service, SessionHandle, Shelf, Track, Transitions,
 };
 use model::PositionModel;
@@ -65,6 +66,11 @@ pub(crate) const LIKED_YOUTUBE: &str = "LM";
 
 pub(crate) fn is_liked_youtube(id: &MediaId) -> bool {
     id.service == "ytmusic" && id.kind == Kind::Playlist && id.raw == LIKED_YOUTUBE
+}
+
+/// Карточка, о которой известно только то, что нужно для открытия: остальное придёт со страницей.
+fn bare_card(id: MediaId, title: String, artwork: Artwork) -> Collection {
+    Collection { id, title, subtitle: String::new(), track_count: None, artwork, url: None }
 }
 
 /// Открыть коллекцию или виртуальный плейлист «Любимые треки».
@@ -153,6 +159,7 @@ pub enum Action {
     QueryAccepted,
     SearchFilter(i32),
     LibraryTab(i32),
+    StatsPeriod(i32),
     Toggle,
     Next,
     Previous,
@@ -814,6 +821,14 @@ impl Cards {
         key
     }
 
+    /// То же, но уже известную карточку не заменяет: для тех, о ком знаем меньше неё.
+    fn key_or_keep(&mut self, collection: &Collection) -> i32 {
+        match self.keys.get(&collection.id) {
+            Some(&key) => key,
+            None => self.key(collection),
+        }
+    }
+
     /// Номер карточки или -1.
     fn find(&self, id: Option<&MediaId>) -> i32 {
         id.and_then(|id| self.keys.get(id)).copied().unwrap_or(-1)
@@ -867,6 +882,8 @@ pub struct Controller {
     library: [Slot<LibraryState>; 4],
     library_more: Option<u64>,
     library_tab: usize,
+    /// Выбранный период статистики; живёт до выхода из приложения.
+    stats_period: listens::Period,
     library_query: [String; 4],
     library_sort: [CollectionSort; 3],
     library_tracks_sort: Sort,
@@ -963,6 +980,7 @@ impl Controller {
             library: Default::default(),
             library_more: None,
             library_tab: 0,
+            stats_period: listens::Period::default(),
             library_query: Default::default(),
             library_sort: Default::default(),
             library_tracks_sort: Sort::default(),
@@ -1408,7 +1426,7 @@ impl Controller {
 
     /// Возвращает `false`, если обновилась только позиция трека и полная пересборка модели не нужна.
     fn on_state(&mut self, state: PlayerState) -> bool {
-        self.count_listening(&state);
+        let counted = self.count_listening(&state);
         if state.volume >= QUIETEST {
             self.loudness = state.volume;
         }
@@ -1426,7 +1444,13 @@ impl Controller {
             && (Arc::ptr_eq(&state.upcoming, &self.player.upcoming)
                 || (state.upcoming.len() == self.player.upcoming.len()
                     && state.upcoming.iter().zip(self.player.upcoming.iter()).all(|(a, b)| a.uid == b.uid)));
-        if same_shape && self.top().screen != Screen::Settings {
+        // Настройки показывают живое состояние плеера, а статистика меняется с каждым засчитанным треком.
+        let stale = match self.top().screen {
+            Screen::Settings => true,
+            Screen::Stats => counted,
+            _ => false,
+        };
+        if same_shape && !stale {
             self.player = state;
             self.remember_last();
             return false;
@@ -2231,11 +2255,10 @@ impl Controller {
         };
         let Some(track) = track.cloned() else { return };
         self.menu = None;
-        let card = |id, title, artwork| Collection { id, title, subtitle: String::new(), track_count: None, artwork, url: None };
         match to {
             LinkTo::Album => {
                 let Some(id) = track.album_id else { return };
-                self.open(card(id, track.album.unwrap_or_default(), track.artwork));
+                self.open(bare_card(id, track.album.unwrap_or_default(), track.artwork));
                 if let Some(state) = &mut self.top_mut().collection {
                     state.focus = Some(track.id);
                     // Страница могла быть в памяти, тогда ответа ждать не придётся.
@@ -2248,7 +2271,7 @@ impl Controller {
                     None => track.artists.into_iter().find(|a| a.id.is_some()),
                 };
                 if let Some((id, name)) = artist.and_then(|a| Some((a.id?, a.name))) {
-                    self.open(card(id, name, Default::default()));
+                    self.open(bare_card(id, name, Default::default()));
                 }
             }
         }
@@ -2685,6 +2708,10 @@ impl Controller {
     }
 
     fn page_tracks(&mut self) -> Vec<Track> {
+        // В статистике на экране только начало топа, а играет он весь.
+        if self.top().screen == Screen::Stats {
+            return self.visible.clone();
+        }
         if let Some(c) = self.stack.last_mut().and_then(|e| e.collection.as_mut()) {
             return c.arranged(&self.listens).0;
         }
@@ -3135,6 +3162,7 @@ impl Controller {
                             self.sections.iter().rev().find(|(from, _)| *from <= index).map(|(_, title)| title.clone())
                         }
                         Screen::Library => Some(self.catalog.get("library-liked-title")),
+                        Screen::Stats => Some(self.stats_queue_title()),
                         _ => None,
                     };
                     let screen = self.top().screen;
@@ -3249,6 +3277,7 @@ impl Controller {
                         .map(|c| c.card.title.clone())
                         .or_else(|| self.top().related.as_ref().map(|r| self.catalog.fmt("related-title", &[("title", &r.seed.title)])))
                         .or_else(|| self.top().shelf.as_ref().map(|s| self.shelf_title(&s.title)))
+                        .or_else(|| (self.top().screen == Screen::Stats).then(|| self.stats_queue_title()))
                         .unwrap_or_default();
                     let start = if shuffle {
                         self.session.send(Command::SetShuffle(true));
@@ -3324,6 +3353,7 @@ impl Controller {
                 self.top_mut().scroll = 0.0;
                 self.show_from_top();
             }
+            Action::StatsPeriod(index) => self.set_stats_period(index),
             Action::LibraryTab(tab) => {
                 let last = if self.has_downloads_tab() { downloads::TAB } else { SECTIONS.len() - 1 };
                 let tab = usize::try_from(tab).unwrap_or(0).min(last);

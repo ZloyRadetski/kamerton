@@ -166,6 +166,63 @@ pub struct DownloadsModel {
     pub prompt_discard: bool,
 }
 
+/// Строка топа на вкладке «Статистика»: трек или исполнитель.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RankSpec {
+    /// Номер трека на странице или карточки исполнителя; -1 — открыть нечего.
+    pub index: i32,
+    pub title: String,
+    pub info: String,
+    pub count: String,
+    /// «раз» после числа; у исполнителей вместо него полоска.
+    pub unit: String,
+    pub cover: i32,
+    /// Доля от первого места; ноль — полоски нет.
+    pub share: f32,
+}
+
+/// Столбик графика.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarSpec {
+    /// Высота в долях от верха шкалы.
+    pub share: f32,
+    /// Подпись под столбиком, у большинства пустая.
+    pub tick: String,
+    pub name: String,
+    pub value: String,
+}
+
+/// Число и подпись под ним.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FactSpec {
+    pub value: String,
+    /// Приглушённое продолжение: «из 30».
+    pub suffix: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatsModel {
+    pub period: i32,
+    pub hours: i32,
+    pub minutes: i32,
+    pub range: String,
+    /// Пусто — сравнивать не с чем.
+    pub compare: String,
+    pub can_play: bool,
+    pub facts: Vec<FactSpec>,
+    pub chart_title: String,
+    pub streak: String,
+    pub scale_top: String,
+    pub scale_half: String,
+    /// Номер самого высокого столбика; -1 — слушать было нечего.
+    pub loudest: i32,
+    pub loudest_title: String,
+    pub bars: Vec<BarSpec>,
+    pub tracks: Vec<RankSpec>,
+    pub artists: Vec<RankSpec>,
+}
+
 /// Меняется само по ходу игры.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PositionModel {
@@ -388,6 +445,8 @@ pub struct Model {
     pub close_prompt: bool,
     pub toast: ToastModel,
     pub downloads: DownloadsModel,
+    /// Есть только на вкладке «Статистика».
+    pub stats: Option<StatsModel>,
     pub locale: Option<Locale>,
     /// Обложка следующего трека: грузим заранее.
     pub next_cover: i32,

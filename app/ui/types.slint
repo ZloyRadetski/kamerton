@@ -11,6 +11,7 @@ export enum ErrorFix { none, retry, login, update, settings, back }
 export enum RowKind {
     hero, section, cards, card-carousel, track-carousel, track, queue-item, now-playing, header, artist-hit, recent, message, more, tools,
     downloads,
+    stats-head, stats-facts, stats-chart, stats-tops, stats-note, stats-empty,
 }
 // Есть ли трек на диске.
 export enum LoadState { none, queued, active, done, failed }
@@ -147,4 +148,28 @@ export struct ColLayout {
     duration-w: length,
     plays-x: length,
     plays-w: length,
+}
+
+// Вкладка «Статистика»: всё посчитано и переведено в контроллере.
+export struct StatsRank {
+    index: int,
+    title: string,
+    info: string,
+    count: string,
+    unit: string,
+    cover: int,
+    share: float,
+}
+
+export struct StatsBar {
+    share: float,
+    tick: string,
+    name: string,
+    value: string,
+}
+
+export struct StatsFact {
+    value: string,
+    suffix: string,
+    label: string,
 }
